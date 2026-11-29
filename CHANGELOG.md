@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.5
+
+- Durable sync no longer rotates a room's outbound Megolm session or drops its recipient snapshot when a sync batch carries an unchanged member event, as Sliding Sync `$LAZY` `required_state` does for every timeline sender. Before, each batch rotated the session, so an encrypted send or streaming edit failed with `RoomRecipientsChangedError` once two batches landed during one share. A member event that disagrees with the cached roster, a missing roster, own-membership changes and deleted-member stubs still invalidate as before. Recovery after sync loss now drops the room's recipient snapshot and invalidates its outbound session too.
+
 ## 1.4.4
 
 - `ErrorResponse.http_status` holds the HTTP status of the answer an error was parsed from, so callers can tell a 5xx whose body carries `M_FORBIDDEN` or `M_NOT_FOUND` from a real refusal or absence. `room_get_state_event` returns `RoomGetStateEventError` for every non-2xx status, not only 404; before, a 403 or 5xx came back as a successful response whose content was the error body. `room_update_aliases`, `room_upgrade`, `has_permission` and `has_event_permission` treat only a 404 as absence and return the failed read otherwise.
