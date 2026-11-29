@@ -129,6 +129,9 @@ class Recovery:
     ) -> None:
         session = self.session
         session._metadata.setdefault(room_id, {})["baseline"] = False
+        # A recipient may have left in the missing interval.
+        session._outbound.member_cache.pop(room_id, None)
+        session.client.invalidate_outbound_session(room_id)
         if room_id not in state["history_rooms"]:
             state["history_rooms"].append(room_id)
         session._publish_records(

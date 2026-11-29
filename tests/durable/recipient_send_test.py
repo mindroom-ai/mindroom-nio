@@ -10,6 +10,7 @@ from unpaddedbase64 import decode_base64
 
 from nio import AsyncClient
 from nio.crypto import Olm
+from nio.durable.model import RecordKind
 from nio.exceptions import (
     LocalProtocolError,
     MembersSyncError,
@@ -142,25 +143,29 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
     "race",
     [
         "duplicate-at-lookup",
+        "join-at-lookup-with-complete-members",
         "query-fails-at-retry",
         "equal-lookups-with-already-shared-session",
         "leave-at-claim",
         "leave-at-wait-with-complete-members",
         "two-joins-while-waiting",
         "two-joins-while-waiting-with-complete-members",
-        "duplicate-at-share",
+        "echo-at-claim-and-share",
+        "echo-after-send",
+        "echo-after-send-with-complete-members",
+        "history-loss-before-send",
+        "join-at-share",
         "retry-applies-share-policy",
         "repeated",
     ],
 )
-async def test_room_send_retries_sliding_recipient_invalidation(
-    tmp_path, monkeypatch, race
-):
+async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, race):
     recipient, other = "@peer:example.org", "@other:example.org"
     members = {USER, recipient}
     own_join = member("$join", "join")
     other_join = member("$other-join", "join", other)
-    state = [own_join, member("$peer", "join", recipient), ENCRYPTION]
+    peer_join = member("$peer", "join", recipient)
+    state = [own_join, peer_join, ENCRYPTION]
     if race == "leave-at-claim":
         members.add(other)
         state.append(other_join)
@@ -175,6 +180,9 @@ async def test_room_send_retries_sliding_recipient_invalidation(
     tasks = []
     same_lookup = race == "equal-lookups-with-already-shared-session"
     complete = race.endswith("-with-complete-members")
+    join_at_lookup = race == "join-at-lookup-with-complete-members"
+    echo_during_share = race == "echo-at-claim-and-share"
+    echo_after_send = race.startswith("echo-after-send")
     leave_at_wait = race == "leave-at-wait-with-complete-members"
     two_joins = race.startswith("two-joins-while-waiting")
 
@@ -225,11 +233,19 @@ async def test_room_send_retries_sliding_recipient_invalidation(
                 race in ("duplicate-at-lookup", "query-fails-at-retry") and lookups == 1
             ):
                 await sync(own_join, f"lookup-{lookups}")
+            if join_at_lookup:
+                await sync(other_join, "lookup-join")
             if same_lookup and lookups == 2:
                 joined = dict(reversed(tuple(joined.items())))
             return web.json_response({"joined": joined})
+        if request.path.endswith("/messages") and race == "history-loss-before-send":
+            return web.json_response(
+                {"errcode": "M_FORBIDDEN", "error": "history unavailable"}, status=403
+            )
         if request.path.endswith("/keys/claim"):
             requested = (await request.json())["one_time_keys"]
+            if echo_during_share:
+                await sync(peer_join, "during-claim")
             if race == "leave-at-claim" and other in members:
                 assert other in requested
                 members.remove(other)
@@ -245,11 +261,14 @@ async def test_room_send_retries_sliding_recipient_invalidation(
             )
         if "/sendToDevice/m.room.encrypted/" in request.path:
             shares.append(set((await request.json())["messages"]))
+            if echo_during_share:
+                await sync(own_join, f"during-share-{len(shares)}")
             if (
-                race in ("duplicate-at-share", "retry-applies-share-policy")
+                race in ("join-at-share", "retry-applies-share-policy")
                 and len(shares) == 1
             ):
-                await sync(own_join, "during-share")
+                members.add(other)
+                await sync(other_join, "during-share")
             return web.json_response({})
         if "/send/" in request.path:
             sent.append((request.path, await request.json()))
@@ -284,9 +303,11 @@ async def test_room_send_retries_sliding_recipient_invalidation(
         try:
             await session._accept_response(window(state=state))
             await settle(session)
-            if two_joins:
+            if complete:
+                nio_client.rooms[ROOM].members_synced = True
+            if two_joins or (complete and echo_after_send):
                 await nio_client.keys_query()
-                nio_client.rooms[ROOM].members_synced = complete
+            if two_joins:
                 if not complete:
                     await nio_client.joined_members(ROOM)
                 third = "@third:example.org"
@@ -309,7 +330,6 @@ async def test_room_send_retries_sliding_recipient_invalidation(
             if leave_at_wait:
                 # Track the unrelated user's devices without adding them to this room.
                 await nio_client.keys_query({USER, recipient, other})
-                nio_client.rooms[ROOM].members_synced = True
                 sharing = asyncio.Event()
                 nio_client.sharing_session[ROOM] = sharing
 
@@ -342,6 +362,11 @@ async def test_room_send_retries_sliding_recipient_invalidation(
                     ignore_unverified_devices=True,
                 )
 
+            if join_at_lookup:
+                with pytest.raises(RoomRecipientsChangedError, match="during lookup"):
+                    await nio_client.joined_members(ROOM)
+                assert lookups == 1
+                return
             if same_lookup:
                 assert isinstance(await send_notice("first"), RoomSendResponse)
                 assert not nio_client.olm.should_share_group_session(ROOM)
@@ -382,8 +407,8 @@ async def test_room_send_retries_sliding_recipient_invalidation(
                 elif two_joins:
                     assert first.is_set() and second.is_set()
                     assert shares == [{recipient}]
-                elif race == "duplicate-at-share":
-                    assert shares == [{recipient}, {recipient}]
+                elif race == "join-at-share":
+                    assert shares == [{recipient}, {recipient, other}]
                 else:
                     assert shares == [{recipient}]
                 [(path, payload)] = sent
@@ -391,7 +416,40 @@ async def test_room_send_retries_sliding_recipient_invalidation(
                 assert payload["algorithm"] == "m.megolm.v1.aes-sha2"
                 assert payload["ciphertext"]
                 assert "body" not in payload
-            assert lookups == (0 if complete else 2)
+            if race == "history-loss-before-send":
+                # The peer left in the gap; the tail only echoes our join.
+                members.remove(recipient)
+                gap = json.loads(
+                    window("$gap", pos="p2", initial=False, prev_batch="w2")
+                )
+                gap["rooms"][ROOM]["limited"] = True
+                await session._accept_response(json.dumps(gap).encode())
+                await session._recovery.advance()
+                loss = await session.next_batch()
+                assert loss and loss.records[0].kind is RecordKind.LOSS
+                assert nio_client.olm.should_share_group_session(ROOM)
+                await session.ack(loss)
+                await session._recovery.advance()
+                await settle(session)
+                assert isinstance(await send_notice("after-gap"), RoomSendResponse)
+                assert lookups == 2
+                assert sent[1][1]["session_id"] != sent[0][1]["session_id"]
+                assert shares == [{recipient}]
+            if echo_after_send:
+                await sync(own_join, "own-echo")
+                await sync(peer_join, "peer-echo")
+                assert isinstance(await send_notice("edit"), RoomSendResponse)
+                assert sent[1][1]["session_id"] == sent[0][1]["session_id"]
+                assert shares == [{recipient}]
+                if complete:
+                    await sync(member("$leave", "leave", recipient), "leave")
+                    assert isinstance(
+                        await send_notice("after-leave"), RoomSendResponse
+                    )
+                    assert sent[2][1]["session_id"] != sent[1][1]["session_id"]
+                    assert shares == [{recipient}]
+            expected_lookups = 1 if echo_during_share or echo_after_send else 2
+            assert lookups == (0 if complete else expected_lookups)
         finally:
             await asyncio.gather(*tasks, return_exceptions=True)
             await session.close()

@@ -2300,13 +2300,13 @@ class AsyncClient(Client):
         If the room where the message should be sent is encrypted the message
         will be encrypted before sending.
 
-        This method also makes sure that the room members are fully synced and
-        that keys are queried before sending messages to an encrypted room.
+        This method determines the recipients and queries keys as needed
+        before sending messages to an encrypted room.
 
         With durable sync, encryption preparation retries once if the room's
-        recipients are invalidated mid-preparation. If invalidated again,
-        it raises `RoomRecipientsChangedError`. The retry does not resend the
-        room event.
+        recipient snapshot or outbound session is invalidated mid-preparation.
+        If invalidated again, it raises `RoomRecipientsChangedError`. The retry
+        does not resend the room event.
 
         Raises `LocalProtocolError` if the client isn't logged in.
         """
