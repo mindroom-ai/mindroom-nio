@@ -137,8 +137,23 @@ class Processor:
                     if room_id not in self.history_rooms:
                         self.history_rooms.append(room_id)
                 if not historical and (member_deleted or change is not None or member):
-                    session.client.invalidate_outbound_session(room_id)
-                    session._outbound.member_cache.pop(room_id, None)
+                    cache = session._outbound.member_cache
+                    invalidate = evict = member_deleted or change is not None
+                    if not invalidate:
+                        assert isinstance(
+                            item.event, (RoomMemberEvent, InviteMemberEvent)
+                        )
+                        cached = cache.get(room_id)
+                        joined = item.event.membership == "join"
+                        # Lazy-loaded member echoes can repeat unchanged state.
+                        if cached is None or joined != (item.event.state_key in cached):
+                            # Base nio invalidates when its complete roster changes.
+                            invalidate = not room.members_synced
+                            evict = invalidate or cached is not None
+                    if invalidate:
+                        session.client.invalidate_outbound_session(room_id)
+                    if evict:
+                        cache.pop(room_id, None)
                 if item.event is not None and getattr(item.event, "source", {}).get(
                     "event_id"
                 ) in self.suppress_ids.get(room_id, set()):
