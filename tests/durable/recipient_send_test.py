@@ -409,7 +409,9 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 assert shares == [{recipient}]
                 if complete:
                     await sync(member("$leave", "leave", recipient), "leave")
-                    assert isinstance(await send_notice("after-leave"), RoomSendResponse)
+                    assert isinstance(
+                        await send_notice("after-leave"), RoomSendResponse
+                    )
                     assert sent[2][1]["session_id"] != sent[1][1]["session_id"]
                     assert shares == [{recipient}]
             expected_lookups = 1 if echo_during_share or echo_after_send else 2
