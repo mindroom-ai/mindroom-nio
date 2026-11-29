@@ -10,6 +10,7 @@ from unpaddedbase64 import decode_base64
 
 from nio import AsyncClient
 from nio.crypto import Olm
+from nio.durable.model import RecordKind
 from nio.exceptions import (
     LocalProtocolError,
     MembersSyncError,
@@ -142,6 +143,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
     "race",
     [
         "duplicate-at-lookup",
+        "join-at-lookup-with-complete-members",
         "query-fails-at-retry",
         "equal-lookups-with-already-shared-session",
         "leave-at-claim",
@@ -151,6 +153,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
         "echo-at-claim-and-share",
         "echo-after-send",
         "echo-after-send-with-complete-members",
+        "history-loss-before-send",
         "join-at-share",
         "retry-applies-share-policy",
         "repeated",
@@ -177,6 +180,7 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
     tasks = []
     same_lookup = race == "equal-lookups-with-already-shared-session"
     complete = race.endswith("-with-complete-members")
+    join_at_lookup = race == "join-at-lookup-with-complete-members"
     echo_during_share = race == "echo-at-claim-and-share"
     echo_after_send = race.startswith("echo-after-send")
     leave_at_wait = race == "leave-at-wait-with-complete-members"
@@ -229,9 +233,15 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 race in ("duplicate-at-lookup", "query-fails-at-retry") and lookups == 1
             ):
                 await sync(own_join, f"lookup-{lookups}")
+            if join_at_lookup:
+                await sync(other_join, "lookup-join")
             if same_lookup and lookups == 2:
                 joined = dict(reversed(tuple(joined.items())))
             return web.json_response({"joined": joined})
+        if request.path.endswith("/messages") and race == "history-loss-before-send":
+            return web.json_response(
+                {"errcode": "M_FORBIDDEN", "error": "history unavailable"}, status=403
+            )
         if request.path.endswith("/keys/claim"):
             requested = (await request.json())["one_time_keys"]
             if echo_during_share:
@@ -352,6 +362,11 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                     ignore_unverified_devices=True,
                 )
 
+            if join_at_lookup:
+                with pytest.raises(RoomRecipientsChangedError, match="during lookup"):
+                    await nio_client.joined_members(ROOM)
+                assert lookups == 1
+                return
             if same_lookup:
                 assert isinstance(await send_notice("first"), RoomSendResponse)
                 assert not nio_client.olm.should_share_group_session(ROOM)
@@ -401,6 +416,25 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 assert payload["algorithm"] == "m.megolm.v1.aes-sha2"
                 assert payload["ciphertext"]
                 assert "body" not in payload
+            if race == "history-loss-before-send":
+                # The peer left in the gap; the tail only echoes our join.
+                members.remove(recipient)
+                gap = json.loads(
+                    window("$gap", pos="p2", initial=False, prev_batch="w2")
+                )
+                gap["rooms"][ROOM]["limited"] = True
+                await session._accept_response(json.dumps(gap).encode())
+                await session._recovery.advance()
+                loss = await session.next_batch()
+                assert loss and loss.records[0].kind is RecordKind.LOSS
+                assert nio_client.olm.should_share_group_session(ROOM)
+                await session.ack(loss)
+                await session._recovery.advance()
+                await settle(session)
+                assert isinstance(await send_notice("after-gap"), RoomSendResponse)
+                assert lookups == 2
+                assert sent[1][1]["session_id"] != sent[0][1]["session_id"]
+                assert shares == [{recipient}]
             if echo_after_send:
                 await sync(own_join, "own-echo")
                 await sync(peer_join, "peer-echo")

@@ -149,7 +149,7 @@ class Processor:
                         if cached is None or joined != (item.event.state_key in cached):
                             # Base nio invalidates when its complete roster changes.
                             invalidate = not room.members_synced
-                            evict = invalidate or cached is not None
+                            evict = True
                     if invalidate:
                         session.client.invalidate_outbound_session(room_id)
                     if evict:
