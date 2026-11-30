@@ -87,6 +87,7 @@ class DurableSync:
         self.config = config
         self.stream_id = store.stream_id
         self._changed = asyncio.Event()
+        self._closing = False
         self._closed = False
         self._poisoned = False
         self._running: asyncio.Task[None] | None = None
@@ -151,7 +152,7 @@ class DurableSync:
 
     def _assert_active(self) -> None:
         self.client._assert_not_disposed()
-        if self._closed:
+        if self._closing:
             raise LocalProtocolError("durable sync session is closed")
 
     def _decode_response(
@@ -399,13 +400,18 @@ class DurableSync:
         return self._store.next_batch()
 
     @property
+    def closing(self) -> bool:
+        """Whether explicit shutdown of this session has started; stays True once closed."""
+        return self._closing
+
+    @property
     def closed(self) -> bool:
-        """Whether this session has been explicitly closed."""
+        """Whether explicit close() has finished releasing the store lease and disposing the client."""
         return self._closed
 
     @property
     def poisoned(self) -> bool:
-        """Whether a store or transaction failure permanently poisoned this session."""
+        """Whether a durable store write poisoned this session and permanently invalidated its client; stays True across a later close()."""
         return self._poisoned
 
     @property
@@ -468,7 +474,7 @@ class DurableSync:
         # or restarted client is ready without waiting out a quiet long poll.
         accepted = False
         try:
-            while not self._closed:
+            while not self._closing:
                 self._assert_active()
                 if self._store.has_batches():
                     self._changed.clear()
@@ -508,7 +514,7 @@ class DurableSync:
                 await self._source_ready.wait()
                 if self._store.has_batches():
                     continue
-                if self._quiescing or self._closed:
+                if self._quiescing or self._closing:
                     return
                 newly_joined_room = (
                     self._recovery.newly_joined_room()
@@ -832,9 +838,9 @@ class DurableSync:
             self._assert_active()
 
     async def close(self) -> None:
-        if self._closed:
+        if self._closing:
             return
-        self._closed = True
+        self._closing = True
         running = self._running
         try:
             if running is not None and running is not asyncio.current_task():
@@ -846,6 +852,7 @@ class DurableSync:
         finally:
             self._store.close()
             self.client._dispose()
+            self._closed = True
             self._changed.set()
 
 

@@ -69,6 +69,7 @@ async def test_clean_close_disposes_client_without_poisoning_session(tmp_path):
     session = open_session(tmp_path)
     try:
         assert session.client.disposed is False
+        assert session.closing is False
         assert session.closed is False
         assert session.poisoned is False
     finally:
@@ -76,6 +77,45 @@ async def test_clean_close_disposes_client_without_poisoning_session(tmp_path):
     assert session.client.disposed is True
     assert session.closed is True
     assert session.poisoned is False
+
+
+@pytest.mark.asyncio
+async def test_close_releases_store_before_reporting_closed(tmp_path):
+    session = open_session(tmp_path)
+    started = asyncio.Event()
+
+    async def run():
+        started.set()
+        try:
+            await session.run()
+        finally:
+            # close() is awaiting this task and must still hold the store lease.
+            assert session.closed is False
+            assert session.closing is True
+            assert session.client.disposed is False
+            with pytest.raises(
+                LocalProtocolError, match="^durable sync session is closed$"
+            ):
+                await session.next_batch()
+            with pytest.raises(LocalProtocolError, match="lease is already held"):
+                other = open_session(tmp_path)
+                await other.close()
+
+    try:
+        # Leave a batch unacknowledged so the runner waits without polling HTTP.
+        await session._accept_response(response())
+        runner = asyncio.create_task(run())
+        async with asyncio.timeout(5):
+            await started.wait()
+            await session.close()
+        assert runner.cancelled()
+        assert session.closed is True
+        assert session.closing is True
+        assert session.client.disposed is True
+        assert session.poisoned is False
+        await open_session(tmp_path).close()
+    finally:
+        await session.close()
 
 
 @pytest.mark.asyncio
@@ -90,6 +130,7 @@ async def test_sync_commit_failure_stays_poisoned_after_close(tmp_path, monkeypa
         with pytest.raises(RuntimeError, match="sync commit failed"):
             await session._accept_response(response())
         assert session.client.disposed is True
+        assert session.closing is False
         assert session.closed is False
         assert session.poisoned is True
     finally:
