@@ -330,6 +330,11 @@ class Client:
         self.room_account_data_callbacks: list[ClientCallback] = []
 
     @property
+    def disposed(self) -> bool:
+        """Whether this client is permanently invalidated; use a fresh client if so."""
+        return self._disposed
+
+    @property
     def logged_in(self) -> bool:
         """Check if we are logged in.
 

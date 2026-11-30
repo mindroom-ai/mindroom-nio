@@ -3,18 +3,20 @@
 import asyncio
 import json
 import logging
+from uuid import uuid4
 
 import pytest
 from aiohttp import web
 
 from nio import MegolmEvent, TimelineEventProvenance
+from nio.durable import DurableSyncConfig
 from nio.durable.model import RecordKind
 from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session, response
 from .crypto_test import missing_event, publish_account, queue_dummy
 from .recovery_test import baseline, member, message
-from .runner_test import homeserver
+from .runner_test import drain_sync, held_polls, homeserver
 from .sliding_test import settings, settle, window
 
 
@@ -60,6 +62,114 @@ async def test_encrypted_room_save_rolls_back_with_durable_preparation(
         assert reopened._store.input is None
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_clean_close_disposes_client_without_poisoning_session(tmp_path):
+    session = open_session(tmp_path)
+    try:
+        assert session.client.disposed is False
+        assert session.closed is False
+        assert session.poisoned is False
+    finally:
+        await session.close()
+    assert session.client.disposed is True
+    assert session.closed is True
+    assert session.poisoned is False
+
+
+@pytest.mark.asyncio
+async def test_sync_commit_failure_stays_poisoned_after_close(tmp_path, monkeypatch):
+    session = open_session(tmp_path)
+
+    def fail_commit():
+        raise RuntimeError("sync commit failed")
+
+    try:
+        monkeypatch.setattr(session._store.database, "commit", fail_commit)
+        with pytest.raises(RuntimeError, match="sync commit failed"):
+            await session._accept_response(response())
+        assert session.client.disposed is True
+        assert session.closed is False
+        assert session.poisoned is True
+    finally:
+        await session.close()
+    assert session.client.disposed is True
+    assert session.closed is True
+    assert session.poisoned is True
+
+
+@pytest.mark.asyncio
+async def test_local_intent_write_failure_poisons_session(tmp_path, monkeypatch):
+    async def leave(request):
+        assert request.path.endswith("/leave")
+        return web.json_response({})
+
+    async with homeserver(None, membership=leave) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        save_local_intent = session._store.save_local_intent
+
+        def fail_completion(intent, *, create=False):
+            if "sequence" in intent:
+                raise RuntimeError("local intent write failed")
+            save_local_intent(intent, create=create)
+
+        try:
+            await baseline(session)
+            monkeypatch.setattr(session._store, "save_local_intent", fail_completion)
+            with pytest.raises(RuntimeError, match="local intent write failed"):
+                await session.change_membership(
+                    operation_id=uuid4(),
+                    room_id=ROOM,
+                    previous_membership="join",
+                    previous_epoch=0,
+                    current_membership="leave",
+                )
+            assert nio_client.disposed is True
+            assert session.closed is False
+            assert session.poisoned is True
+        finally:
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_external_poisoning_interrupts_sync_long_poll(tmp_path, monkeypatch):
+    sync, next_poll, answers = held_polls("timeout")
+
+    def fail_commit():
+        raise RuntimeError("outbound commit failed")
+
+    async with homeserver(sync) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(
+            tmp_path, nio_client, config=DurableSyncConfig(sync_timeout_ms=30_000)
+        )
+        runner = asyncio.create_task(session.run())
+        try:
+            (await next_poll("0")).set_result(web.Response(body=response()))
+            await drain_sync(session)
+            await next_poll("30000")
+
+            monkeypatch.setattr(session._store.database, "commit", fail_commit)
+            with pytest.raises(RuntimeError, match="outbound commit failed"):
+                with session._outbound.transaction():
+                    pass
+
+            with pytest.raises(LocalProtocolError, match="poisoned"):
+                await asyncio.wait_for(runner, timeout=1)
+            assert nio_client.disposed is True
+            assert session.closed is False
+            assert session.poisoned is True
+        finally:
+            for answer in answers:
+                if not answer.done():
+                    answer.set_result(web.json_response({"next_batch": "s2"}))
+            await session.close()
+            await nio_client.close()
 
 
 @pytest.mark.asyncio

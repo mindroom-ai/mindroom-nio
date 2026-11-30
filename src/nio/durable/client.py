@@ -88,6 +88,7 @@ class DurableSync:
         self.stream_id = store.stream_id
         self._changed = asyncio.Event()
         self._closed = False
+        self._poisoned = False
         self._running: asyncio.Task[None] | None = None
         self._poll: asyncio.Task[bytes] | None = None
         self._quiescing = False
@@ -139,6 +140,14 @@ class DurableSync:
                 self.client.invited_rooms[room_id] = room
             else:
                 self.client.rooms[room_id] = room
+
+    def _poison(self) -> None:
+        self._poisoned = True
+        self.client._dispose()
+        self._store.close()
+        if self._poll is not None:
+            self._poll.cancel()
+        self._changed.set()
 
     def _assert_active(self) -> None:
         self.client._assert_not_disposed()
@@ -388,6 +397,16 @@ class DurableSync:
     async def next_batch(self) -> SyncBatch | None:
         self._assert_active()
         return self._store.next_batch()
+
+    @property
+    def closed(self) -> bool:
+        """Whether this session has been explicitly closed."""
+        return self._closed
+
+    @property
+    def poisoned(self) -> bool:
+        """Whether a store or transaction failure permanently poisoned this session."""
+        return self._poisoned
 
     @property
     def cursor(self) -> str | None:
@@ -787,9 +806,7 @@ class DurableSync:
             self._changed.set()
             return True
         except BaseException:
-            self.client._dispose()
-            self._store.close()
-            self._changed.set()
+            self._poison()
             raise
 
     async def quiesce(self) -> None:

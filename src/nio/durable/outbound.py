@@ -64,9 +64,7 @@ class OutboundCrypto:
             with self.store.transaction():
                 yield
         except BaseException:
-            self.client._dispose()
-            self.store.close()
-            self.session._changed.set()
+            self.session._poison()
             raise
 
     def change_key_share(self, event: RoomKeyRequest, cancel: bool = False) -> bool:

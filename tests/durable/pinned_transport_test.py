@@ -343,6 +343,35 @@ async def seed_session(nio_client, owner, keys):
 
 
 @pytest.mark.asyncio
+async def test_ordinary_encrypted_send_store_failure_disposes_client(
+    tmp_path, peer, monkeypatch
+):
+    peer_olm, keys = peer
+
+    async def query(request):
+        return web.json_response(query_body(keys))
+
+    def fail_save(*args):
+        raise RuntimeError("Olm session write failed")
+
+    async with homeserver(None, query=query) as (url, _):
+        async with transport_client(tmp_path, url, False) as (nio_client, _):
+            await nio_client.keys_query({PEER})
+            device = nio_client.olm.device_store[PEER]["OTHER"]
+            key = next(iter(keys["one_time_keys"].values()))["key"]
+            nio_client.olm.create_session(key, device.curve25519)
+
+            assert nio_client.disposed is False
+            monkeypatch.setattr(nio_client.store, "save_session", fail_save)
+            with pytest.raises(RuntimeError, match="Olm session write failed"):
+                await nio_client.encrypted_to_device(
+                    notice(),
+                    recipient_ed25519=peer_olm.account.identity_keys["ed25519"],
+                )
+            assert nio_client.disposed is True
+
+
+@pytest.mark.asyncio
 async def test_encrypted_send_rollback_keeps_session_and_request_atomic(
     tmp_path, peer, monkeypatch
 ):

@@ -116,9 +116,7 @@ class Recovery:
         ]
 
     def _poison(self) -> None:
-        self.session.client._dispose()
-        self.session._store.close()
-        self.session._changed.set()
+        self.session._poison()
 
     def _loss(
         self,
