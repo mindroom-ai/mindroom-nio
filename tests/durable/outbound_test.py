@@ -270,7 +270,9 @@ async def test_failed_public_trust_commit_discards_client_and_restores_from_sqli
         commit_failure.setattr(session._store.database, "commit", fail_commit)
         with pytest.raises(RuntimeError, match="injected commit failure"):
             getattr(nio_client, failed_change)(device)
-    assert nio_client._disposed
+    assert nio_client.disposed is True
+    assert session.closed is False
+    assert session.poisoned is True
     await session.close()
     await nio_client.close()
 
