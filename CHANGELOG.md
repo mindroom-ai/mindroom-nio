@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.6
+
+- Add read-only `Client.disposed` and `DurableSync.closing`, `DurableSync.closed`, and `DurableSync.poisoned` properties so callers can distinguish a poisoned durable session or disposed client from an explicit clean `close()`. `DurableSync.closed` is set only after `close()` releases the durable store lease and disposes the client, while `DurableSync.poisoned` stays `True` across subsequent `close()` calls and `False` on clean close.
+- Unify durable-sync poisoning through `DurableSync._poison()`, cancelling any active long-poll task so `DurableSync.run()` fails promptly when outbound crypto or local-intent persistence poisons the session instead of waiting out `sync_timeout_ms`.
+
 ## 1.4.5
 
 - Durable sync no longer rotates a room's outbound Megolm session or drops its recipient snapshot when a sync batch carries an unchanged member event, as Sliding Sync `$LAZY` `required_state` does for every timeline sender. Before, each batch rotated the session, so an encrypted send or streaming edit failed with `RoomRecipientsChangedError` once two batches landed during one share. A member event that disagrees with the cached roster, a missing roster, own-membership changes and deleted-member stubs still invalidate as before. Recovery after sync loss now drops the room's recipient snapshot and invalidates its outbound session too.
