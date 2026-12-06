@@ -23,7 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import ClassVar
 
-from peewee import DoesNotExist, SqliteDatabase
+from peewee import DoesNotExist, Model, SqliteDatabase
 from playhouse.sqliteq import SqliteQueueDatabase
 
 from ..crypto import (
@@ -55,6 +55,35 @@ from . import (
     SyncTokens,
 )
 from ._sqlite_lease import FileLease, LeasedSqliteDatabase, check_ordinary_database
+
+
+def _schema_is_current(
+    database: SqliteDatabase,
+    tables: set[str],
+    models: Iterable[type[Model]],
+    version: int,
+) -> bool:
+    required_models: set[type[Model]] = {*models, StoreVersion}
+    if not required_models <= _BUILTIN_STORE_MODELS:
+        return False
+    if not {model._meta.table_name for model in required_models} <= tables:
+        return False
+    row = database.execute_sql("SELECT version FROM storeversion LIMIT 1").fetchone()
+    if row is None or row[0] < version:
+        return False
+
+    indexes = {
+        name
+        for (name,) in database.execute_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )
+    }
+    # Match the explicit indexes Peewee's SchemaManager creates.
+    return all(
+        getattr(index, "_name", None) in indexes
+        for model in required_models
+        for index in model._meta.fields_to_index()
+    )
 
 
 def use_database(fn):
@@ -163,17 +192,24 @@ class MatrixStore:
     def _post_init_ordinary_store(self) -> None:
         self.database = self._create_database()
         self.database.connect()
+        tables = set(self.database.get_tables())
 
-        if "NioIngestMeta" in self.database.get_tables():
+        if "NioIngestMeta" in tables:
             raise LocalProtocolError(
                 "this database is owned by ingestion v1; direct legacy store "
                 "construction is unsupported"
             )
 
-        if "NioDurableMeta" in self.database.get_tables():
+        if "NioDurableMeta" in tables:
             raise LocalProtocolError("this database requires a durable sync session")
 
-        self._initialize_schema()
+        if not (
+            type(self) in (MatrixStore, SqliteStore, DefaultStore)
+            and _schema_is_current(
+                self.database, tables, self.models, self.store_version
+            )
+        ):
+            self._initialize_schema()
 
     def _initialize_schema(self) -> None:
         """Initialize normal crypto tables on the store's bound connection."""
@@ -1212,3 +1248,6 @@ class SqliteMemoryStore(SqliteStore):
                 "secure_delete": 1,
             },
         )
+
+
+_BUILTIN_STORE_MODELS: frozenset[type[Model]] = frozenset(SqliteStore.models)

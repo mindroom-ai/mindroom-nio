@@ -1,6 +1,7 @@
 """Crash boundaries and ownership of the compact durable store."""
 
 import shutil
+from contextlib import closing
 from uuid import UUID
 
 import pytest
@@ -8,7 +9,7 @@ from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable.model import RecordKind, SyncRecord
-from nio.durable.store import DurableStore
+from nio.durable.store import DurableStore, _Database
 from nio.exceptions import LocalProtocolError
 from nio.store import DefaultStore, SqliteStore
 
@@ -234,6 +235,13 @@ def test_account_binding_survives_a_store_without_crypto_keys(tmp_path):
         )
 
 
+def test_reopen_rejects_unsupported_durable_version(tmp_path):
+    with closing(open_store(tmp_path)) as store, store.transaction():
+        store.database.execute_sql("UPDATE NioDurableMeta SET version = 2")
+    with pytest.raises(LocalProtocolError, match="unsupported durable store version"):
+        open_store(tmp_path)
+
+
 def test_closed_matrix_store_cannot_reopen_without_ownership(tmp_path):
     store = open_store(tmp_path)
     store.close()
@@ -282,6 +290,36 @@ def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
             )
         finally:
             store.close()
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "DROP TABLE devicetruststate", "DROP INDEX devicekeys_account_id"]
+)
+def test_durable_reopen_writes_only_for_schema_repair(tmp_path, monkeypatch, damage):
+    with closing(open_store(tmp_path)) as store:
+        stream_id = store.stream_id
+        if damage:
+            store.database.execute_sql(damage)
+
+    statements = []
+    connect = _Database._connect
+
+    def traced_connect(database):
+        connection = connect(database)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(_Database, "_connect", traced_connect)
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.stream_id == stream_id
+        assert "PRAGMA journal_mode=WAL" not in statements
+        assert ("BEGIN IMMEDIATE" in statements) == bool(damage)
+        assert any(sql.startswith("CREATE ") for sql in statements) == bool(damage)
+        assert sum("sqlite_master WHERE type='table'" in sql for sql in statements) == 1
+        assert "devicetruststate" in reopened.database.get_tables()
+        assert "devicekeys_account_id" in {
+            index.name for index in reopened.database.get_indexes("devicekeys")
+        }
 
 
 def durable_ack(store):

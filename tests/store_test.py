@@ -1,13 +1,15 @@
 import copy
+import logging
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
 import pytest
 from helpers import faker
-from peewee import SqliteDatabase
+from peewee import Model, TextField
 
 from nio.crypto import (
     InboundGroupSession,
@@ -18,7 +20,7 @@ from nio.crypto import (
     OutgoingKeyRequest,
     TrustState,
 )
-from nio.exceptions import LocalProtocolError, OlmTrustError
+from nio.exceptions import OlmTrustError
 from nio.store import (
     DefaultStore,
     Ed25519Key,
@@ -74,6 +76,113 @@ def test_disk_store_uses_fast_secure_delete(sqlstore):
     cursor = sqlstore.database.execute_sql("PRAGMA secure_delete")
 
     assert cursor.fetchone() == (2,)
+
+
+@pytest.mark.parametrize("store_class", [MatrixStore, SqliteStore, DefaultStore])
+@pytest.mark.parametrize("version_offset", [0, 1])
+def test_reopen_current_schema_without_ddl(
+    tmp_path, caplog, store_class, version_offset
+):
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    version = store_class.store_version + version_offset
+    with closing(store_class(*args).database) as database:
+        database.execute_sql("UPDATE storeversion SET version = ?", (version,))
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG, logger="peewee"),
+        closing(store_class(*args).database) as database,
+    ):
+        assert not any(
+            ddl in caplog.text
+            for ddl in ("CREATE TABLE", "CREATE INDEX", "CREATE UNIQUE INDEX")
+        )
+        assert caplog.text.count("sqlite_master WHERE type=? ORDER BY name") == 1
+        assert database.execute_sql("SELECT version FROM storeversion").fetchone() == (
+            version,
+        )
+
+
+@pytest.mark.parametrize("store_class", [MatrixStore, SqliteStore, DefaultStore])
+def test_reopen_repairs_each_missing_index(tmp_path, store_class):
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    explicit_indexes = (
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL"
+    )
+    with closing(store_class(*args).database) as database:
+        indexes = database.execute_sql(explicit_indexes).fetchall()
+    assert indexes
+
+    for (name,) in indexes:
+        with closing(store_class(*args).database) as database:
+            database.execute_sql(f'DROP INDEX "{name}"')
+        with closing(store_class(*args).database) as reopened:
+            assert (name,) in reopened.execute_sql(explicit_indexes).fetchall()
+
+
+def test_reopen_with_custom_model_runs_schema_ddl(tmp_path, caplog):
+    class CustomRecord(Model):
+        key = TextField(unique=True)
+
+    class CustomStore(SqliteStore):
+        models = SqliteStore.models + [CustomRecord]
+
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    with closing(CustomStore(*args).database) as database:
+        indexes = database.get_indexes("customrecord")
+        assert [(i.name, i.unique) for i in indexes] == [("customrecord_key", True)]
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="peewee"),
+        closing(CustomStore(*args).database) as database,
+    ):
+        assert 'CREATE TABLE IF NOT EXISTS "customrecord"' in caplog.text
+        assert 'CREATE UNIQUE INDEX IF NOT EXISTS "customrecord_key"' in caplog.text
+        database.execute_sql('DROP INDEX "customrecord_key"')
+
+    with closing(CustomStore(*args).database) as database:
+        indexes = database.get_indexes("customrecord")
+        assert [(i.name, i.unique) for i in indexes] == [("customrecord_key", True)]
+
+
+def test_reopen_calls_custom_no_argument_schema_initializer(tmp_path):
+    class CustomStore(SqliteStore):
+        def _initialize_schema(self) -> None:
+            super()._initialize_schema()
+            self.custom_schema_initialized = True
+
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    SqliteStore(*args).database.close()
+
+    reopened = CustomStore(*args)
+    with closing(reopened.database):
+        assert reopened.custom_schema_initialized
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP TABLE devicetruststate",
+        "DELETE FROM storeversion",
+        "UPDATE storeversion SET version = 1",
+        "UPDATE storeversion SET version = 2",
+    ],
+)
+def test_reopen_repairs_incomplete_or_old_schema(tmp_path, caplog, damage):
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    with closing(SqliteStore(*args).database) as database:
+        database.execute_sql(damage)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="peewee"),
+        closing(SqliteStore(*args).database) as database,
+    ):
+        assert "CREATE TABLE" in caplog.text
+        if damage.endswith("= 1"):
+            assert 'DROP TABLE IF EXISTS "devicekeys"' in caplog.text
+        assert "devicetruststate" in database.get_tables()
+        version = database.execute_sql("SELECT version FROM storeversion").fetchone()
+        assert version == (SqliteStore.store_version,)
 
 
 def test_concurrent_encrypted_room_saves_keep_databases_isolated(tmp_path, monkeypatch):
