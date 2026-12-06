@@ -23,7 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import ClassVar
 
-from peewee import DoesNotExist, SqliteDatabase
+from peewee import DoesNotExist, Model, SqliteDatabase
 from playhouse.sqliteq import SqliteQueueDatabase
 
 from ..crypto import (
@@ -55,6 +55,20 @@ from . import (
     SyncTokens,
 )
 from ._sqlite_lease import FileLease, LeasedSqliteDatabase, check_ordinary_database
+
+
+def _schema_is_current(
+    database: SqliteDatabase,
+    tables: set[str],
+    models: Iterable[type[Model]],
+    version: int,
+) -> bool:
+    expected = {model._meta.table_name for model in models}
+    expected.add(StoreVersion._meta.table_name)
+    if not expected <= tables:
+        return False
+    row = database.execute_sql("SELECT version FROM storeversion LIMIT 1").fetchone()
+    return row is not None and row[0] >= version
 
 
 def use_database(fn):
@@ -163,20 +177,27 @@ class MatrixStore:
     def _post_init_ordinary_store(self) -> None:
         self.database = self._create_database()
         self.database.connect()
+        tables = set(self.database.get_tables())
 
-        if "NioIngestMeta" in self.database.get_tables():
+        if "NioIngestMeta" in tables:
             raise LocalProtocolError(
                 "this database is owned by ingestion v1; direct legacy store "
                 "construction is unsupported"
             )
 
-        if "NioDurableMeta" in self.database.get_tables():
+        if "NioDurableMeta" in tables:
             raise LocalProtocolError("this database requires a durable sync session")
 
-        self._initialize_schema()
+        self._initialize_schema(existing_tables=tables)
 
-    def _initialize_schema(self) -> None:
+    def _initialize_schema(self, *, existing_tables: set[str] | None = None) -> None:
         """Initialize normal crypto tables on the store's bound connection."""
+        if existing_tables is None:
+            existing_tables = set(self.database.get_tables())
+        if _schema_is_current(
+            self.database, existing_tables, self.models, self.store_version
+        ):
+            return
 
         store_version = self._get_store_version()
 

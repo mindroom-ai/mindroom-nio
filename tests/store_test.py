@@ -1,7 +1,9 @@
 import copy
+import logging
 import os
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Barrier
 
@@ -74,6 +76,53 @@ def test_disk_store_uses_fast_secure_delete(sqlstore):
     cursor = sqlstore.database.execute_sql("PRAGMA secure_delete")
 
     assert cursor.fetchone() == (2,)
+
+
+@pytest.mark.parametrize("store_class", [SqliteStore, DefaultStore])
+@pytest.mark.parametrize("version_offset", [0, 1])
+def test_reopen_current_schema_without_ddl(
+    tmp_path, caplog, store_class, version_offset
+):
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    version = store_class.store_version + version_offset
+    with closing(store_class(*args).database) as database:
+        database.execute_sql("UPDATE storeversion SET version = ?", (version,))
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="peewee"),
+        closing(store_class(*args).database) as database,
+    ):
+        assert "CREATE TABLE" not in caplog.text
+        assert caplog.text.count("sqlite_master") == 1
+        assert database.execute_sql("SELECT version FROM storeversion").fetchone() == (
+            version,
+        )
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "DROP TABLE devicetruststate",
+        "DELETE FROM storeversion",
+        "UPDATE storeversion SET version = 1",
+        "UPDATE storeversion SET version = 2",
+    ],
+)
+def test_reopen_repairs_incomplete_or_old_schema(tmp_path, caplog, damage):
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    with closing(SqliteStore(*args).database) as database:
+        database.execute_sql(damage)
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="peewee"),
+        closing(SqliteStore(*args).database) as database,
+    ):
+        assert "CREATE TABLE" in caplog.text
+        if damage.endswith("= 1"):
+            assert 'DROP TABLE IF EXISTS "devicekeys"' in caplog.text
+        assert "devicetruststate" in database.get_tables()
+        version = database.execute_sql("SELECT version FROM storeversion").fetchone()
+        assert version == (SqliteStore.store_version,)
 
 
 def test_concurrent_encrypted_room_saves_keep_databases_isolated(tmp_path, monkeypatch):

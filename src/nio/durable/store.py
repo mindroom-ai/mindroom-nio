@@ -6,7 +6,7 @@ import json
 import os
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +26,7 @@ from ..store import (
     SqliteStore,
 )
 from ..store._sqlite_lease import FileLease
+from ..store.database import _schema_is_current
 from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_records
 
 
@@ -65,14 +66,16 @@ class _MatrixStore(SqliteStore):
         device_id: str,
         path: Path,
         pickle_key: str,
+        schema_init_tables: set[str] | None,
     ) -> None:
-        self._bound_database = database
+        self.database = database
+        self._schema_init_tables = schema_init_tables
         super().__init__(user_id, device_id, str(path.parent), pickle_key, path.name)
 
     def __post_init__(self) -> None:
         self.database_path = str(Path(self.store_path) / self.database_name)
-        self.database = self._bound_database
-        self._initialize_schema()
+        if self._schema_init_tables is not None:
+            self._initialize_schema(existing_tables=self._schema_init_tables)
 
 
 class DurableStore:
@@ -132,15 +135,13 @@ class DurableStore:
                     raise LocalProtocolError(
                         "durable store account/device identity mismatch"
                     )
-            with self.database.atomic("IMMEDIATE"):
-                if "NioDurableMeta" not in tables:
-                    self._check_legacy_recovery(tables)
-                self.matrix = _MatrixStore(
-                    self.database, user_id, device_id, self.path, pickle_key
-                )
-                # Authenticate an existing pickle before writing the adoption marker.
-                self.matrix.load_account()
-                if "NioDurableMeta" in tables:
+            adopted = "NioDurableMeta" in tables
+            schema_current = adopted and _schema_is_current(
+                self.database, tables, _MatrixStore.models, _MatrixStore.store_version
+            )
+            # The lifetime lease already excludes other supported writers.
+            with nullcontext() if schema_current else self.database.atomic("IMMEDIATE"):
+                if adopted:
                     row = self.database.execute_sql(
                         "SELECT version, stream_id, consumer_id, user_id, device_id "
                         "FROM NioDurableMeta WHERE id = 1"
@@ -155,11 +156,24 @@ class DurableStore:
                         )
                     self.stream_id = UUID(row[1])
                 else:
+                    self._check_legacy_recovery(tables)
+                self.matrix = _MatrixStore(
+                    self.database,
+                    user_id,
+                    device_id,
+                    self.path,
+                    pickle_key,
+                    schema_init_tables=None if schema_current else tables,
+                )
+                # Authenticate an existing pickle before writing the adoption marker.
+                self.matrix.load_account()
+                if not adopted:
                     self.stream_id = uuid4()
                     self._create_schema(consumer_id, user_id, device_id)
                     if source_store_class is DefaultStore:
                         self._adopt_trust(user_id, device_id)
-            self.database.execute_sql("PRAGMA journal_mode=WAL")
+            if self.database.pragma("journal_mode").lower() != "wal":
+                self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
         except BaseException:
             self.close()
