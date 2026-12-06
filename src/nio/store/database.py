@@ -23,7 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import ClassVar
 
-from peewee import DoesNotExist, Index, Model, SqliteDatabase, Table
+from peewee import DoesNotExist, Model, SqliteDatabase
 from playhouse.sqliteq import SqliteQueueDatabase
 
 from ..crypto import (
@@ -64,7 +64,7 @@ def _schema_is_current(
     version: int,
 ) -> bool:
     required_models: set[type[Model]] = {*models, StoreVersion}
-    if any(model._meta.schema is not None for model in required_models):
+    if not required_models <= _BUILTIN_STORE_MODELS:
         return False
     if not {model._meta.table_name for model in required_models} <= tables:
         return False
@@ -78,16 +78,9 @@ def _schema_is_current(
             "SELECT name FROM sqlite_master WHERE type = 'index'"
         )
     }
-    # Use the same list as Peewee's SchemaManager. Leave unnamed SQL nodes and
-    # indexes targeting a schema outside this catalog to the normal DDL path.
+    # Match the explicit indexes Peewee's SchemaManager creates.
     return all(
-        isinstance(index, Index)
-        and getattr(index, "_schema", None) is None
-        and (
-            not isinstance(table := getattr(index, "_table", None), Table)
-            or getattr(table, "_schema", None) is None
-        )
-        and getattr(index, "_name", None) in indexes
+        getattr(index, "_name", None) in indexes
         for model in required_models
         for index in model._meta.fields_to_index()
     )
@@ -1255,3 +1248,6 @@ class SqliteMemoryStore(SqliteStore):
                 "secure_delete": 1,
             },
         )
+
+
+_BUILTIN_STORE_MODELS: frozenset[type[Model]] = frozenset(SqliteStore.models)

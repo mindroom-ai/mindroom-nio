@@ -9,7 +9,7 @@ from threading import Barrier
 
 import pytest
 from helpers import faker
-from peewee import Index, Model, SqliteDatabase, Table, TextField
+from peewee import Model, TextField
 
 from nio.crypto import (
     InboundGroupSession,
@@ -20,7 +20,7 @@ from nio.crypto import (
     OutgoingKeyRequest,
     TrustState,
 )
-from nio.exceptions import LocalProtocolError, OlmTrustError
+from nio.exceptions import OlmTrustError
 from nio.store import (
     DefaultStore,
     Ed25519Key,
@@ -40,22 +40,6 @@ BOB_ONETIME = "6QlQw3mGUveS735k/JDaviuoaih5eEi6S1J65iHjfgU"
 TEST_ROOM = "!test:example.org"
 TEST_ROOM_2 = "!test2:example.org"
 TEST_FORWARDING_CHAIN = [BOB_CURVE, BOB_ONETIME]
-
-
-class IndexedRecord(Model):
-    key = TextField(unique=True, column_name="lookup_key")
-    namespace = TextField(index=True)
-    value = TextField()
-
-    class Meta:
-        indexes = ((("namespace", "value"), True),)
-
-
-IndexedRecord.add_index(Index("lookup by value", "indexedrecord", ("value",)))
-
-
-class IndexedStore(SqliteStore):
-    models = SqliteStore.models + [IndexedRecord]
 
 
 @pytest.fixture
@@ -94,9 +78,7 @@ def test_disk_store_uses_fast_secure_delete(sqlstore):
     assert cursor.fetchone() == (2,)
 
 
-@pytest.mark.parametrize(
-    "store_class", [MatrixStore, SqliteStore, DefaultStore, IndexedStore]
-)
+@pytest.mark.parametrize("store_class", [MatrixStore, SqliteStore, DefaultStore])
 @pytest.mark.parametrize("version_offset", [0, 1])
 def test_reopen_current_schema_without_ddl(
     tmp_path, caplog, store_class, version_offset
@@ -120,9 +102,7 @@ def test_reopen_current_schema_without_ddl(
         )
 
 
-@pytest.mark.parametrize(
-    "store_class", [MatrixStore, SqliteStore, DefaultStore, IndexedStore]
-)
+@pytest.mark.parametrize("store_class", [MatrixStore, SqliteStore, DefaultStore])
 def test_reopen_repairs_each_missing_index(tmp_path, store_class):
     args = (BOB_ID, BOB_DEVICE, str(tmp_path))
     explicit_indexes = (
@@ -138,62 +118,30 @@ def test_reopen_repairs_each_missing_index(tmp_path, store_class):
         with closing(store_class(*args).database) as reopened:
             assert (name,) in reopened.execute_sql(explicit_indexes).fetchall()
 
-    if store_class is IndexedStore:
-        with closing(store_class(*args).database) as database:
-            for value in ("old", "new"):
-                database.execute_sql(
-                    "INSERT INTO indexedrecord (lookup_key, namespace, value) VALUES ('key', 'ns', ?) "
-                    "ON CONFLICT (lookup_key) DO UPDATE SET value = excluded.value",
-                    (value,),
-                )
-            assert database.execute_sql(
-                "SELECT value FROM indexedrecord"
-            ).fetchall() == [("new",)]
 
+def test_reopen_with_custom_model_runs_schema_ddl(tmp_path, caplog):
+    class CustomRecord(Model):
+        key = TextField(unique=True)
 
-@pytest.mark.parametrize("model_in_aux", [True, False], ids=["model", "index-only"])
-def test_reopen_repairs_attached_schema(tmp_path, model_in_aux):
-    class AuxRecord(Model):
-        key = TextField(unique=model_in_aux)
-
-        class Meta:
-            schema = "aux" if model_in_aux else None
-
-    if not model_in_aux:
-        AuxRecord.add_index(
-            Index(
-                "auxrecord_key",
-                Table("auxrecord", schema="aux"),
-                ("key",),
-                unique=True,
-            )
-        )
-
-    aux_path = str(tmp_path / "aux.db")
-
-    class AttachedStore(SqliteStore):
-        models = SqliteStore.models + [AuxRecord]
-
-        def _create_database(self):
-            database = super()._create_database()
-            database.attach(aux_path, "aux")
-            return database
+    class CustomStore(SqliteStore):
+        models = SqliteStore.models + [CustomRecord]
 
     args = (BOB_ID, BOB_DEVICE, str(tmp_path))
-    with closing(SqliteStore(*args).database) as database:
-        # Same names in main must not hide missing objects in aux.
-        database.execute_sql("CREATE TABLE main.auxrecord (key TEXT)")
-        database.execute_sql(
-            "CREATE UNIQUE INDEX main.auxrecord_key ON auxrecord (key)"
-        )
-        if not model_in_aux:
-            database.attach(aux_path, "aux")
-            database.execute_sql("CREATE TABLE aux.auxrecord (key TEXT)")
+    with closing(CustomStore(*args).database) as database:
+        indexes = database.get_indexes("customrecord")
+        assert [(i.name, i.unique) for i in indexes] == [("customrecord_key", True)]
 
-    with closing(AttachedStore(*args).database) as database:
-        assert "auxrecord" in database.get_tables(schema="aux")
-        indexes = database.get_indexes("auxrecord", schema="aux")
-        assert [(i.name, i.unique) for i in indexes] == [("auxrecord_key", True)]
+    with (
+        caplog.at_level(logging.DEBUG, logger="peewee"),
+        closing(CustomStore(*args).database) as database,
+    ):
+        assert 'CREATE TABLE IF NOT EXISTS "customrecord"' in caplog.text
+        assert 'CREATE UNIQUE INDEX IF NOT EXISTS "customrecord_key"' in caplog.text
+        database.execute_sql('DROP INDEX "customrecord_key"')
+
+    with closing(CustomStore(*args).database) as database:
+        indexes = database.get_indexes("customrecord")
+        assert [(i.name, i.unique) for i in indexes] == [("customrecord_key", True)]
 
 
 @pytest.mark.parametrize(
