@@ -9,7 +9,7 @@ from threading import Barrier
 
 import pytest
 from helpers import faker
-from peewee import Index, Model, SqliteDatabase, TextField
+from peewee import Index, Model, SqliteDatabase, Table, TextField
 
 from nio.crypto import (
     InboundGroupSession,
@@ -149,6 +149,51 @@ def test_reopen_repairs_each_missing_index(tmp_path, store_class):
             assert database.execute_sql(
                 "SELECT value FROM indexedrecord"
             ).fetchall() == [("new",)]
+
+
+@pytest.mark.parametrize("model_in_aux", [True, False], ids=["model", "index-only"])
+def test_reopen_repairs_attached_schema(tmp_path, model_in_aux):
+    class AuxRecord(Model):
+        key = TextField(unique=model_in_aux)
+
+        class Meta:
+            schema = "aux" if model_in_aux else None
+
+    if not model_in_aux:
+        AuxRecord.add_index(
+            Index(
+                "auxrecord_key",
+                Table("auxrecord", schema="aux"),
+                ("key",),
+                unique=True,
+            )
+        )
+
+    aux_path = str(tmp_path / "aux.db")
+
+    class AttachedStore(SqliteStore):
+        models = SqliteStore.models + [AuxRecord]
+
+        def _create_database(self):
+            database = super()._create_database()
+            database.attach(aux_path, "aux")
+            return database
+
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    with closing(SqliteStore(*args).database) as database:
+        # Same names in main must not hide missing objects in aux.
+        database.execute_sql("CREATE TABLE main.auxrecord (key TEXT)")
+        database.execute_sql(
+            "CREATE UNIQUE INDEX main.auxrecord_key ON auxrecord (key)"
+        )
+        if not model_in_aux:
+            database.attach(aux_path, "aux")
+            database.execute_sql("CREATE TABLE aux.auxrecord (key TEXT)")
+
+    with closing(AttachedStore(*args).database) as database:
+        assert "auxrecord" in database.get_tables(schema="aux")
+        indexes = database.get_indexes("auxrecord", schema="aux")
+        assert [(i.name, i.unique) for i in indexes] == [("auxrecord_key", True)]
 
 
 @pytest.mark.parametrize(

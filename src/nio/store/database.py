@@ -23,7 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import ClassVar
 
-from peewee import DoesNotExist, Index, Model, SqliteDatabase
+from peewee import DoesNotExist, Index, Model, SqliteDatabase, Table
 from playhouse.sqliteq import SqliteQueueDatabase
 
 from ..crypto import (
@@ -64,6 +64,8 @@ def _schema_is_current(
     version: int,
 ) -> bool:
     required_models: set[type[Model]] = {*models, StoreVersion}
+    if any(model._meta.schema is not None for model in required_models):
+        return False
     if not {model._meta.table_name for model in required_models} <= tables:
         return False
     row = database.execute_sql("SELECT version FROM storeversion LIMIT 1").fetchone()
@@ -76,10 +78,16 @@ def _schema_is_current(
             "SELECT name FROM sqlite_master WHERE type = 'index'"
         )
     }
-    # Use the same list as Peewee's SchemaManager. Raw SQL nodes don't expose
-    # an index name, so leave those declarations to the normal DDL path.
+    # Use the same list as Peewee's SchemaManager. Leave unnamed SQL nodes and
+    # indexes targeting a schema outside this catalog to the normal DDL path.
     return all(
-        isinstance(index, Index) and getattr(index, "_name", None) in indexes
+        isinstance(index, Index)
+        and getattr(index, "_schema", None) is None
+        and (
+            not isinstance(table := getattr(index, "_table", None), Table)
+            or getattr(table, "_schema", None) is None
+        )
+        and getattr(index, "_name", None) in indexes
         for model in required_models
         for index in model._meta.fields_to_index()
     )
