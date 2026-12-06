@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.7
+
+- Skip redundant SQLite schema DDL when reopening an exact built-in `MatrixStore`, `SqliteStore`, or `DefaultStore` whose required tables, `storeversion >= store_version`, and explicit Peewee indexes already exist. Missing tables or indexes, older store versions, and custom store subclasses or models continue to run the full DDL and upgrade path.
+- In `DurableStore.__init__`, skip the constructor `BEGIN IMMEDIATE` write transaction when the database is already adopted and schema-current, and skip `PRAGMA journal_mode=WAL` when the database is already in WAL mode (keeping `PRAGMA synchronous=FULL` per connection and retaining `BEGIN IMMEDIATE` for adoption and schema repair).
+
 ## 1.4.6
 
 - Add read-only `Client.disposed` and `DurableSync.closing`, `DurableSync.closed`, and `DurableSync.poisoned` properties so callers can distinguish a poisoned durable session or disposed client from an explicit clean `close()`. `DurableSync.closed` is set only after `close()` releases the durable store lease and disposes the client, while `DurableSync.poisoned` stays `True` across subsequent `close()` calls and `False` on clean close.
