@@ -144,6 +144,20 @@ def test_reopen_with_custom_model_runs_schema_ddl(tmp_path, caplog):
         assert [(i.name, i.unique) for i in indexes] == [("customrecord_key", True)]
 
 
+def test_reopen_calls_custom_no_argument_schema_initializer(tmp_path):
+    class CustomStore(SqliteStore):
+        def _initialize_schema(self) -> None:
+            super()._initialize_schema()
+            self.custom_schema_initialized = True
+
+    args = (BOB_ID, BOB_DEVICE, str(tmp_path))
+    SqliteStore(*args).database.close()
+
+    reopened = CustomStore(*args)
+    with closing(reopened.database):
+        assert reopened.custom_schema_initialized
+
+
 @pytest.mark.parametrize(
     "damage",
     [

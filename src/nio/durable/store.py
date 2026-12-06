@@ -66,16 +66,16 @@ class _MatrixStore(SqliteStore):
         device_id: str,
         path: Path,
         pickle_key: str,
-        schema_init_tables: set[str] | None,
+        schema_current: bool,
     ) -> None:
         self.database = database
-        self._schema_init_tables = schema_init_tables
+        self._schema_current = schema_current
         super().__init__(user_id, device_id, str(path.parent), pickle_key, path.name)
 
     def __post_init__(self) -> None:
         self.database_path = str(Path(self.store_path) / self.database_name)
-        if self._schema_init_tables is not None:
-            self._initialize_schema(existing_tables=self._schema_init_tables)
+        if not self._schema_current:
+            self._initialize_schema()
 
 
 class DurableStore:
@@ -163,7 +163,7 @@ class DurableStore:
                     device_id,
                     self.path,
                     pickle_key,
-                    schema_init_tables=None if schema_current else tables,
+                    schema_current=schema_current,
                 )
                 # Authenticate an existing pickle before writing the adoption marker.
                 self.matrix.load_account()

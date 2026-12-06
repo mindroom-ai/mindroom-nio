@@ -203,16 +203,16 @@ class MatrixStore:
         if "NioDurableMeta" in tables:
             raise LocalProtocolError("this database requires a durable sync session")
 
-        self._initialize_schema(existing_tables=tables)
-
-    def _initialize_schema(self, *, existing_tables: set[str] | None = None) -> None:
-        """Initialize normal crypto tables on the store's bound connection."""
-        if existing_tables is None:
-            existing_tables = set(self.database.get_tables())
-        if _schema_is_current(
-            self.database, existing_tables, self.models, self.store_version
+        if not (
+            type(self) in (MatrixStore, SqliteStore, DefaultStore)
+            and _schema_is_current(
+                self.database, tables, self.models, self.store_version
+            )
         ):
-            return
+            self._initialize_schema()
+
+    def _initialize_schema(self) -> None:
+        """Initialize normal crypto tables on the store's bound connection."""
 
         store_version = self._get_store_version()
 
