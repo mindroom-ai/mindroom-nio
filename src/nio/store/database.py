@@ -23,7 +23,7 @@ from functools import wraps
 from pathlib import Path
 from typing import ClassVar
 
-from peewee import DoesNotExist, Model, SqliteDatabase
+from peewee import DoesNotExist, Index, Model, SqliteDatabase
 from playhouse.sqliteq import SqliteQueueDatabase
 
 from ..crypto import (
@@ -63,12 +63,26 @@ def _schema_is_current(
     models: Iterable[type[Model]],
     version: int,
 ) -> bool:
-    expected = {model._meta.table_name for model in models}
-    expected.add(StoreVersion._meta.table_name)
-    if not expected <= tables:
+    required_models: set[type[Model]] = {*models, StoreVersion}
+    if not {model._meta.table_name for model in required_models} <= tables:
         return False
     row = database.execute_sql("SELECT version FROM storeversion LIMIT 1").fetchone()
-    return row is not None and row[0] >= version
+    if row is None or row[0] < version:
+        return False
+
+    indexes = {
+        name
+        for (name,) in database.execute_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+        )
+    }
+    # Use the same list as Peewee's SchemaManager. Raw SQL nodes don't expose
+    # an index name, so leave those declarations to the normal DDL path.
+    return all(
+        isinstance(index, Index) and getattr(index, "_name", None) in indexes
+        for model in required_models
+        for index in model._meta.fields_to_index()
+    )
 
 
 def use_database(fn):

@@ -172,7 +172,7 @@ class DurableStore:
                     self._create_schema(consumer_id, user_id, device_id)
                     if source_store_class is DefaultStore:
                         self._adopt_trust(user_id, device_id)
-            if self.database.pragma("journal_mode").lower() != "wal":
+            if (self.database.pragma("journal_mode") or "").lower() != "wal":
                 self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
         except BaseException:
