@@ -88,6 +88,7 @@ def test_reopen_current_schema_without_ddl(
     with closing(store_class(*args).database) as database:
         database.execute_sql("UPDATE storeversion SET version = ?", (version,))
 
+    caplog.clear()
     with (
         caplog.at_level(logging.DEBUG, logger="peewee"),
         closing(store_class(*args).database) as database,
