@@ -1543,6 +1543,35 @@ class TestClass:
         assert bob.decrypt_event(event) is None
         assert bob.wedged_devices == [alice_device]
 
+    def test_pending_room_key_requests(self, alice_account_pair, bob_account):
+        """Queue one request per recipient device and missing session."""
+        first, second = alice_account_pair
+        for sender in alice_account_pair:
+            device = OlmDevice(
+                sender.user_id, sender.device_id, sender.account.identity_keys
+            )
+            bob_account.device_store.add(device)
+            sender.account.generate_one_time_keys(1)
+            keys = sender.account.one_time_keys["curve25519"]
+            one_time_key = next(iter(keys.values()))
+            bob_account.create_session(one_time_key, device.curve25519)
+
+        event = self._megolm_event_with_plaintext(first, {}, sender=first.user_id)
+        next_event = MegolmEvent.from_dict({**event.source, "event_id": "$next"})
+        other_device = copy.copy(event)
+        other_device.device_id = second.device_id
+        other_session = copy.copy(event)
+        other_session.session_id = "another-session"
+        for observed in (event, next_event, other_device, other_session):
+            bob_account.check_if_wedged(observed)
+
+        requests = bob_account.outgoing_to_device_messages
+        assert [(req.recipient_device, req.session_id) for req in requests] == [
+            (first.device_id, event.session_id),
+            (second.device_id, event.session_id),
+            (first.device_id, other_session.session_id),
+        ]
+
     def test_session_unwedging(self, olm_account, bob_account):
         alice = olm_account
         bob = bob_account
