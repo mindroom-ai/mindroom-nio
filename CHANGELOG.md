@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.8
+
+- In `Olm.check_if_wedged`, coalesce identical pending `RoomKeyRequestMessage` entries in `outgoing_to_device_messages` so repeated undecryptable timeline events for the same missing session do not enqueue redundant room-key requests before the first request is sent and recorded in `outgoing_key_requests` (#117, closes #116).
+
 ## 1.4.7
 
 - Skip redundant SQLite schema DDL when reopening an exact built-in `MatrixStore`, `SqliteStore`, or `DefaultStore` whose required tables, `storeversion >= store_version`, and explicit Peewee indexes already exist. Missing tables or indexes, older store versions, and custom store subclasses or models continue to run the full DDL and upgrade path.
