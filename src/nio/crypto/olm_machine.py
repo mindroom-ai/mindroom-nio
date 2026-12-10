@@ -1446,7 +1446,10 @@ class Olm:
             message = event.as_key_request(
                 event.sender, self.device_id, event.session_id, event.device_id
             )
-            self.outgoing_to_device_messages.append(message)
+            # Several timeline events can need the same key before the first
+            # request is sent and recorded in outgoing_key_requests.
+            if message not in self.outgoing_to_device_messages:
+                self.outgoing_to_device_messages.append(message)
 
         if device in self.wedged_devices:
             logger.info(
