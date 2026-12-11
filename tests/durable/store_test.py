@@ -2,12 +2,14 @@
 
 import asyncio
 import errno
+import gc
 import os
 import shutil
 import sqlite3
 import stat
 import threading
 import time
+import weakref
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -641,10 +643,15 @@ async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
     store = open_store(tmp_path)
     failures = []
     store.on_failure = lambda: failures.append(store._closed)
+    reported = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: reported.append(context["message"])
+    )
     commit_unsynced(store)
     started, release, _ = held_fsync(monkeypatch, OSError(errno.EIO, "lost write"))
     sync = asyncio.create_task(store.make_durable())
     assert await asyncio.to_thread(started.wait, 5)
+    flush = weakref.ref(store._wal._flush)
     if waiter == "cancelled":
         # The outcome still reaches the store without a waiter.
         sync.cancel()
@@ -674,6 +681,15 @@ async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
         await store.make_durable()
     store.close()
     open_store(tmp_path).close()
+    # on_failure reported it: when the fsync's future goes, even with no waiter
+    # left to take its exception, the loop is not told it was never retrieved.
+    # (From Python 3.14, shield() itself logs a failure no caller waited for.)
+    del store, sync
+    # The loop holds the task that woke this one until it runs the next.
+    await asyncio.sleep(0)
+    gc.collect()
+    assert flush() is None
+    assert not [text for text in reported if "never retrieved" in text]
 
 
 @pytest.mark.parametrize("failed", [False, True])

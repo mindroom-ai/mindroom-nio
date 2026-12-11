@@ -286,6 +286,9 @@ class WalSyncer:
             return
         # A close() that came first raised this to its own caller as well.
         flush.set_exception(self.error)
+        # on_failure reports it, so mark it retrieved: with every waiter
+        # cancelled, the loop would log it as never retrieved.
+        flush.exception()
         self.close(sync=False)
         self._on_failure()
 
