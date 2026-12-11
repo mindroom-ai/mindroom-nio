@@ -353,10 +353,13 @@ requires the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug):
 3.51.3+ or the 3.50.7+ (3.50.x) or 3.44.6+ (3.44.x) backports. Unpatched builds
 keep default autocheckpointing on the writer only. With off-loop checkpointing,
 the writer and checkpointer use the same standard-library SQLite driver and
-resolved database path. An incomplete or failed checkpoint backs off for 64
-writing commits; it never escalates to `RESTART` or `TRUNCATE`. SQLite retains a
-fallback autocheckpoint at 16,000 pages (`wal_autocheckpoint=16000`) and a 4 MiB
-`journal_size_limit`, which trims the file on the first commit after a WAL reset.
+resolved database path. Workers retry after 64 writing commits, or sooner if the
+WAL grows by another 4 MiB after a complete checkpoint. If the WAL is over 8 MiB
+just after a complete off-loop checkpoint, the writer uses `PASSIVE` to backfill
+the tail so the next commit can reset the WAL. There is no escalation to
+`RESTART` or `TRUNCATE`. SQLite retains a fallback autocheckpoint at 16,000 pages
+(`wal_autocheckpoint=16000`) and a 4 MiB `journal_size_limit`, which trims the
+file on the first commit after a WAL reset.
 Close interrupts any active checkpoint and joins the thread before releasing
 the store lease. No database queue, serializer dependency, or generic retry
 framework is introduced. Whole-response JSON is decoded once per preparation

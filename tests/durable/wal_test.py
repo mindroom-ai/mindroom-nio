@@ -12,6 +12,7 @@ import pytest
 from nio.crypto import InboundGroupSession, Olm, OlmAccount, OutboundGroupSession
 from nio.durable._wal import (
     WAL_CHECKPOINT_THRESHOLD_BYTES,
+    WalCheckpointer,
     sqlite_supports_offloop_checkpoint,
 )
 from nio.exceptions import LocalProtocolError
@@ -102,6 +103,22 @@ def test_standalone_checkpoint_scheduling_ignores_rolled_back_writes(
         assert calls == [False, True, False]
 
 
+def test_standalone_post_commit_failure_does_not_invalidate_write(
+    tmp_path, monkeypatch, caplog
+):
+    def fail(wrote):
+        assert wrote
+        raise RuntimeError("maintenance failed")
+
+    with closing(open_store(tmp_path)) as store:
+        store.matrix.save_account(OlmAccount())
+        monkeypatch.setattr(store.database, "_after_commit", fail)
+        store.matrix.save_sync_token("s1")
+        assert caplog.messages == ["Durable SQLite post-commit bookkeeping failed"]
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.matrix.load_sync_token() == "s1"
+
+
 def write_input(store, size):
     with store.transaction():
         store.finish_input()
@@ -181,6 +198,76 @@ def assert_checkpoint_backoff(store):
     assert store._checkpointer._thread is None
 
 
+@pytest.mark.parametrize("fast_growth", [False, True])
+def test_complete_checkpoint_with_unreset_wal_cools_down(
+    tmp_path, monkeypatch, fast_growth
+):
+    path = tmp_path / "durable.db"
+    wal = path.with_suffix(".db-wal")
+    threshold = WAL_CHECKPOINT_THRESHOLD_BYTES
+    size = threshold + 4096
+    with wal.open("wb") as file, closing(WalCheckpointer(path, enabled=True)) as cp:
+        file.truncate(size)
+        # Simulate a complete PASSIVE whose snapshot missed later writes.
+        monkeypatch.setattr(cp, "_run", lambda: None)
+        cp.schedule(True)
+        first = cp._thread
+        assert first is not None
+        first.join(5)
+        assert not first.is_alive()
+
+        for _ in range(1 if fast_growth else 63):
+            cp.schedule(True)
+            assert cp._thread is None
+        if fast_growth:
+            file.truncate(size + threshold)
+        cp.schedule(True)
+        assert cp._thread not in (None, first)
+
+
+def test_catch_up_after_wal_crosses_fallback_between_checkpoints(tmp_path, monkeypatch):
+    path = tmp_path / "durable.db"
+    calls = []
+
+    def catch_up():
+        calls.append(threading.current_thread())
+        return (0, 2300, 2300)
+
+    with (
+        path.with_suffix(".db-wal").open("wb") as wal,
+        closing(WalCheckpointer(path, enabled=True, catch_up=catch_up)) as cp,
+    ):
+        monkeypatch.setattr(cp, "_run", lambda: None)
+        wal.truncate(7 * 1024 * 1024)
+        cp.schedule(True)
+        assert cp._thread is not None
+        cp._thread.join(5)
+        cp.schedule(True)
+        assert cp._thread is None and not calls
+
+        wal.truncate(9 * 1024 * 1024)
+        for _ in range(62):
+            cp.schedule(True)
+            assert cp._thread is None
+        cp.schedule(True)  # 64th writing commit after the first checkpoint.
+        assert cp._thread is not None and not calls
+        cp._thread.join(5)
+        cp.schedule(True)
+        assert cp._thread is None
+        assert calls == [threading.current_thread()]
+
+
+@requires_offloop_checkpoint
+def test_giant_commit_checkpoints_off_loop_first(tmp_path):
+    with closing(open_store(tmp_path)) as store:
+        writer_sql = []
+        store.database.connection().set_trace_callback(writer_sql.append)
+        write_input(store, 12 * 1024 * 1024)
+        assert Path(f"{store.path}-wal").stat().st_size > 8 * 1024 * 1024
+        assert store._checkpointer._thread is not None
+        assert "PRAGMA wal_checkpoint(PASSIVE)" not in writer_sql
+
+
 @requires_offloop_checkpoint
 def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog):
     with closing(open_store(tmp_path)) as store:
@@ -207,7 +294,11 @@ def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog)
             assert log_frames - checkpointed_frames >= 4000
             assert elapsed_ms >= 0
 
+            writer_sql = []
+            store.database.connection().set_trace_callback(writer_sql.append)
+            assert Path(f"{store.path}-wal").stat().st_size > 8 * 1024 * 1024
             assert_checkpoint_backoff(store)
+            assert "PRAGMA wal_checkpoint(PASSIVE)" not in writer_sql
         with store.transaction():
             store.set_cursor("retry")
         retry = store._checkpointer._thread
@@ -396,7 +487,7 @@ async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
     tmp_path, monkeypatch
 ):
     identity = OlmAccount().identity_keys
-    count = 2000
+    count = 2500
     keys = tmp_path / "megolm.keys"
     Olm.export_keys_static(
         (
@@ -416,29 +507,36 @@ async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
         store = session._store
         wal = Path(f"{store.path}-wal")
         save = session.client.store.save_inbound_group_session
-        workers = []
+        start = threading.Thread.start
+        launches = 0
         sizes = []
+
+        def count_launch(thread):
+            nonlocal launches
+            if thread.name == "nio-wal-checkpoint":
+                launches += 1
+            start(thread)
 
         def observe_write(inbound):
             save(inbound)
             sizes.append(wal.stat().st_size)
-            worker = store._checkpointer._thread
-            if worker is not None and (not workers or workers[-1][0] is not worker):
-                workers.append((worker, len(sizes)))
-                assert worker is not threading.current_thread()
-                # Let real checkpoints finish before the next write so the
-                # WAL bound doesn't depend on how fast the worker is scheduled.
-                worker.join(5)
-                assert not worker.is_alive()
 
+        monkeypatch.setattr(threading.Thread, "start", count_launch)
         monkeypatch.setattr(
             session.client.store, "save_inbound_group_session", observe_write
         )
+        # Let the synchronous writes race with real PASSIVE workers, without joins.
         await session.client.import_keys(str(keys), "passphrase")
         assert sum(1 for _ in store.matrix.load_inbound_group_sessions()) == count
         threshold = WAL_CHECKPOINT_THRESHOLD_BYTES
-        assert len(workers) >= 2, f"WAL reached {max(sizes)} bytes during import"
-        assert threshold < max(sizes) < threshold + 1024 * 1024
-        assert sizes[workers[0][1]] <= threshold
+        peak, final = max(sizes), wal.stat().st_size
+        metrics = f"{launches} workers, peak WAL {peak} bytes, final WAL {final} bytes"
+        assert 2 <= launches < count // 20, metrics
+        assert threshold < peak < 12 * 1024 * 1024, metrics
+        assert final < 12 * 1024 * 1024, metrics
+        resets = sum(
+            before > threshold >= after for before, after in zip(sizes, sizes[1:])
+        )
+        assert resets >= 2, metrics
     finally:
         await session.close()
