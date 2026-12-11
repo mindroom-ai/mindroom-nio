@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 from contextlib import closing
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -731,6 +732,59 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
         monkeypatch.undo()
         if ending is not None:
             await ending
+        await session.close()
+        await nio_client.close()
+
+
+class Offline(Exception):
+    """Ends a call at its first HTTP attempt."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [None, "encrypted", "loss"])
+async def test_room_send_chooses_plaintext_only_after_the_wal_fsync(
+    tmp_path, monkeypatch, change
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    await session._accept_response(response())
+    room = nio_client.rooms[ROOM]
+    assert session._room_ready(ROOM) and not room.encrypted
+    attempts = []
+
+    async def request(method, url, **kwargs):
+        attempts.append(url)
+        raise Offline
+
+    async def close():
+        pass
+
+    nio_client.client_session = SimpleNamespace(
+        closed=False, request=request, close=close
+    )
+    started, release, _ = held_fsync(monkeypatch)
+    try:
+        # As after a capture, whose fsync the runner waits for.
+        commit_unsynced(session._store)
+        sending = asyncio.create_task(
+            nio_client.room_send(ROOM, "m.room.message", {"body": "secret"})
+        )
+        assert await asyncio.to_thread(started.wait, 5)
+        # The runner then applies the response while the call still waits.
+        if change == "encrypted":
+            room.encrypted = True
+        elif change == "loss":
+            session._metadata[ROOM]["baseline"] = False
+        release.set()
+        with pytest.raises(LocalProtocolError if change == "loss" else Offline):
+            await sending
+        plaintext = [url for url in attempts if "/send/m.room.message/" in url]
+        # Only the unchanged room gets plaintext, as its first request.
+        assert plaintext == (attempts if change is None else [])
+        assert len(attempts) == (change != "loss")
+    finally:
+        release.set()
+        monkeypatch.undo()
         await session.close()
         await nio_client.close()
 

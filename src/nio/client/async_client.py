@@ -2359,6 +2359,10 @@ class AsyncClient(Client):
         assert self.olm
         retried = False
         while True:
+            # Choose between plaintext and encryption with nothing left to
+            # sync: send() then starts a plaintext request without waiting,
+            # so durable sync cannot change the room in between.
+            await self._make_durable()
             room = self.rooms.get(room_id)
             if room is None:
                 raise LocalProtocolError(f"No such room with id {room_id} found.")
