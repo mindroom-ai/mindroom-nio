@@ -1,13 +1,18 @@
 """Crash boundaries and ownership of the compact durable store."""
 
 import shutil
+import sqlite3
 from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
+import peewee
 import pytest
 from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
+from nio.durable import store as durable_store
 from nio.durable.model import RecordKind, SyncRecord
 from nio.durable.store import DurableStore, _Database
 from nio.exceptions import LocalProtocolError
@@ -179,8 +184,13 @@ def test_consumer_binding_and_store_lease(tmp_path):
     reopened.close()
 
 
-def test_adoption_preserves_effective_default_store_trust(tmp_path):
-    ordinary = DefaultStore(USER, DEVICE, str(tmp_path))
+@pytest.mark.parametrize("symlink_database", [False, True])
+@pytest.mark.parametrize("database_name", [None, "devices/account.db"])
+def test_adoption_preserves_effective_default_store_trust(
+    tmp_path, symlink_database, database_name
+):
+    (tmp_path / "devices").mkdir()
+    ordinary = DefaultStore(USER, DEVICE, str(tmp_path), database_name=database_name)
     account = OlmAccount()
     ordinary.save_account(account)
     devices = DeviceStore()
@@ -192,8 +202,16 @@ def test_adoption_preserves_effective_default_store_trust(tmp_path):
     ordinary.blacklist_device(devices["@bob:example.org"]["blacklisted"])
     ordinary.ignore_device(devices["@bob:example.org"]["ignored"])
     ordinary.database.close()
+    if symlink_database:
+        alias = Path(ordinary.database_path)
+        target = tmp_path / "target" / alias.name
+        target.parent.mkdir()
+        alias.rename(target)
+        alias.symlink_to(target)
 
-    store = open_store(tmp_path, source_store_class=DefaultStore)
+    store = open_store(
+        tmp_path, database_name=database_name, source_store_class=DefaultStore
+    )
     try:
         assert store.matrix.load_account().identity_keys == account.identity_keys
         loaded = store.matrix.load_device_keys()["@bob:example.org"]
@@ -280,16 +298,17 @@ def test_preexisting_default_handle_cannot_change_trust_after_adoption(tmp_path)
         ordinary.verify_device(device)
 
 
-def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
-    for _ in range(2):
-        store = open_store(tmp_path)
-        try:
-            assert store.database.execute_sql("PRAGMA synchronous").fetchone()[0] == 2
-            assert (
-                store.database.execute_sql("PRAGMA journal_mode").fetchone()[0] == "wal"
-            )
-        finally:
-            store.close()
+def test_durable_writer_uses_stdlib_even_if_peewee_selects_another_driver(
+    tmp_path, monkeypatch
+):
+    def connect(*args, **kwargs):
+        pytest.fail("Durable writer must use stdlib SQLite")
+
+    monkeypatch.setattr(
+        peewee, "sqlite3", SimpleNamespace(connect=connect, Binary=sqlite3.Binary)
+    )
+    with closing(open_store(tmp_path)) as store:
+        assert isinstance(store.database.connection(), sqlite3.Connection)
 
 
 @pytest.mark.parametrize(
@@ -419,16 +438,65 @@ def test_failed_transaction_keeps_a_deferred_acknowledgement_for_the_next(tmp_pa
         store.close()
 
 
-def test_acknowledgement_inside_a_transaction_commits_with_it(tmp_path):
-    store = open_store(tmp_path)
-    try:
+def test_acknowledgement_inside_a_transaction_commits_with_it(tmp_path, monkeypatch):
+    with closing(open_store(tmp_path)) as store:
         with store.transaction():
             batch = store.publish((), completes_sync=True)
+        save_ack = store._save_ack
+
+        def fail_ack(sequence):
+            save_ack(sequence)
+            raise RuntimeError("ack interrupted")
+
         with store.transaction():
+            store.set_cursor("outer")
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_save_ack", fail_ack)
+                with pytest.raises(RuntimeError, match="ack interrupted"):
+                    store.ack(batch)
+            assert store.next_batch() == batch
+            assert store.acked_sequence == batch.sequence - 1
+            assert store.cursor == "outer"
             store.ack(batch)
             later = store.publish((message(),))
         # Deferring here would leave the acknowledged row ahead of the new one.
         assert durable_ack(store) == (batch.sequence, 1)
         assert store.next_batch() == later
-    finally:
-        store.close()
+
+
+def test_transaction_timing_only_warns_after_slow_outermost_commits(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger=durable_store.__name__)
+    with closing(open_store(tmp_path)) as store:
+        now = 0.0
+        monkeypatch.setattr(
+            durable_store, "time", SimpleNamespace(monotonic=lambda: now)
+        )
+        with store.transaction(phase="fast"):
+            store.set_cursor("s1")
+        assert not caplog.records
+
+        commit = store.database.commit
+
+        def slow_commit():
+            nonlocal now
+            now += 0.125
+            return commit()
+
+        monkeypatch.setattr(store.database, "commit", slow_commit)
+        with store.transaction(phase="prepare"):
+            with store.transaction(phase="nested"):
+                store.set_cursor("s2")
+                now += 0.0625
+        with store.transaction(phase="crypto"):
+            assert store.cursor == "s2"
+        with pytest.raises(RuntimeError, match="rollback"):
+            with store.transaction(phase="rollback"):
+                now += 1
+                raise RuntimeError("rollback")
+        assert caplog.messages == [
+            "Slow durable transaction: phase=prepare total_ms=187.5 commit_ms=125.0 wrote=True",
+            "Slow durable transaction: phase=crypto total_ms=125.0 commit_ms=125.0 wrote=False",
+        ]
+        assert [record.levelname for record in caplog.records] == ["WARNING", "WARNING"]

@@ -61,7 +61,7 @@ class OutboundCrypto:
     def transaction(self) -> Iterator[None]:
         self.session._assert_active()
         try:
-            with self.store.transaction():
+            with self.store.transaction(phase="crypto"):
                 yield
         except BaseException:
             self.session._poison()
@@ -106,6 +106,8 @@ class OutboundCrypto:
             self.maintenance_due = False
             completed: set[str] = set()
             while True:
+                if not self.crypto.has_due_request(completed=completed):
+                    return
                 with self.transaction():
                     request = self.crypto.next_request(completed=completed)
                 if request is None:

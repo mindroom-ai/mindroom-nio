@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sqlite3
+import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from peewee import SqliteDatabase
@@ -27,16 +30,71 @@ from ..store import (
 )
 from ..store._sqlite_lease import FileLease
 from ..store.database import _schema_is_current
+from ._wal import (
+    WAL_AUTOCHECKPOINT_FALLBACK_PAGES,
+    WAL_CHECKPOINT_THRESHOLD_BYTES,
+    WalCheckpointer,
+    sqlite_supports_offloop_checkpoint,
+)
 from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_records
+
+logger = logging.getLogger(__name__)
+
+_SLOW_COMMIT_SECONDS = 0.1
 
 
 class _Database(SqliteDatabase):
     revoked = False
+    server_version = sqlite3.sqlite_version_info
+    _after_commit: Callable[[bool], None] | None = None
+    _last_commit_changes = 0
+
+    if TYPE_CHECKING:
+        _timeout: float
+
+        def _add_conn_hooks(self, connection: sqlite3.Connection) -> None: ...
+
+    def _connect(self) -> sqlite3.Connection:
+        # Peewee can select a different SQLite library. Both durable connections
+        # must share the same library's in-process WAL locking.
+        self._last_commit_changes = 0
+        conn = sqlite3.connect(
+            self.database,
+            timeout=self._timeout,
+            isolation_level=None,
+            **self.connect_params,
+        )
+        try:
+            self._add_conn_hooks(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def connect(self, reuse_if_open=False):
         if self.revoked:
             raise LocalProtocolError("durable store is closed")
         return super().connect(reuse_if_open)
+
+    def commit(self) -> Any:
+        result = super().commit()
+        try:
+            changes = self.connection().total_changes
+            wrote = changes != self._last_commit_changes
+            self._last_commit_changes = changes
+            if (callback := self._after_commit) is not None:
+                callback(wrote)
+        except Exception:
+            logger.warning("Durable SQLite post-commit bookkeeping failed")
+        return result
+
+    def rollback(self) -> Any:
+        try:
+            return super().rollback()
+        finally:
+            if not self.is_closed():
+                # SQLite counts changes even when the transaction rolls back.
+                self._last_commit_changes = self.connection().total_changes
 
 
 @dataclass(slots=True)
@@ -102,9 +160,14 @@ class DurableStore:
             )
         store_path = Path(store_path)
         store_path.mkdir(parents=True, exist_ok=True)
-        self.path = store_path / (database_name or f"{user_id}_{device_id}.db")
+        database_path = store_path / (database_name or f"{user_id}_{device_id}.db")
+        self.path = database_path.resolve()
         self._closed = False
         self._pid = os.getpid()
+        offloop_checkpoint = sqlite_supports_offloop_checkpoint(
+            sqlite3.sqlite_version_info
+        )
+        self._checkpointer = WalCheckpointer(self.path, enabled=offloop_checkpoint)
         self._room_metadata: dict[str, str] | None = None
         self._transaction_depth = 0
         self._intent_cached = False
@@ -171,10 +234,18 @@ class DurableStore:
                     self.stream_id = uuid4()
                     self._create_schema(consumer_id, user_id, device_id)
                     if source_store_class is DefaultStore:
-                        self._adopt_trust(user_id, device_id)
+                        self._adopt_trust(store_path, user_id, device_id)
             if (self.database.pragma("journal_mode") or "").lower() != "wal":
                 self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
+            if offloop_checkpoint:
+                self.database.execute_sql(
+                    f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_FALLBACK_PAGES}"
+                )
+                self.database.execute_sql(
+                    f"PRAGMA journal_size_limit={WAL_CHECKPOINT_THRESHOLD_BYTES}"
+                )
+            self.database._after_commit = self._after_standalone_commit
         except BaseException:
             self.close()
             raise
@@ -231,13 +302,13 @@ class DurableStore:
             ),
         )
 
-    def _adopt_trust(self, user_id: str, device_id: str) -> None:
+    def _adopt_trust(self, sidecar_dir: Path, user_id: str, device_id: str) -> None:
+        # Legacy trust sidecars stay at their original location, even if the DB
+        # is a symlink into a different directory.
         sidecars = [
             (
                 state,
-                KeyStore(
-                    str(self.path.parent / f"{user_id}_{device_id}.{suffix}_devices")
-                ),
+                KeyStore(str(sidecar_dir / f"{user_id}_{device_id}.{suffix}_devices")),
             )
             for state, suffix in (
                 (TrustState.verified, "trusted"),
@@ -267,23 +338,45 @@ class DurableStore:
         if not self._transaction_depth:
             raise LocalProtocolError("durable mutation requires a transaction")
 
+    def _after_standalone_commit(self, wrote: bool) -> None:
+        # Durable transactions schedule separately, outside commit timing.
+        if self._transaction_depth == 0:
+            self._schedule_checkpoint(wrote)
+
+    def _schedule_checkpoint(self, wrote: bool) -> None:
+        try:
+            self._checkpointer.schedule(wrote)
+        except Exception:
+            # The write already committed; maintenance must not invalidate it.
+            logger.warning("Could not schedule durable WAL checkpoint")
+
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self, *, phase: str = "transaction") -> Iterator[None]:
         self._assert_open()
-        if not self._transaction_depth and self.database.in_transaction():
+        outermost = self._transaction_depth == 0
+        if outermost and self.database.in_transaction():
             raise LocalProtocolError(
                 "durable transaction cannot join another transaction"
             )
         self._transaction_depth += 1
         self._invalidate_local_intent()
+        wrote = False
+        start = commit_start = end = 0.0
+        changes_before = 0
         try:
-            outermost = self._transaction_depth == 1
+            if outermost:
+                start = time.monotonic()
+                changes_before = self.database.connection().total_changes
             with self.database.atomic("IMMEDIATE"):
                 if outermost and self._deferred_ack is not None:
                     self._save_ack(self._deferred_ack)
                 yield
+                if outermost:
+                    commit_start = time.monotonic()
             if outermost:
+                end = time.monotonic()
                 self._deferred_ack = None
+                wrote = self.database.connection().total_changes != changes_before
         except BaseException:
             # A failed commit or nested rollback invalidates speculative writes.
             # Reload from this connection before comparing another projection.
@@ -293,6 +386,17 @@ class DurableStore:
         finally:
             self._transaction_depth -= 1
             self._invalidate_local_intent()
+
+        if outermost:
+            if end - start >= _SLOW_COMMIT_SECONDS:
+                logger.warning(
+                    "Slow durable transaction: phase=%s total_ms=%.1f commit_ms=%.1f wrote=%s",
+                    phase,
+                    (end - start) * 1000,
+                    (end - commit_start) * 1000,
+                    wrote,
+                )
+            self._schedule_checkpoint(wrote)
 
     def load_room_metadata(self) -> dict[str, str]:
         self._assert_open()
@@ -476,6 +580,17 @@ class DurableStore:
     def has_batches(self) -> bool:
         return bool(self._state().pending)
 
+    def is_only_pending(self, batch: SyncBatch) -> bool:
+        self._assert_open()
+        if self._transaction_depth or batch.stream_id != self.stream_id:
+            return False
+        state = self._state()
+        return (
+            batch.sequence > state.acked_sequence
+            and len(state.pending) == 1
+            and state.pending[0] == batch.sequence
+        )
+
     @property
     def pending_bytes(self) -> int:
         """Count queued payload bytes without loading them on SQLite 3.43+."""
@@ -528,7 +643,7 @@ class DurableStore:
             state.pending.popleft()
             state.acked_sequence = self._deferred_ack = batch.sequence
             return
-        with self.transaction():
+        with self.transaction(phase="ack"):
             self._save_ack(batch.sequence)
             state.pending.popleft()
             state.acked_sequence = batch.sequence
@@ -544,9 +659,12 @@ class DurableStore:
     def close(self) -> None:
         if self._closed:
             return
+        # Stop maintenance before flushing a deferred ack or releasing the lease.
+        self._checkpointer.close()
+        self.database._after_commit = None
         if self._deferred_ack is not None and not self._transaction_depth:
             # Best effort: losing this write only redelivers an empty batch.
-            with suppress(Exception), self.transaction():
+            with suppress(Exception), self.transaction(phase="close"):
                 pass
         if not self.database.is_closed():
             self.database.close()

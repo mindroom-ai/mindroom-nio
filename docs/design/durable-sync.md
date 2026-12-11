@@ -93,8 +93,11 @@ For each response:
    acknowledgement does (step 4), so a restarted consumer can be given a
    completion marker before the session's first request: completion of a
    replayed batch does not show that this process has received a response.
-   Every other acknowledgement commits at once, or with the transaction it
-   is made in.
+   If the last queued batch contains records, its acknowledgement also retires
+   prepared input and publishes the empty completion marker in the same commit
+   when no crypto maintenance is due or in flight. An acknowledgement never
+   completes input while recovery is still in progress. Every non-deferred
+   acknowledgement still commits at once, or with the transaction it is made in.
 4. MindRoom atomically inserts a batch receipt and its admission effects, applies
    ordered lifecycle hooks, then acknowledges nio. A crash between these steps
    redelivers the same batch; business admission is idempotent.
@@ -317,12 +320,13 @@ roll back committed input. Auxiliary notification is at least once when retried;
 exactly-once external effects remain the application's responsibility.
 Fresh transient parsing, projection, and sequential callback awaits share a
 one-second budget per response. When preparation completes the sync (step 2
-above), the completion marker commits before the response's transients are
-delivered, so the consumer can acknowledge completion while they are still
-being delivered. A callback can
-be cancelled at an await when that budget expires. Parser and callback failures
-are isolated and diagnostics identify counts and exception classes without
-event content.
+above), it commits the completion marker before transient delivery. The marker
+can also commit when the consumer acknowledges the last record batch while a
+transient callback is awaiting, if no crypto maintenance is due or in flight
+(step 3). Even for a non-empty sync, completion does not guarantee that transient
+callbacks have finished. A callback can be cancelled at an await when that
+budget expires. Parser and callback failures are isolated and diagnostics
+identify counts and exception classes without event content.
 
 Use a lifetime exclusive filesystem lease for durable stores and ordinary-store
 coordination at opening. Do not stat the database on every SQL execution or row.
@@ -342,9 +346,23 @@ and storage honor synchronization. Process-kill tests verify crash atomicity;
 they do not simulate hardware failure. Application handoff requires its journal
 to synchronize admission before acknowledging nio; MindRoom already uses FULL
 for its SQLite writer. No claim covers lying storage, disk loss, or unsynchronized
-consumer databases. No new writer thread, database queue, serializer dependency,
-or generic retry framework is introduced. Whole-response JSON is decoded once per
-preparation attempt; prepared batches are encoded once and read without repeated
+consumer databases. Application writes still run on the event loop. After a
+writing commit takes the WAL above 4 MiB, one coalesced, short-lived daemon thread
+can run a non-transactional `PASSIVE` checkpoint on its own connection. This
+requires the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug):
+3.51.3+ or the 3.50.7+ (3.50.x) or 3.44.6+ (3.44.x) backports. Unpatched builds
+keep default autocheckpointing on the writer only. With off-loop checkpointing,
+the writer and checkpointer use the same standard-library SQLite driver and
+resolved database path. While the WAL stays above 4 MiB, workers retry after 64
+writing commits, or sooner if the WAL grows by another 4 MiB after a complete
+checkpoint. The writer never runs an explicit checkpoint; SQLite's built-in
+fallback is `wal_autocheckpoint=16000`. A 4 MiB `journal_size_limit` trims the
+file on the first commit after a WAL reset. An idle interval alone does not
+guarantee a reset: the last checkpoint may have missed concurrent writes.
+Close interrupts any active checkpoint and joins the thread before releasing
+the store lease. No database queue, serializer dependency, or generic retry
+framework is introduced. Whole-response JSON is decoded once per preparation
+attempt; prepared batches are encoded once and read without repeated
 canonicalization. Diagnostics exclude message payloads, credentials, and keys.
 Response-validation logs contain the response class, exception class and schema
 rule, not the instance or server-provided error text. Server error details remain
@@ -538,6 +556,9 @@ preparation completes (step 2 above) commits twice (preparation and
 acknowledgement) instead of four times, each commit an fsync on the event loop.
 Writing an empty batch's acknowledgement with the next commit (step 3) then
 left an idle cycle one commit, and every other cycle one commit less again.
+Co-committing the last batch's acknowledgement with completion and skipping idle
+crypto transactions leaves a warm single-batch cycle at two commits, both
+writing, for Classic and Sliding Sync. Idle cycles still cost one writing commit.
 Full-run sampling found Nio's synchronous commits on the main thread, but that
 is a blocking location, not proof of the exact startup critical path. The
 remaining limit is unresolved.
