@@ -659,7 +659,7 @@ async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
         # reports the failure without taking it from the waiter.
         with pytest.raises(OSError, match="lost write"):
             store.close()
-        assert store._lease.fd < 0 and not failures
+        assert store._lease.fd < 0 and failures == [True]
         with pytest.raises(OSError, match="lost write"):
             await sync
     else:
@@ -681,6 +681,8 @@ def test_close_syncs_what_a_reader_kept_from_its_checkpoint(
     tmp_path, monkeypatch, failed
 ):
     store = open_store(tmp_path)
+    failures = []
+    store.on_failure = lambda: failures.append(store._lease.fd)
     with closing(sqlite3.connect(store.path)) as reader:
         commit_unsynced(store, (message(),))
         wal = os.stat(f"{store.path}-wal").st_ino
@@ -704,11 +706,29 @@ def test_close_syncs_what_a_reader_kept_from_its_checkpoint(
             store.close()
         monkeypatch.undo()
         assert wal in synced
-        # Everything is released either way, and the failure is reported once.
+        # Everything is released either way, and the failure is reported once,
+        # to the caller and, after the release, to on_failure.
         assert store._closed and store.database.is_closed()
         assert store._wal._fd is None and store._lease.fd < 0
         store.close()
+        assert failures == ([-1] if failed else [])
         open_store(tmp_path).close()
+
+
+def test_close_inside_a_transaction_releases_nothing(tmp_path):
+    store = open_store(tmp_path)
+    with store.transaction():
+        store.set_cursor("s1")
+        with pytest.raises(peewee.OperationalError, match="transaction is open"):
+            store.close()
+        # The lease outlives the connection, which no other owner may share.
+        with pytest.raises(LocalProtocolError, match="lease"):
+            open_store(tmp_path)
+    # Nothing was released: the store works on, and closes when asked again.
+    commit_unsynced(store)
+    store.close()
+    assert store._closed and store.database.is_closed() and store._lease.fd < 0
+    open_store(tmp_path).close()
 
 
 @pytest.mark.asyncio

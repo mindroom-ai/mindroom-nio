@@ -398,8 +398,10 @@ without another fsync and poisons the session, since no later fsync may certify
 those commits. `close()` joins the worker before it closes the descriptor, the
 database and the lease, syncs what is left (a reader can keep SQLite's final
 checkpoint from doing so) and raises a failed fsync, its own or the joined
-worker's, only after releasing everything; the worker's still reaches its
-waiters and poisons the session as well. `DurableSync.close()` first awaits
+worker's, only after releasing everything and poisoning the session; the
+failure still reaches the waiters of the worker as well. Inside an open
+transaction `close()` is refused before it releases anything, so that the
+lease outlives the connection. `DurableSync.close()` first awaits
 that sync off the loop, before it joins the runner it cancelled, so that it
 raises a failure the runner no longer waits for. The runner waits for the
 fsync itself before each `/sync` poll, since poisoning cancels a poll before

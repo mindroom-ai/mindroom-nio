@@ -890,6 +890,38 @@ async def test_the_runner_raises_the_failed_fsync_of_an_inherited_wal(
 
 
 @pytest.mark.asyncio
+async def test_closing_poisons_the_session_when_its_own_wal_fsync_fails(
+    tmp_path, monkeypatch
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    store = session._store
+    commit_unsynced(store)
+
+    async def cancelled():
+        raise asyncio.CancelledError
+
+    # As when close() is cancelled before an fsync worker ran: the store is
+    # left to sync on the loop.
+    monkeypatch.setattr(store, "make_durable", cancelled)
+    on_loop = []
+
+    def fail(fd):
+        on_loop.append(threading.current_thread() is threading.main_thread())
+        raise OSError(errno.EIO, "lost write")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="lost write"):
+        await session.close()
+    monkeypatch.undo()
+    assert on_loop and all(on_loop)
+    assert session.closed and session.poisoned and nio_client.disposed
+    assert store._closed and store.database.is_closed() and store._lease.fd < 0
+    await nio_client.close()
+    await open_session(tmp_path).close()
+
+
+@pytest.mark.asyncio
 async def test_closing_reports_a_failed_final_wal_fsync_after_releasing_everything(
     tmp_path, monkeypatch
 ):

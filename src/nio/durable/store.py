@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from peewee import SqliteDatabase
+from peewee import OperationalError, SqliteDatabase
 
 from ..crypto import TrustState
 from ..exceptions import LocalProtocolError
@@ -444,11 +444,7 @@ class DurableStore:
     def _fsync_failed(self) -> None:
         # Close without another fsync: SQLite would sync a deferred ack's commit.
         self._deferred_ack = None
-        try:
-            self.close()
-        finally:
-            if self.on_failure is not None:
-                self.on_failure()
+        self.close()
 
     def load_room_metadata(self) -> dict[str, str]:
         self._assert_open()
@@ -711,17 +707,23 @@ class DurableStore:
     def close(self) -> None:
         """Release the database and its lease.
 
-        Sync the ``sync_later`` commits ``make_durable()`` has not, and raise
-        the OSError of that fsync, or of one still in flight, once everything
-        is released.
+        Sync the ``sync_later`` commits ``make_durable()`` has not. If that
+        fsync fails, or one still in flight, call ``on_failure`` and raise its
+        OSError once everything is released.
         """
         if self._closed:
             return
+        if self.database.in_transaction():
+            # As Peewee refuses, but before anything is released: the lease
+            # has to outlive the connection, and close() can be called again.
+            raise OperationalError(
+                "Attempting to close database while transaction is open."
+            )
         try:
             # Stop maintenance before flushing a deferred ack or releasing the lease.
             self._checkpointer.close()
             self.database._after_commit = None
-            if self._deferred_ack is not None and not self._transaction_depth:
+            if self._deferred_ack is not None:
                 # Best effort: losing this write only redelivers an empty batch.
                 with suppress(Exception), self.transaction(phase="close"):
                     pass
@@ -738,3 +740,6 @@ class DurableStore:
                     self._closed = True
                     self._loop_state = None
                     self._lease.close()
+                    # Whichever fsync failed, the worker's or the one above.
+                    if self._wal.error is not None and self.on_failure is not None:
+                        self.on_failure()

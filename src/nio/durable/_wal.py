@@ -197,8 +197,9 @@ class WalSyncer:
         self._fd: int | None = None
         self._entry_synced = False
         # The kernel may report a lost write only once, so after a failed
-        # fsync no later one may certify these commits.
-        self._error: OSError | None = None
+        # fsync, of the worker or of close(), no later one may certify these
+        # commits.
+        self.error: OSError | None = None
         # Commits that skipped their fsync, and how many a finished fsync
         # covers. A crashed process may have left some in its WAL, which is
         # synced once before the first effect.
@@ -247,14 +248,12 @@ class WalSyncer:
     def _run(
         self, loop: asyncio.AbstractEventLoop, flush: asyncio.Future[None], commits: int
     ) -> None:
-        error = None
         with self._lock:
             if not self._closing and self._thread is threading.current_thread():
                 self._fsync(commits)
-                error = self._error
         # Without a running loop nothing waits, and close() reports a failure.
         with suppress(RuntimeError):
-            loop.call_soon_threadsafe(self._settle, flush, error)
+            loop.call_soon_threadsafe(self._settle, flush)
 
     def _fsync(self, commits: int) -> None:
         assert self._fd is not None
@@ -274,19 +273,19 @@ class WalSyncer:
                 raise OSError(errno.ESTALE, "durable WAL was replaced")
             os.fsync(self._fd)
         except OSError as error:
-            self._error = error
+            self.error = error
         else:
             self.synced = commits
 
-    def _settle(self, flush: asyncio.Future[None], error: OSError | None) -> None:
+    def _settle(self, flush: asyncio.Future[None]) -> None:
         if self._flush is flush:
             self._flush = None
-        if error is None:
+        if self.error is None:
             # Waiters check again: a commit may have followed, or close().
             flush.set_result(None)
             return
-        # A close() that joined the worker first raised this to its own caller.
-        flush.set_exception(error)
+        # A close() that came first raised this to its own caller as well.
+        flush.set_exception(self.error)
         self.close(sync=False)
         self._on_failure()
 
@@ -314,7 +313,7 @@ class WalSyncer:
             if (
                 sync
                 and not forked
-                and self._error is None
+                and self.error is None
                 and self.synced < self.commits
             ):
                 # A reader can keep SQLite's final checkpoint from syncing the WAL.
@@ -322,5 +321,5 @@ class WalSyncer:
         finally:
             os.close(self._fd)
             self._fd = None
-        if sync and self._error is not None:
-            raise self._error
+        if sync and self.error is not None:
+            raise self.error
