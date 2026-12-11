@@ -400,8 +400,11 @@ database and the lease, syncs what is left (a reader can keep SQLite's final
 checkpoint from doing so) and raises a failed fsync, its own or the joined
 worker's, only after releasing everything; the worker's still reaches its
 waiters and poisons the session as well. `DurableSync.close()` first awaits
-that sync off the loop. Acknowledgements, the completion committed with one,
-and crypto
+that sync off the loop, before it joins the runner it cancelled, so that it
+raises a failure the runner no longer waits for. The runner waits for the
+fsync itself before each `/sync` poll, since poisoning cancels a poll before
+it could raise the failure. Acknowledgements, the completion committed with
+one, and crypto
 and membership commits stay FULL and are durable when their call returns. Until
 an fsync, tasks in the process can read room and crypto state, `cursor` and
 `progress_generation` that a power loss would roll back; the server sends that

@@ -4,6 +4,7 @@ import asyncio
 import errno
 import json
 import os
+import shutil
 import sqlite3
 import threading
 from contextlib import closing
@@ -828,6 +829,64 @@ async def test_cancelled_close_leaves_a_failed_wal_fsync_to_poison_the_session(
         await waiting
     assert session.poisoned
     await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_reports_a_wal_fsync_that_fails_as_the_runner_stops(
+    tmp_path, monkeypatch
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    polls = iter([response()])
+
+    async def request(*args, **kwargs):
+        return next(polls)
+
+    session._transport.request = request
+    started, release, _ = held_fsync(monkeypatch, OSError(errno.EIO, "lost write"))
+    runner = asyncio.create_task(session.run())
+    try:
+        # The runner waits for the fsync of the response it captured.
+        assert await asyncio.to_thread(started.wait, 5)
+        ending = asyncio.create_task(session.close())
+        release.set()
+        # The fsync fails before the cancelled runner has stopped.
+        session._store._wal._thread.join()
+        with pytest.raises(OSError, match="lost write"):
+            await ending
+        assert session.closed and session.poisoned and nio_client.disposed
+        assert runner.cancelled() and session._store._lease.fd < 0
+    finally:
+        release.set()
+        monkeypatch.undo()
+        await session.close()
+        await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_the_runner_raises_the_failed_fsync_of_an_inherited_wal(
+    tmp_path, monkeypatch
+):
+    killed = open_session(tmp_path / "killed")
+    # A killed process leaves its WAL behind, here with nothing to deliver.
+    shutil.copytree(tmp_path / "killed", tmp_path / "store")
+    await killed.close()
+    nio_client = client()
+    session = open_session(tmp_path / "store", nio_client)
+    wal = session._store._wal
+    assert (wal.synced, wal.commits) == (0, 1) and not session._store.has_batches()
+    _, release, _ = held_fsync(monkeypatch, OSError(errno.EIO, "lost write"))
+    release.set()
+    try:
+        # The runner waits for the fsync itself, before its first poll would.
+        with pytest.raises(OSError, match="lost write"):
+            await session.run()
+        assert session.poisoned and nio_client.disposed
+        assert nio_client.client_session is None
+    finally:
+        monkeypatch.undo()
+        await session.close()
+        await nio_client.close()
 
 
 @pytest.mark.asyncio

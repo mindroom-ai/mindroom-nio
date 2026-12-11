@@ -529,6 +529,9 @@ class DurableSync:
                         except HttpError:
                             pass
                     continue
+                # Wait here rather than in the poll, which _poison() cancels
+                # before it would see a failed fsync.
+                await self._make_durable()
                 await self._source_ready.wait()
                 if self._store.has_batches():
                     continue
@@ -888,19 +891,24 @@ class DurableSync:
             return
         self._closing = True
         running = self._running
+        if running is asyncio.current_task():
+            running = None
+        if running is not None:
+            running.cancel()
         try:
-            if running is not None and running is not asyncio.current_task():
-                running.cancel()
-                try:
-                    await running
-                except asyncio.CancelledError:
-                    pass
+            # Sync off the loop what the store would sync on it, before joining
+            # the runner: cancelled, it no longer waits for an fsync in flight,
+            # whose failure would then close the store unreported. A poisoned
+            # session has closed its store already.
+            with suppress(LocalProtocolError):
+                await self._store.make_durable()
         finally:
             try:
-                # Sync off the loop what the store would sync on it. A poisoned
-                # session has closed its store already.
-                with suppress(LocalProtocolError):
-                    await self._store.make_durable()
+                if running is not None:
+                    try:
+                        await running
+                    except asyncio.CancelledError:
+                        pass
             finally:
                 try:
                     self._store.close()
