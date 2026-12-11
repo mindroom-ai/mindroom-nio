@@ -621,8 +621,9 @@ def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_start", [False, True])
 async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
-    tmp_path, monkeypatch, caplog
+    tmp_path, monkeypatch, caplog, interrupt_start
 ):
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
@@ -666,7 +667,20 @@ async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
         durable_store, "sqlite3", SimpleNamespace(connect=connect, Error=sqlite3.Error)
     )
     with closing(open_store(tmp_path)) as store:
-        write_input(store, 5 * 1024 * 1024)
+        if interrupt_start:
+            start = threading.Thread.start
+
+            def interrupted_start(thread):
+                start(thread)
+                # SIGINT can interrupt start() after it launches the native thread.
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as startup:
+                startup.setattr(threading.Thread, "start", interrupted_start)
+                with pytest.raises(KeyboardInterrupt):
+                    write_input(store, 5 * 1024 * 1024)
+        else:
+            write_input(store, 5 * 1024 * 1024)
         async with asyncio.timeout(5):
             await started.wait()
         thread = store._checkpoint_thread

@@ -58,10 +58,10 @@ class OutboundCrypto:
                 self.client.invalidate_outbound_session(room_id)
 
     @contextmanager
-    def transaction(self, *, phase: str = "crypto") -> Iterator[None]:
+    def transaction(self) -> Iterator[None]:
         self.session._assert_active()
         try:
-            with self.store.transaction(phase=phase):
+            with self.store.transaction(phase="crypto"):
                 yield
         except BaseException:
             self.session._poison()
@@ -108,7 +108,7 @@ class OutboundCrypto:
             while True:
                 if not self.crypto.has_due_request(completed=completed):
                     return
-                with self.transaction(phase="crypto"):
+                with self.transaction():
                     request = self.crypto.next_request(completed=completed)
                 if request is None:
                     return

@@ -354,6 +354,9 @@ class DurableSync:
         self._assert_active()
         await self._recovery.prepare(response, new_input=new_input)
 
+    def _input_prepared(self) -> bool:
+        return (self._store.continuation or {}).get("phase") == "prepared"
+
     def _complete_input(self) -> None:
         """Retire prepared input and publish its sync completion marker."""
         self._store.finish_input()
@@ -482,17 +485,10 @@ class DurableSync:
                     continue
                 if self._store.has_input():
                     await self._recovery.advance()
-                    if (
-                        self._store.has_batches()
-                        or (self._store.continuation or {}).get("phase") != "prepared"
-                    ):
+                    if self._store.has_batches() or not self._input_prepared():
                         continue
                     await self._maintain_crypto()
-                    if (
-                        not self._store.has_input()
-                        or self._store.has_batches()
-                        or (self._store.continuation or {}).get("phase") != "prepared"
-                    ):
+                    if self._store.has_batches() or not self._input_prepared():
                         continue
                     with self._store.transaction(phase="completion"):
                         self._complete_input()
@@ -835,8 +831,7 @@ class DurableSync:
         return (
             bool(batch.records)
             and self._store.is_only_pending(batch)
-            and self._store.has_input()
-            and (self._store.continuation or {}).get("phase") == "prepared"
+            and self._input_prepared()
             and not self._crypto_lock.locked()
             and not self._outbound.maintenance_due
             and not self._crypto.has_due_request()

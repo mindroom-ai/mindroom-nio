@@ -325,7 +325,7 @@ class DurableStore:
             )
         self._transaction_depth += 1
         self._invalidate_local_intent()
-        committed = wrote = False
+        wrote = False
         start = commit_start = end = 0.0
         changes_before = 0
         try:
@@ -342,7 +342,6 @@ class DurableStore:
                 end = time.monotonic()
                 self._deferred_ack = None
                 wrote = self.database.connection().total_changes != changes_before
-                committed = True
         except BaseException:
             # A failed commit or nested rollback invalidates speculative writes.
             # Reload from this connection before comparing another projection.
@@ -353,7 +352,7 @@ class DurableStore:
             self._transaction_depth -= 1
             self._invalidate_local_intent()
 
-        if outermost and committed:
+        if outermost:
             if end - start >= _SLOW_COMMIT_SECONDS:
                 logger.warning(
                     "Slow durable transaction: phase=%s total_ms=%.1f commit_ms=%.1f wrote=%s",
@@ -413,7 +412,6 @@ class DurableStore:
                 self._checkpoint_conn = conn
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA wal_autocheckpoint=0")
-            conn.execute("PRAGMA busy_timeout=100")
             start = time.monotonic()
             busy, log_frames, checkpointed_frames = conn.execute(
                 "PRAGMA wal_checkpoint(PASSIVE)"
