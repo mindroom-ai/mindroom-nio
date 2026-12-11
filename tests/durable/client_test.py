@@ -1,7 +1,12 @@
 """The durable adapter owns transactions, not application callbacks."""
 
 import asyncio
+import errno
 import json
+import os
+import sqlite3
+import threading
+from contextlib import closing
 from uuid import UUID
 
 import pytest
@@ -10,6 +15,7 @@ from nio import (
     AsyncClient,
     AsyncClientConfig,
     Event,
+    PresenceEvent,
     RoomMessageText,
     TimelineEventProvenance,
 )
@@ -17,6 +23,8 @@ from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.durable.codec import restore_event
 from nio.durable.model import RecordKind, SyncRecord
 from nio.exceptions import LocalProtocolError
+
+from .store_test import commit_unsynced, held_fsync
 
 USER = "@alice:example.org"
 ROOM = "!room:example.org"
@@ -563,3 +571,170 @@ async def test_decrypted_state_never_changes_durable_membership(tmp_path, plaint
         ]
     finally:
         await session.close()
+
+
+def durable(session):
+    return session._store._wal.synced == session._store._wal.commits
+
+
+@pytest.mark.asyncio
+async def test_answers_from_durable_state_wait_for_the_wal_fsync(tmp_path):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    try:
+        await session._accept_response(response())
+        answers = {
+            "next_batch": session.next_batch,
+            "dispatch": lambda: session.dispatch(SyncRecord(RecordKind.LOSS, ROOM, {})),
+            "room_ready": lambda: session.wait_for_room_ready(ROOM),
+            "membership": lambda: session.change_membership(
+                operation_id=UUID(int=1),
+                room_id=ROOM,
+                previous_membership="leave",
+                previous_epoch=0,
+                current_membership="join",
+            ),
+            "export_keys": lambda: nio_client.export_keys(
+                str(tmp_path / "keys.txt"), "passphrase", count=1
+            ),
+        }
+        for name, answer in answers.items():
+            commit_unsynced(session._store)
+            await answer()
+            assert durable(session), name
+    finally:
+        await session.close()
+        await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_transient_callbacks_follow_the_sync_of_their_capture(tmp_path):
+    nio_client = client()
+    seen = []
+    nio_client.add_presence_callback(
+        lambda event: seen.append((session._store._wal.commits, durable(session))),
+        PresenceEvent,
+    )
+    session = open_session(tmp_path, nio_client)
+    try:
+        body = json.loads(response())
+        body["presence"] = {
+            "events": [
+                {
+                    "type": "m.presence",
+                    "sender": USER,
+                    "content": {"presence": "online"},
+                }
+            ]
+        }
+        await session._accept_response(json.dumps(body).encode())
+        # Capture left its fsync to make_durable(), which ran first.
+        assert seen == [(1, True)]
+    finally:
+        await session.close()
+        await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True])
+async def test_work_is_reported_only_after_its_wal_fsync(tmp_path, monkeypatch, failed):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    error = OSError(errno.EIO, "lost write") if failed else None
+    started, release, _ = held_fsync(monkeypatch, error)
+    try:
+        commit_unsynced(session._store)
+        waiting = asyncio.create_task(session.wait_for_work())
+        assert await asyncio.to_thread(started.wait, 5)
+        await asyncio.sleep(0.01)
+        # The batch is committed, but a power loss could still take it back.
+        assert session._store.has_batches() and not waiting.done()
+        release.set()
+        if failed:
+            with pytest.raises(OSError, match="lost write"):
+                await waiting
+            assert session.poisoned and nio_client.disposed
+            with pytest.raises(LocalProtocolError):
+                await session.wait_for_work()
+        else:
+            await waiting
+            assert await session.next_batch() is not None
+    finally:
+        release.set()
+        monkeypatch.undo()
+        await session.close()
+        await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call", "end", "raises"),
+    [
+        ("send", "close", True),
+        ("export_keys", "close", False),
+        ("export_keys", "dispose", True),
+    ],
+)
+async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
+    tmp_path, monkeypatch, call, end, raises
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    started, release, _ = held_fsync(monkeypatch)
+    try:
+        commit_unsynced(session._store)
+        keys = tmp_path / "keys.txt"
+        calls = {
+            "send": lambda: nio_client.send("GET", "/_matrix/client/versions"),
+            "export_keys": lambda: nio_client.export_keys(str(keys), "pass", count=1),
+        }
+        waiting = asyncio.create_task(calls[call]())
+        assert await asyncio.to_thread(started.wait, 5)
+        if end == "close":
+            await nio_client.close()
+        else:
+            nio_client._dispose()
+        release.set()
+        if raises:
+            with pytest.raises(LocalProtocolError):
+                await waiting
+        else:
+            # Exporting keys needs no HTTP session.
+            await waiting
+            assert keys.exists()
+    finally:
+        release.set()
+        monkeypatch.undo()
+        await session.close()
+        await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_reports_a_failed_final_wal_fsync_after_releasing_everything(
+    tmp_path, monkeypatch
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    store = session._store
+    with closing(sqlite3.connect(store.path)) as reader:
+        commit_unsynced(store)
+        # An open read transaction keeps SQLite's closing checkpoint from
+        # syncing the WAL.
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM NioDurableBatch").fetchone()
+        on_loop = []
+
+        def fail(fd):
+            on_loop.append(threading.current_thread() is threading.main_thread())
+            raise OSError(errno.EIO, "lost write")
+
+        monkeypatch.setattr(os, "fsync", fail)
+        with pytest.raises(OSError, match="lost write"):
+            await session.close()
+        monkeypatch.undo()
+        # The fsync ran off the loop, and its failure left nothing held.
+        assert on_loop and not any(on_loop)
+        assert session.closed and session.poisoned and nio_client.disposed
+        assert store._closed and store.database.is_closed() and store._lease.fd < 0
+        await nio_client.close()
+        await open_session(tmp_path).close()

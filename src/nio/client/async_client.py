@@ -985,7 +985,10 @@ class AsyncClient(Client):
                 raising `asyncio.TimeoutError`.
                 Overrides `AsyncClient.config.request_timeout` if not `None`.
         """
-        assert self.client_session
+        # A request may depend on what durable sync has committed.
+        await self._make_durable()
+        if self.client_session is None:
+            raise LocalProtocolError("client was closed before the request was sent")
 
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
@@ -3027,6 +3030,15 @@ class AsyncClient(Client):
             ),
         )
 
+    async def _make_durable(self) -> None:
+        """Wait until durable sync's commits survive power loss.
+
+        The client can be closed or disposed during the wait.
+        """
+        if self._durable_session is not None:
+            await self._durable_session._store.make_durable()
+            self._assert_not_disposed()
+
     async def close(self):
         """Close the underlying HTTP session."""
         if self.client_session:
@@ -3049,8 +3061,10 @@ class AsyncClient(Client):
                 derivation. It is not recommended to specify it unless
                 absolutely sure of the consequences.
         """
-        assert self.store
-        assert self.olm
+        # Export only keys that survive power loss.
+        await self._make_durable()
+        if not self.store or not self.olm:
+            raise LocalProtocolError("Matrix store and olm account is not loaded.")
 
         loop = asyncio.get_event_loop()
 

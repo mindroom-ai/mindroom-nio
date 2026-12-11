@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
@@ -122,6 +123,8 @@ class DurableSync:
         )
         self._sliding = SlidingSource(self, config.sliding) if config.sliding else None
         self._recovery = Recovery(self)
+        # A failed WAL fsync disposes the client and wakes every waiter.
+        store.on_failure = self._poison
 
     def _restore_rooms(self) -> None:
         for room_id, encoded in self._store.load_room_metadata().items():
@@ -145,15 +148,23 @@ class DurableSync:
     def _poison(self) -> None:
         self._poisoned = True
         self.client._dispose()
-        self._store.close()
-        if self._poll is not None:
-            self._poll.cancel()
-        self._changed.set()
+        try:
+            self._store.close()
+        finally:
+            if self._poll is not None:
+                self._poll.cancel()
+            self._changed.set()
 
     def _assert_active(self) -> None:
         self.client._assert_not_disposed()
         if self._closing:
             raise LocalProtocolError("durable sync session is closed")
+
+    async def _make_durable(self) -> None:
+        """Wait until what the caller reads next, without awaiting, survives power loss."""
+        self._assert_active()
+        await self._store.make_durable()
+        self._assert_active()
 
     def _decode_response(
         self, body: bytes
@@ -250,6 +261,8 @@ class DurableSync:
         transients = await self._capture_response(
             body, full_state=full_state, newly_joined_room=newly_joined_room
         )
+        # Sync the capture before the room state it hands to callbacks.
+        await self._make_durable()
         await deliver_transients(self.client, transients)
 
     def _change_membership(self, room_id: str, membership: str) -> OwnMembership | None:
@@ -399,7 +412,7 @@ class DurableSync:
                 )
 
     async def next_batch(self) -> SyncBatch | None:
-        self._assert_active()
+        await self._make_durable()
         return self._store.next_batch()
 
     @property
@@ -433,7 +446,8 @@ class DurableSync:
         self, record: SyncRecord, *, event: object | None = None
     ) -> None:
         """Invoke one committed observation's callback without acknowledging it."""
-        self._assert_active()
+        # The callback sees the current room projection.
+        await self._make_durable()
         if record.route is None:
             return
         room = None
@@ -492,7 +506,7 @@ class DurableSync:
                     # unless an ack already completed the input during handoff.
                     if not self._input_prepared():
                         continue
-                    with self._store.transaction(phase="completion"):
+                    with self._store.transaction(phase="completion", sync_later=True):
                         self._complete_input()
                     self._changed.set()
                     continue
@@ -664,22 +678,24 @@ class DurableSync:
         ``dispatch()``, does not return until the session closes unless the
         room can already accept sends.
 
-        Return True once the client can send to the room, at once if it
-        already can. Return False as soon as the client's own membership in
-        the room, as this session has recorded it from sync or
-        ``change_membership()``, is not join, including at the call: a room
-        sync has not reported yet, such as one just made with
+        Both answers come from state that survives power loss, so either may
+        first wait for one fsync of the store. Return True once the client can
+        send to the room, at once if it already can. Return False as soon as
+        the client's own membership in the room, as this session has recorded
+        it from sync or ``change_membership()``, is not join, including at the
+        call: a room sync has not reported yet, such as one just made with
         ``room_create()``, returns False at once.
-        Raise ``LocalProtocolError`` if the session closes while waiting.
+        Raise ``LocalProtocolError`` if the session closes while waiting, and
+        ``OSError`` if that fsync fails, which also poisons the session.
         """
-        self._assert_active()
-        while self._metadata.get(room_id, {}).get("membership") == "join":
+        while True:
+            await self._make_durable()
+            if self._metadata.get(room_id, {}).get("membership") != "join":
+                return False
             if self._room_ready(room_id):
                 return True
             self._changed.clear()
             await self._changed.wait()
-            self._assert_active()
-        return False
 
     async def change_membership(
         self,
@@ -715,7 +731,8 @@ class DurableSync:
         }
         await self.wait_for_membership_idle()
         async with self._local_lock:
-            self._assert_active()
+            # Compare against durable membership, not one still being synced.
+            await self._make_durable()
             if not self._local_position_matches(intent):
                 return False
             if self._read_local_intent() is not None:
@@ -850,13 +867,23 @@ class DurableSync:
         self._changed.set()
 
     async def wait_for_work(self) -> None:
-        self._assert_active()
-        while not self._store.has_batches():
+        """Wait for a batch that survives power loss.
+
+        Raise ``OSError`` if its fsync fails, which also poisons the session.
+        """
+        while True:
+            await self._make_durable()
+            if self._store.has_batches():
+                return
             self._changed.clear()
             await self._changed.wait()
-            self._assert_active()
 
     async def close(self) -> None:
+        """Stop the runner and release the store and the client.
+
+        Raise the ``OSError`` of a final WAL fsync that failed, once everything
+        is released.
+        """
         if self._closing:
             return
         self._closing = True
@@ -869,10 +896,18 @@ class DurableSync:
                 except asyncio.CancelledError:
                     pass
         finally:
-            self._store.close()
-            self.client._dispose()
-            self._closed = True
-            self._changed.set()
+            try:
+                # Sync off the loop what the store would sync on it. A poisoned
+                # session has closed its store already.
+                with suppress(LocalProtocolError):
+                    await self._store.make_durable()
+            finally:
+                try:
+                    self._store.close()
+                finally:
+                    self.client._dispose()
+                    self._closed = True
+                    self._changed.set()
 
 
 def open_durable_sync(
@@ -927,6 +962,8 @@ def open_durable_sync(
             client._durable_session = session
         return session
     except BaseException:
-        store.close()
-        client._dispose()
+        try:
+            store.close()
+        finally:
+            client._dispose()
         raise

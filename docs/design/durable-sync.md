@@ -368,6 +368,37 @@ Response-validation logs contain the response class, exception class and schema
 rule, not the instance or server-provided error text. Server error details remain
 available on returned error responses for callers to handle deliberately.
 
+A FULL commit still fsyncs on the event loop, and the sync loop's commits were
+the largest remaining stall. So the transactions the sync loop runs for every
+response (capture with preparation, each recovery page including its page-size
+retry, and completion in `run()`) commit with `sync_later`: `synchronous=NORMAL`
+for that one commit, which writes the WAL and survives a process crash at once.
+`DurableStore.make_durable()` then fsyncs the WAL on a store-owned worker
+thread, one fsync for every such commit since the last, and returns only when
+nothing is left to sync. The store holds one read-only descriptor on the WAL
+from before the first such commit until close, because the kernel reports a
+failed writeback once to each descriptor open at the time; a descriptor opened
+only to fsync could miss it. SQLite creates the WAL lazily, so while none is
+held a commit keeps its own fsync. The first fsync also syncs the WAL's
+directory entry, and a WAL found at open, as a crashed process leaves it, is
+synced once before the first effect. Every effect outside the process waits for
+`make_durable()`: each HTTP request of the client (`AsyncClient.send`, which
+carries `/sync`, crypto requests, `/messages`, joins and leaves),
+`export_keys()`, transient callbacks after a capture, `next_batch()`,
+`dispatch()`, `wait_for_work()`, `wait_for_room_ready()` and the position check
+of `change_membership()`. A failed fsync raises `OSError` to its waiters,
+closes the store without another fsync and poisons the session, since no later
+fsync may certify those commits. `close()` joins the worker before it closes
+the descriptor, the database and the lease, syncs what is left (a reader can
+keep SQLite's final checkpoint from doing so) and raises a failed final fsync
+only after releasing everything; `DurableSync.close()` first awaits that sync
+off the loop. Acknowledgements, the completion committed with one, and crypto
+and membership commits stay FULL and are durable when their call returns. Until
+an fsync, tasks in the process can read room and crypto state, `cursor` and
+`progress_generation` that a power loss would roll back; the server sends that
+interval again after a restart. The first write after a WAL restart still
+fsyncs the WAL header on the loop.
+
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a
 cancellable exponential delay capped at thirty seconds; bounded server retry
@@ -553,7 +584,8 @@ None of these was adopted for startup. Combining capture and preparation commits
 and completing an empty cycle in that same commit, was adopted later for
 steady-state cost: every sync cycle commits once less, and an empty cycle that
 preparation completes (step 2 above) commits twice (preparation and
-acknowledgement) instead of four times, each commit an fsync on the event loop.
+acknowledgement) instead of four times, each commit then an fsync on the event
+loop.
 Writing an empty batch's acknowledgement with the next commit (step 3) then
 left an idle cycle one commit, and every other cycle one commit less again.
 Co-committing the last batch's acknowledgement with completion and skipping idle

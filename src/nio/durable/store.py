@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from ._wal import (
     WAL_AUTOCHECKPOINT_FALLBACK_PAGES,
     WAL_CHECKPOINT_THRESHOLD_BYTES,
     WalCheckpointer,
+    WalSyncer,
     sqlite_supports_offloop_checkpoint,
 )
 from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_records
@@ -175,7 +177,10 @@ class DurableStore:
         self._loop_state: _LoopState | None = None
         # An acknowledged empty batch whose deletion the next commit writes.
         self._deferred_ack: int | None = None
+        # Called after a failed WAL fsync closed the store.
+        self.on_failure: Callable[[], None] | None = None
         self._lease = FileLease(self.path)
+        self._wal = WalSyncer(self.path, self._fsync_failed)
         self.database = _Database(
             str(self.path),
             pragmas={"foreign_keys": 1, "secure_delete": "fast"},
@@ -246,6 +251,7 @@ class DurableStore:
                     f"PRAGMA journal_size_limit={WAL_CHECKPOINT_THRESHOLD_BYTES}"
                 )
             self.database._after_commit = self._after_standalone_commit
+            self._wal.open()
         except BaseException:
             self.close()
             raise
@@ -351,7 +357,16 @@ class DurableStore:
             logger.warning("Could not schedule durable WAL checkpoint")
 
     @contextmanager
-    def transaction(self, *, phase: str = "transaction") -> Iterator[None]:
+    def transaction(
+        self, *, phase: str = "transaction", sync_later: bool = False
+    ) -> Iterator[None]:
+        """Run one transaction, or a savepoint inside an open one.
+
+        With ``sync_later``, an outermost commit skips its fsync, so it
+        survives a process crash but not yet power loss; ``make_durable()``
+        then syncs it off the event loop. Use it only for commits whose every
+        effect outside the process waits for ``make_durable()``.
+        """
         self._assert_open()
         outermost = self._transaction_depth == 0
         if outermost and self.database.in_transaction():
@@ -363,10 +378,14 @@ class DurableStore:
         wrote = False
         start = commit_start = end = 0.0
         changes_before = 0
+        # Only a WAL already held open reports each failed writeback to an fsync.
+        later = sync_later and outermost and self._wal.ready
         try:
             if outermost:
                 start = time.monotonic()
                 changes_before = self.database.connection().total_changes
+            if later:
+                self.database.execute_sql("PRAGMA synchronous=NORMAL")
             with self.database.atomic("IMMEDIATE"):
                 if outermost and self._deferred_ack is not None:
                     self._save_ack(self._deferred_ack)
@@ -377,6 +396,12 @@ class DurableStore:
                 end = time.monotonic()
                 self._deferred_ack = None
                 wrote = self.database.connection().total_changes != changes_before
+                if later:
+                    self._wal.commits += 1
+                else:
+                    # This commit may have created the WAL: hold it open before
+                    # any later commit skips its fsync.
+                    self._wal.open()
         except BaseException:
             # A failed commit or nested rollback invalidates speculative writes.
             # Reload from this connection before comparing another projection.
@@ -386,6 +411,8 @@ class DurableStore:
         finally:
             self._transaction_depth -= 1
             self._invalidate_local_intent()
+            if later and not self._closed:
+                self.database.execute_sql("PRAGMA synchronous=FULL")
 
         if outermost:
             if end - start >= _SLOW_COMMIT_SECONDS:
@@ -397,6 +424,31 @@ class DurableStore:
                     wrote,
                 )
             self._schedule_checkpoint(wrote)
+
+    async def make_durable(self) -> None:
+        """Wait, off the event loop, until every ``sync_later`` commit is synced.
+
+        Call it before any effect outside the process that depends on such a
+        commit. It returns only once nothing is left to sync, so code that
+        reads the store right after it, without awaiting, sees durable state.
+        A failed fsync raises its OSError here, closes the store and calls
+        ``on_failure``.
+        """
+        while True:
+            self._assert_open()
+            if self._wal.synced >= self._wal.commits:
+                return
+            # A cancelled caller stops waiting, never the fsync or its outcome.
+            await asyncio.shield(self._wal.flush())
+
+    def _fsync_failed(self) -> None:
+        # Close without another fsync: SQLite would sync a deferred ack's commit.
+        self._deferred_ack = None
+        try:
+            self.close()
+        finally:
+            if self.on_failure is not None:
+                self.on_failure()
 
     def load_room_metadata(self) -> dict[str, str]:
         self._assert_open()
@@ -657,18 +709,31 @@ class DurableStore:
         )
 
     def close(self) -> None:
+        """Release the database and its lease.
+
+        Sync the ``sync_later`` commits ``make_durable()`` has not, and raise
+        the OSError of that fsync once everything is released.
+        """
         if self._closed:
             return
-        # Stop maintenance before flushing a deferred ack or releasing the lease.
-        self._checkpointer.close()
-        self.database._after_commit = None
-        if self._deferred_ack is not None and not self._transaction_depth:
-            # Best effort: losing this write only redelivers an empty batch.
-            with suppress(Exception), self.transaction(phase="close"):
-                pass
-        if not self.database.is_closed():
-            self.database.close()
-        self.database.revoked = True
-        self._closed = True
-        self._loop_state = None
-        self._lease.close()
+        try:
+            # Stop maintenance before flushing a deferred ack or releasing the lease.
+            self._checkpointer.close()
+            self.database._after_commit = None
+            if self._deferred_ack is not None and not self._transaction_depth:
+                # Best effort: losing this write only redelivers an empty batch.
+                with suppress(Exception), self.transaction(phase="close"):
+                    pass
+        finally:
+            try:
+                # The fsync worker ends before the lease that covers its WAL.
+                self._wal.close()
+            finally:
+                try:
+                    if not self.database.is_closed():
+                        self.database.close()
+                finally:
+                    self.database.revoked = True
+                    self._closed = True
+                    self._loop_state = None
+                    self._lease.close()

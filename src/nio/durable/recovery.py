@@ -213,7 +213,7 @@ class Recovery:
         if state.get("phase") == "recover":
             return
         try:
-            with session._store.transaction(phase="prepare"):
+            with session._store.transaction(phase="prepare", sync_later=True):
                 if new_input is not None:
                     session._store.capture(new_input[0])
                 if "phase" not in state:
@@ -535,7 +535,9 @@ class Recovery:
             except ResponseTooLarge:
                 if state["limit"] > 1:
                     state["limit"] = max(1, state["limit"] // 2)
-                    with session._store.transaction(phase="recovery_page"):
+                    with session._store.transaction(
+                        phase="recovery_page", sync_later=True
+                    ):
                         session._store.save_continuation(state)
                     return
                 error = "oversized history event"
@@ -604,7 +606,7 @@ class Recovery:
     ) -> None:
         session = self.session
         try:
-            with session._store.transaction(phase="recovery_page"):
+            with session._store.transaction(phase="recovery_page", sync_later=True):
                 processor = Processor(
                     session,
                     state["history_rooms"],
