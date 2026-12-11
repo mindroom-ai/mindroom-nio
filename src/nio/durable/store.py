@@ -167,9 +167,7 @@ class DurableStore:
         offloop_checkpoint = sqlite_supports_offloop_checkpoint(
             sqlite3.sqlite_version_info
         )
-        self._checkpointer = WalCheckpointer(
-            self.path, enabled=offloop_checkpoint, catch_up=self._catch_up_checkpoint
-        )
+        self._checkpointer = WalCheckpointer(self.path, enabled=offloop_checkpoint)
         self._room_metadata: dict[str, str] | None = None
         self._transaction_depth = 0
         self._intent_cached = False
@@ -344,14 +342,6 @@ class DurableStore:
         # Durable transactions schedule separately, outside commit timing.
         if self._transaction_depth == 0:
             self._schedule_checkpoint(wrote)
-
-    def _catch_up_checkpoint(self) -> tuple[int, int, int] | None:
-        if self._closed or self.database.is_closed():
-            return None
-        conn = self.database.connection()
-        if conn.in_transaction:
-            return None
-        return conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
 
     def _schedule_checkpoint(self, wrote: bool) -> None:
         try:

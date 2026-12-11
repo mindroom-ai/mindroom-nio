@@ -225,36 +225,49 @@ def test_complete_checkpoint_with_unreset_wal_cools_down(
         assert cp._thread not in (None, first)
 
 
-def test_catch_up_after_wal_crosses_fallback_between_checkpoints(tmp_path, monkeypatch):
-    path = tmp_path / "durable.db"
-    calls = []
+async def wait_for_checkpoint(thread):
+    async with asyncio.timeout(5):
+        while thread.is_alive():
+            await asyncio.sleep(0.001)
 
-    def catch_up():
-        calls.append(threading.current_thread())
-        return (0, 2300, 2300)
 
-    with (
-        path.with_suffix(".db-wal").open("wb") as wal,
-        closing(WalCheckpointer(path, enabled=True, catch_up=catch_up)) as cp,
-    ):
-        monkeypatch.setattr(cp, "_run", lambda: None)
-        wal.truncate(7 * 1024 * 1024)
-        cp.schedule(True)
-        assert cp._thread is not None
-        cp._thread.join(5)
-        cp.schedule(True)
-        assert cp._thread is None and not calls
+@requires_offloop_checkpoint
+@pytest.mark.asyncio
+async def test_large_writes_after_idle_checkpoint_do_not_checkpoint_on_writer(tmp_path):
+    with closing(open_store(tmp_path)) as store:
+        wal = Path(f"{store.path}-wal")
+        checkpointer = store._checkpointer
+        writer_checkpoints = []
 
-        wal.truncate(9 * 1024 * 1024)
-        for _ in range(62):
-            cp.schedule(True)
-            assert cp._thread is None
-        cp.schedule(True)  # 64th writing commit after the first checkpoint.
-        assert cp._thread is not None and not calls
-        cp._thread.join(5)
-        cp.schedule(True)
-        assert cp._thread is None
-        assert calls == [threading.current_thread()]
+        def track_writer_pragma(action, arg, value, _database, _trigger):
+            if action == sqlite3.SQLITE_PRAGMA and arg.lower() == "wal_checkpoint":
+                writer_checkpoints.append(value)
+            return sqlite3.SQLITE_OK
+
+        def wal_generation():
+            # Bytes 12–15 of the WAL header hold SQLite's checkpoint sequence.
+            with wal.open("rb") as file:
+                file.seek(12)
+                return int.from_bytes(file.read(4), "big")
+
+        store.database.connection().set_authorizer(track_writer_pragma)
+        write_input(store, 10 * 1024 * 1024)
+        assert wal.stat().st_size > 8 * 1024 * 1024
+        first = checkpointer._thread
+        assert first is not None
+        await wait_for_checkpoint(first)
+        await asyncio.sleep(0.01)  # Leave the writer idle with a finished worker.
+        generation = wal_generation()
+        assert checkpointer._thread is first  # Idle, but not yet reaped by a writer.
+
+        write_input(store, 16 * 1024 * 1024)
+        assert wal.stat().st_size > 8 * 1024 * 1024
+        assert wal_generation() == generation + 1
+        assert not writer_checkpoints
+        second = checkpointer._thread
+        assert second is not None and second is not first
+        await wait_for_checkpoint(second)
+        assert not checkpointer._last_incomplete
 
 
 @requires_offloop_checkpoint
@@ -507,36 +520,66 @@ async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
         store = session._store
         wal = Path(f"{store.path}-wal")
         save = session.client.store.save_inbound_group_session
+        checkpointer = store._checkpointer
+        run = checkpointer._run
+        record = checkpointer._record_result
         start = threading.Thread.start
         launches = 0
         sizes = []
+        results = []
+        tail = None
+        import_finished = threading.Event()
 
         def count_launch(thread):
-            nonlocal launches
+            nonlocal launches, tail
             if thread.name == "nio-wal-checkpoint":
                 launches += 1
+                if tail is None and len(sizes) >= count // 2:
+                    tail = thread
             start(thread)
 
         def observe_write(inbound):
             save(inbound)
             sizes.append(wal.stat().st_size)
 
+        def run_checkpoint():
+            if threading.current_thread() is tail and not import_finished.wait(15):
+                return
+            run()
+
+        def record_result(row, started_at):
+            if (
+                row is not None
+                and threading.current_thread().name == "nio-wal-checkpoint"
+            ):
+                results.append(row)
+            record(row, started_at)
+
         monkeypatch.setattr(threading.Thread, "start", count_launch)
+        monkeypatch.setattr(checkpointer, "_run", run_checkpoint)
+        monkeypatch.setattr(checkpointer, "_record_result", record_result)
         monkeypatch.setattr(
             session.client.store, "save_inbound_group_session", observe_write
         )
-        # Let the synchronous writes race with real PASSIVE workers, without joins.
-        await session.client.import_keys(str(keys), "passphrase")
+        # Race real workers without joins through the first half. Delay one later
+        # worker's snapshot so it covers the tail regardless of writer timing.
+        try:
+            await session.client.import_keys(str(keys), "passphrase")
+        finally:
+            import_finished.set()
+        assert len(sizes) == count
+        metrics = f"{launches} workers, peak WAL {max(sizes)} bytes"
+        assert 1 <= launches <= 60, metrics
+        assert tail is not None and checkpointer._thread is tail, metrics
+        await wait_for_checkpoint(tail)
+        assert any(row[2] > 0 for row in results[:-1]), metrics
+        busy, frames, backfilled = results[-1]
+        assert busy == 0 and 0 < backfilled == frames
+
+        assert wal.stat().st_size > WAL_CHECKPOINT_THRESHOLD_BYTES
+        with store.transaction():
+            store.set_cursor("reset")
+        assert wal.stat().st_size <= WAL_CHECKPOINT_THRESHOLD_BYTES
         assert sum(1 for _ in store.matrix.load_inbound_group_sessions()) == count
-        threshold = WAL_CHECKPOINT_THRESHOLD_BYTES
-        peak, final = max(sizes), wal.stat().st_size
-        metrics = f"{launches} workers, peak WAL {peak} bytes, final WAL {final} bytes"
-        assert 2 <= launches < count // 20, metrics
-        assert threshold < peak < 12 * 1024 * 1024, metrics
-        assert final < 12 * 1024 * 1024, metrics
-        resets = sum(
-            before > threshold >= after for before, after in zip(sizes, sizes[1:])
-        )
-        assert resets >= 2, metrics
     finally:
         await session.close()
