@@ -43,6 +43,15 @@ _WAL_WARN_UNCHECKPOINTED_FRAMES = 4000
 _SLOW_CHECKPOINT_SECONDS = 0.1
 
 
+def _sqlite_supports_offloop_checkpoint(version: tuple[int, ...]) -> bool:
+    """Whether SQLite includes the WAL-reset race fix."""
+    return (
+        version >= (3, 51, 3)
+        or (3, 50, 7) <= version < (3, 51, 0)
+        or (3, 44, 6) <= version < (3, 45, 0)
+    )
+
+
 class _Database(SqliteDatabase):
     revoked = False
     server_version = sqlite3.sqlite_version_info
@@ -141,6 +150,9 @@ class DurableStore:
         self.path = database_path.resolve()
         self._closed = False
         self._pid = os.getpid()
+        self._offloop_checkpoint_enabled = _sqlite_supports_offloop_checkpoint(
+            sqlite3.sqlite_version_info
+        )
         self._checkpoint_lock = threading.Lock()
         self._checkpoint_closing = False
         self._checkpoint_thread: threading.Thread | None = None
@@ -217,12 +229,13 @@ class DurableStore:
             if (self.database.pragma("journal_mode") or "").lower() != "wal":
                 self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
-            self.database.execute_sql(
-                f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT_FALLBACK_PAGES}"
-            )
-            self.database.execute_sql(
-                f"PRAGMA journal_size_limit={_WAL_CHECKPOINT_THRESHOLD_BYTES}"
-            )
+            if self._offloop_checkpoint_enabled:
+                self.database.execute_sql(
+                    f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT_FALLBACK_PAGES}"
+                )
+                self.database.execute_sql(
+                    f"PRAGMA journal_size_limit={_WAL_CHECKPOINT_THRESHOLD_BYTES}"
+                )
         except BaseException:
             self.close()
             raise
@@ -368,7 +381,12 @@ class DurableStore:
                 logger.warning("Could not schedule durable WAL checkpoint")
 
     def _maybe_checkpoint(self, wrote: bool) -> None:
-        if not wrote or self._closed or self._pid != os.getpid():
+        if (
+            not self._offloop_checkpoint_enabled
+            or not wrote
+            or self._closed
+            or self._pid != os.getpid()
+        ):
             return
         if self._checkpoint_thread is not None:
             if self._checkpoint_thread.is_alive():
@@ -413,11 +431,15 @@ class DurableStore:
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA wal_autocheckpoint=0")
             start = time.monotonic()
-            busy, log_frames, checkpointed_frames = conn.execute(
-                "PRAGMA wal_checkpoint(PASSIVE)"
-            ).fetchone()
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if row is None:
+                self._last_checkpoint_incomplete = True
+                return
+            busy, log_frames, checkpointed_frames = row
             elapsed = time.monotonic() - start
-            self._last_checkpoint_incomplete = checkpointed_frames < log_frames
+            self._last_checkpoint_incomplete = (
+                bool(busy) or log_frames < 0 or checkpointed_frames < log_frames
+            )
             if (
                 elapsed >= _SLOW_CHECKPOINT_SECONDS
                 or busy
@@ -431,6 +453,7 @@ class DurableStore:
                     elapsed * 1000,
                 )
         except sqlite3.Error:
+            self._last_checkpoint_incomplete = True
             logger.warning("Durable WAL checkpoint failed")
         finally:
             if conn is not None:
@@ -683,9 +706,7 @@ class DurableStore:
             state.pending.popleft()
             state.acked_sequence = self._deferred_ack = batch.sequence
             return
-        with (
-            nullcontext() if self._transaction_depth else self.transaction(phase="ack")
-        ):
+        with self.transaction(phase="ack"):
             self._save_ack(batch.sequence)
             state.pending.popleft()
             state.acked_sequence = batch.sequence

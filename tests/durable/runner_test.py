@@ -411,9 +411,12 @@ async def test_only_final_batch_ack_commits_completion(tmp_path):
             await session.ack(batch)
             await session.ack(batch)  # A duplicate neither writes nor completes again.
             assert statements.count("COMMIT") == 1
-            assert not any(sql.startswith("SAVEPOINT") for sql in statements)
             following = await session.next_batch()
             assert following.sequence == batch.sequence + 1
+            # Only the acknowledgement that also completes input is nested.
+            assert sum(sql.startswith("SAVEPOINT") for sql in statements) == int(
+                following.completes_sync
+            )
             if following.completes_sync:
                 assert not store.has_input()
                 assert not following.records

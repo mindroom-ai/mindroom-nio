@@ -320,12 +320,13 @@ roll back committed input. Auxiliary notification is at least once when retried;
 exactly-once external effects remain the application's responsibility.
 Fresh transient parsing, projection, and sequential callback awaits share a
 one-second budget per response. When preparation completes the sync (step 2
-above), the completion marker commits before the response's transients are
-delivered, so the consumer can acknowledge completion while they are still
-being delivered. A callback can
-be cancelled at an await when that budget expires. Parser and callback failures
-are isolated and diagnostics identify counts and exception classes without
-event content.
+above), it commits the completion marker before transient delivery. The marker
+can also commit when the consumer acknowledges the last record batch while a
+transient callback is awaiting, if no crypto maintenance is due or in flight
+(step 3). Even for a non-empty sync, completion does not guarantee that transient
+callbacks have finished. A callback can be cancelled at an await when that
+budget expires. Parser and callback failures are isolated and diagnostics
+identify counts and exception classes without event content.
 
 Use a lifetime exclusive filesystem lease for durable stores and ordinary-store
 coordination at opening. Do not stat the database on every SQL execution or row.
@@ -347,17 +348,20 @@ to synchronize admission before acknowledging nio; MindRoom already uses FULL
 for its SQLite writer. No claim covers lying storage, disk loss, or unsynchronized
 consumer databases. Application writes still run on the event loop. After a
 writing commit takes the WAL above 4 MiB, one coalesced, short-lived daemon thread
-can run a non-transactional `PASSIVE` checkpoint on its own connection. The writer
-and checkpointer use the same standard-library SQLite driver and resolved database
-path. A partial checkpoint backs off for 64 writing commits; it never escalates
-to `RESTART` or `TRUNCATE`. SQLite retains a fallback autocheckpoint at 16,000 pages
-(`wal_autocheckpoint=16000`) and a 4 MiB `journal_size_limit`, which trims the file
-on the first commit after a WAL reset. Close interrupts any active checkpoint
-and joins the thread before releasing the store lease. No database queue,
-serializer dependency, or generic retry framework is introduced. Whole-response
-JSON is decoded once per preparation attempt; prepared batches are encoded once
-and read without repeated canonicalization. Diagnostics exclude message payloads,
-credentials, and keys.
+can run a non-transactional `PASSIVE` checkpoint on its own connection. This
+requires the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug):
+3.51.3+ or the 3.50.7+ (3.50.x) or 3.44.6+ (3.44.x) backports. Unpatched builds
+keep default autocheckpointing on the writer only. With off-loop checkpointing,
+the writer and checkpointer use the same standard-library SQLite driver and
+resolved database path. An incomplete or failed checkpoint backs off for 64
+writing commits; it never escalates to `RESTART` or `TRUNCATE`. SQLite retains a
+fallback autocheckpoint at 16,000 pages (`wal_autocheckpoint=16000`) and a 4 MiB
+`journal_size_limit`, which trims the file on the first commit after a WAL reset.
+Close interrupts any active checkpoint and joins the thread before releasing
+the store lease. No database queue, serializer dependency, or generic retry
+framework is introduced. Whole-response JSON is decoded once per preparation
+attempt; prepared batches are encoded once and read without repeated
+canonicalization. Diagnostics exclude message payloads, credentials, and keys.
 Response-validation logs contain the response class, exception class and schema
 rule, not the instance or server-provided error text. Server error details remain
 available on returned error responses for callers to handle deliberately.

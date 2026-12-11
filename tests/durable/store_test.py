@@ -23,6 +23,10 @@ from nio.store import DefaultStore, SqliteStore
 USER = "@alice:example.org"
 DEVICE = "ALICE"
 CONSUMER = UUID("4f840c4b-c85c-4fb1-b153-0dcefe4361eb")
+requires_offloop_checkpoint = pytest.mark.skipif(
+    not durable_store._sqlite_supports_offloop_checkpoint(sqlite3.sqlite_version_info),
+    reason="off-loop checkpoints require the SQLite WAL-reset fix",
+)
 
 
 def open_store(path, **kwargs):
@@ -294,6 +298,24 @@ def test_preexisting_default_handle_cannot_change_trust_after_adoption(tmp_path)
         ordinary.verify_device(device)
 
 
+@pytest.mark.parametrize(
+    ("version", "supported"),
+    [
+        ((3, 44, 5), False),
+        ((3, 44, 6), True),
+        ((3, 45, 0), False),
+        ((3, 50, 6), False),
+        ((3, 50, 7), True),
+        ((3, 51, 0), False),
+        ((3, 51, 2), False),
+        ((3, 51, 3), True),
+        ((3, 54, 0), True),
+    ],
+)
+def test_sqlite_supports_offloop_checkpoint(version, supported):
+    assert durable_store._sqlite_supports_offloop_checkpoint(version) is supported
+
+
 def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
     for _ in range(2):
         store = open_store(tmp_path)
@@ -302,8 +324,11 @@ def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
             assert (
                 store.database.execute_sql("PRAGMA journal_mode").fetchone()[0] == "wal"
             )
-            assert store.database.pragma("wal_autocheckpoint") == 16000
-            assert store.database.pragma("journal_size_limit") == 4 * 1024 * 1024
+            if durable_store._sqlite_supports_offloop_checkpoint(
+                sqlite3.sqlite_version_info
+            ):
+                assert store.database.pragma("wal_autocheckpoint") == 16000
+                assert store.database.pragma("journal_size_limit") == 4 * 1024 * 1024
         finally:
             store.close()
 
@@ -448,19 +473,30 @@ def test_failed_transaction_keeps_a_deferred_acknowledgement_for_the_next(tmp_pa
         store.close()
 
 
-def test_acknowledgement_inside_a_transaction_commits_with_it(tmp_path):
-    store = open_store(tmp_path)
-    try:
+def test_acknowledgement_inside_a_transaction_commits_with_it(tmp_path, monkeypatch):
+    with closing(open_store(tmp_path)) as store:
         with store.transaction():
             batch = store.publish((), completes_sync=True)
+        save_ack = store._save_ack
+
+        def fail_ack(sequence):
+            save_ack(sequence)
+            raise RuntimeError("ack interrupted")
+
         with store.transaction():
+            store.set_cursor("outer")
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_save_ack", fail_ack)
+                with pytest.raises(RuntimeError, match="ack interrupted"):
+                    store.ack(batch)
+            assert store.next_batch() == batch
+            assert store.acked_sequence == batch.sequence - 1
+            assert store.cursor == "outer"
             store.ack(batch)
             later = store.publish((message(),))
         # Deferring here would leave the acknowledged row ahead of the new one.
         assert durable_ack(store) == (batch.sequence, 1)
         assert store.next_batch() == later
-    finally:
-        store.close()
 
 
 def test_transaction_timing_only_warns_after_slow_outermost_commits(
@@ -531,6 +567,22 @@ def write_input(store, size):
         store.capture(b"x" * size)
 
 
+def test_unpatched_sqlite_keeps_default_checkpointing(tmp_path, monkeypatch):
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 51, 2))
+    with closing(sqlite3.connect(":memory:")) as default:
+        autocheckpoint = default.execute("PRAGMA wal_autocheckpoint").fetchone()[0]
+        size_limit = default.execute("PRAGMA journal_size_limit").fetchone()[0]
+    with closing(open_store(tmp_path)) as store:
+        assert store.database.pragma("wal_autocheckpoint") == autocheckpoint
+        assert store.database.pragma("journal_size_limit") == size_limit
+        # Do not run a real checkpoint on an unpatched build if the guard regresses.
+        monkeypatch.setattr(store, "_run_wal_checkpoint", lambda: None)
+        write_input(store, 5 * 1024 * 1024)
+        assert Path(f"{store.path}-wal").stat().st_size > 4 * 1024 * 1024
+        assert store._checkpoint_thread is None
+
+
+@requires_offloop_checkpoint
 def test_passive_checkpoints_bound_wal_growth_across_resets(tmp_path):
     with closing(open_store(tmp_path)) as store:
         wal = Path(f"{store.path}-wal")
@@ -549,6 +601,7 @@ def test_passive_checkpoints_bound_wal_growth_across_resets(tmp_path):
         assert sizes[checkpoints[0] + 1] <= limit
 
 
+@requires_offloop_checkpoint
 @pytest.mark.parametrize("change_cwd", [False, True])
 def test_checkpoint_uses_the_leased_database_through_a_symlink(
     tmp_path, monkeypatch, change_cwd
@@ -577,6 +630,17 @@ def test_checkpoint_uses_the_leased_database_through_a_symlink(
         assert wal.stat().st_size <= 4 * 1024 * 1024
 
 
+def assert_checkpoint_backoff(store):
+    for index in range(63):
+        with store.transaction():
+            store.set_cursor(f"s{index}")
+        assert store._checkpoint_thread is None
+    with store.transaction():
+        pass  # The threshold counts writing commits only.
+    assert store._checkpoint_thread is None
+
+
+@requires_offloop_checkpoint
 def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog):
     with closing(open_store(tmp_path)) as store:
         with store.transaction():
@@ -602,13 +666,7 @@ def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog)
             assert log_frames - checkpointed_frames >= 4000
             assert elapsed_ms >= 0
 
-            for index in range(63):
-                with store.transaction():
-                    store.set_cursor(f"s{index}")
-                assert store._checkpoint_thread is None
-            with store.transaction():
-                pass  # The threshold counts writing commits only.
-            assert store._checkpoint_thread is None
+            assert_checkpoint_backoff(store)
         with store.transaction():
             store.set_cursor("retry")
         retry = store._checkpoint_thread
@@ -620,6 +678,40 @@ def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog)
         assert Path(f"{store.path}-wal").stat().st_size <= 4 * 1024 * 1024
 
 
+@requires_offloop_checkpoint
+@pytest.mark.parametrize(
+    "result",
+    [(1, -1, -1), None, sqlite3.OperationalError("checkpoint failed")],
+    ids=["busy", "no-row", "error"],
+)
+def test_checkpoint_failure_backs_off(tmp_path, monkeypatch, result):
+    def execute(sql):
+        if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+            if isinstance(result, sqlite3.Error):
+                raise result
+            return SimpleNamespace(fetchone=lambda: result)
+
+    with closing(open_store(tmp_path)) as store:
+        monkeypatch.setattr(
+            sqlite3,
+            "connect",
+            lambda *args, **kwargs: SimpleNamespace(
+                execute=execute, close=lambda: None, interrupt=lambda: None
+            ),
+        )
+        write_input(store, 5 * 1024 * 1024)
+        first = store._checkpoint_thread
+        assert first is not None
+        first.join(5)
+        assert not first.is_alive()
+        assert store._last_checkpoint_incomplete
+        assert_checkpoint_backoff(store)
+        with store.transaction():
+            store.set_cursor("retry")
+        assert store._checkpoint_thread not in (None, first)
+
+
+@requires_offloop_checkpoint
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupt_start", [False, True])
 async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
@@ -658,14 +750,14 @@ async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
                 super().close()
             closed.set()
 
-    def connect(*args, **kwargs):
+    connect = sqlite3.connect
+
+    def connect_checkpoint(*args, **kwargs):
         if kwargs.get("check_same_thread") is False:
             kwargs["factory"] = SlowCheckpoint
-        return sqlite3.connect(*args, **kwargs)
+        return connect(*args, **kwargs)
 
-    monkeypatch.setattr(
-        durable_store, "sqlite3", SimpleNamespace(connect=connect, Error=sqlite3.Error)
-    )
+    monkeypatch.setattr(sqlite3, "connect", connect_checkpoint)
     with closing(open_store(tmp_path)) as store:
         if interrupt_start:
             start = threading.Thread.start
