@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.9
+
+- Reduce `DurableStore` asyncio event-loop stalls while preserving `PRAGMA synchronous=FULL` and zero `await` inside `DurableStore.transaction()` (#119):
+  - Run SQLite WAL `PASSIVE` checkpoints off the event loop on a dedicated daemon worker thread with its own `sqlite3` connection (gated on SQLite versions with the WAL-reset race fix: `>= 3.51.3`, `3.50.7+`, or `3.44.6+`; `wal_autocheckpoint=16000` safety ceiling, `journal_size_limit=4 MiB`, 64-commit / +4 MiB cooldown, standalone Matrix-store commit hooks, and clean close/reopen/fork lifecycle).
+  - Co-commit last-batch `ack`, input retirement, and empty sync completion marker in one atomic `FULL` transaction when no crypto work is pending or in flight.
+  - Add phase-tagged slow-commit and slow/busy/lagging WAL checkpoint warning logs.
+
 ## 1.4.8
 
 - In `Olm.check_if_wedged`, coalesce identical pending `RoomKeyRequestMessage` entries in `outgoing_to_device_messages` so repeated undecryptable timeline events for the same missing session do not enqueue redundant room-key requests before the first request is sent and recorded in `outgoing_key_requests` (#117, closes #116).
