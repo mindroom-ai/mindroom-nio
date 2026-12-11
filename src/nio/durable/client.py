@@ -488,7 +488,9 @@ class DurableSync:
                     if self._store.has_batches() or not self._input_prepared():
                         continue
                     await self._maintain_crypto()
-                    if self._store.has_batches() or not self._input_prepared():
+                    # Queue completion behind any observations from this pass,
+                    # unless an ack already completed the input during handoff.
+                    if not self._input_prepared():
                         continue
                     with self._store.transaction(phase="completion"):
                         self._complete_input()

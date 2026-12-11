@@ -52,7 +52,9 @@ class WalCheckpointer:
             except RuntimeError:
                 # A caller can catch KeyboardInterrupt from start() and keep writing.
                 pass
-            self._thread = None
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
         self._writes_since_checkpoint += 1
         if (
             self._last_incomplete
@@ -101,6 +103,9 @@ class WalCheckpointer:
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA wal_autocheckpoint=0")
             start = time.monotonic()
+            with self._lock:
+                if self._closing or self._thread is not threading.current_thread():
+                    return
             row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
             if row is None:
                 self._last_incomplete = True
@@ -124,7 +129,8 @@ class WalCheckpointer:
                 )
         except sqlite3.Error:
             self._last_incomplete = True
-            logger.warning("Durable WAL checkpoint failed")
+            if not self._closing:
+                logger.warning("Durable WAL checkpoint failed")
         finally:
             if conn is not None:
                 with self._lock:
