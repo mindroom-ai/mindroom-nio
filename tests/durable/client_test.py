@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from aiohttp import ClientSession
 
 from nio import (
     AsyncClient,
@@ -674,6 +675,8 @@ async def test_work_is_reported_only_after_its_wal_fsync(tmp_path, monkeypatch, 
         ("send", "close", True),
         ("send", "closing", True),
         ("send", "session", True),
+        ("room_send", "close", True),
+        ("room_send", "closing", True),
         ("export_keys", "close", False),
         ("export_keys", "dispose", True),
         ("export_keys", "session", True),
@@ -684,6 +687,15 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
 ):
     nio_client = client()
     session = open_session(tmp_path, nio_client)
+    # A room that room_send() may send plaintext to.
+    await session._accept_response(response())
+    attempts = []
+
+    async def request(self, method, url, **kwargs):
+        attempts.append(url)
+        raise Offline
+
+    monkeypatch.setattr(ClientSession, "request", request)
     started, release, _ = held_fsync(monkeypatch)
     ending, torn_down = None, asyncio.Event()
     try:
@@ -691,6 +703,9 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
         keys = tmp_path / "keys.txt"
         calls = {
             "send": lambda: nio_client.send("GET", "/_matrix/client/versions"),
+            "room_send": lambda: nio_client.room_send(
+                ROOM, "m.room.message", {"body": "hello"}
+            ),
             "export_keys": lambda: nio_client.export_keys(str(keys), "pass", count=1),
         }
         waiting = asyncio.create_task(calls[call]())
@@ -725,7 +740,8 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
         else:
             # Exporting keys needs no HTTP session.
             await waiting
-        assert keys.exists() is not raises
+        # No request reopened the HTTP session behind close().
+        assert keys.exists() is not raises and not attempts
     finally:
         release.set()
         torn_down.set()

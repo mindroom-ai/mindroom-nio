@@ -389,7 +389,8 @@ carries `/sync`, crypto requests, `/messages`, joins and leaves),
 `dispatch()`, `wait_for_work()`, `wait_for_room_ready()` and the position check
 of `change_membership()`. Each raises `LocalProtocolError` instead if the
 session started closing, or for a request if the HTTP session closed, during
-the wait. `room_send()` and `room_encrypt()` also wait before they choose
+the wait. `room_send()` and `room_encrypt()` also wait, bound to the HTTP
+session like a request, before they choose
 between plaintext and encryption, so that no plaintext request waits again
 while the sync loop marks its room encrypted or drops its baseline. A failed
 fsync raises `OSError` to its waiters, closes the store
