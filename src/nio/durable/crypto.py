@@ -294,6 +294,23 @@ class CryptoMaintenance:
         self.capture()
         return request
 
+    def has_due_request(
+        self, *, completed: set[str] | frozenset[str] = frozenset()
+    ) -> bool:
+        """Check for maintenance work without retaining requests or mutating Olm."""
+        olm = self.olm
+        return bool(
+            self._pending() is not None
+            or self._messages
+            or self.client.outgoing_to_device_messages
+            or ("upload" not in completed and olm.should_upload_keys)
+            or ("query" not in completed and olm.users_for_key_query)
+            or (
+                "claim" not in completed
+                and (olm.wedged_devices or olm.key_request_devices_no_session)
+            )
+        )
+
     def next_request(
         self, *, completed: set[str] | frozenset[str] = frozenset()
     ) -> CryptoRequest | None:

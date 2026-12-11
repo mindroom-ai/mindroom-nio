@@ -1,13 +1,19 @@
 """Crash boundaries and ownership of the compact durable store."""
 
+import asyncio
 import shutil
+import sqlite3
+import threading
 from contextlib import closing
+from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
 from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
+from nio.durable import store as durable_store
 from nio.durable.model import RecordKind, SyncRecord
 from nio.durable.store import DurableStore, _Database
 from nio.exceptions import LocalProtocolError
@@ -288,6 +294,8 @@ def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
             assert (
                 store.database.execute_sql("PRAGMA journal_mode").fetchone()[0] == "wal"
             )
+            assert store.database.pragma("wal_autocheckpoint") == 16000
+            assert store.database.pragma("journal_size_limit") == 4 * 1024 * 1024
         finally:
             store.close()
 
@@ -432,3 +440,217 @@ def test_acknowledgement_inside_a_transaction_commits_with_it(tmp_path):
         assert store.next_batch() == later
     finally:
         store.close()
+
+
+def test_transaction_timing_only_warns_after_slow_outermost_commits(
+    tmp_path, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger=durable_store.__name__)
+    with closing(open_store(tmp_path)) as store:
+        now = 0.0
+        monkeypatch.setattr(
+            durable_store, "time", SimpleNamespace(monotonic=lambda: now)
+        )
+        with store.transaction(phase="fast"):
+            store.set_cursor("s1")
+        assert not caplog.records
+
+        commit = store.database.commit
+
+        def slow_commit():
+            nonlocal now
+            now += 0.125
+            return commit()
+
+        monkeypatch.setattr(store.database, "commit", slow_commit)
+        with store.transaction(phase="prepare"):
+            with store.transaction(phase="nested"):
+                store.set_cursor("s2")
+                now += 0.0625
+        with store.transaction(phase="crypto"):
+            assert store.cursor == "s2"
+        with pytest.raises(RuntimeError, match="rollback"):
+            with store.transaction(phase="rollback"):
+                now += 1
+                raise RuntimeError("rollback")
+        assert caplog.messages == [
+            "Slow durable transaction: phase=prepare total_ms=187.5 commit_ms=125.0 wrote=True",
+            "Slow durable transaction: phase=crypto total_ms=125.0 commit_ms=125.0 wrote=False",
+        ]
+        assert [record.levelname for record in caplog.records] == ["WARNING", "WARNING"]
+
+
+def test_checkpoint_scheduling_failure_does_not_invalidate_committed_state(
+    tmp_path, monkeypatch, caplog
+):
+    calls = []
+    with closing(open_store(tmp_path)) as store:
+
+        def fail(wrote):
+            calls.append(
+                (store._transaction_depth, store.database.in_transaction(), wrote)
+            )
+            raise OSError("path must not be logged")
+
+        monkeypatch.setattr(store, "_maybe_checkpoint", fail)
+        state = store._state()
+        with store.transaction():
+            store.set_cursor("s1")
+        assert calls == [(0, False, True)]
+        assert store._state() is state
+        assert store.cursor == "s1"
+        assert caplog.messages == ["Could not schedule durable WAL checkpoint"]
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.cursor == "s1"
+
+
+def write_input(store, size):
+    with store.transaction():
+        store.finish_input()
+        store.capture(b"x" * size)
+
+
+def test_passive_checkpoints_bound_wal_growth_across_resets(tmp_path):
+    with closing(open_store(tmp_path)) as store:
+        wal = Path(f"{store.path}-wal")
+        sizes = []
+        checkpoints = []
+        for index in range(24):
+            write_input(store, 1024 * 1024)
+            sizes.append(wal.stat().st_size)
+            if thread := store._checkpoint_thread:
+                checkpoints.append(index)
+                thread.join(5)
+                assert not thread.is_alive()
+        limit = 4 * 1024 * 1024
+        assert len(checkpoints) >= 2
+        assert limit < max(sizes) < 6 * 1024 * 1024
+        assert sizes[checkpoints[0] + 1] <= limit
+
+
+def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog):
+    with closing(open_store(tmp_path)) as store:
+        with store.transaction():
+            store.set_cursor("pinned")
+        with closing(sqlite3.connect(store.path, isolation_level=None)) as reader:
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT cursor FROM NioDurableMeta").fetchone() == (
+                "pinned",
+            )
+            write_input(store, store.database.pragma("page_size") * 4100)
+            first = store._checkpoint_thread
+            assert first is not None
+            first.join(5)
+            assert not first.is_alive()
+            (checkpoint,) = [
+                record
+                for record in caplog.records
+                if record.getMessage().startswith("Durable WAL checkpoint:")
+            ]
+            busy, log_frames, checkpointed_frames, elapsed_ms = checkpoint.args
+            assert checkpoint.levelname == "WARNING"
+            assert busy == 0  # PASSIVE backs off at the reader, without waiting for it.
+            assert log_frames - checkpointed_frames >= 4000
+            assert elapsed_ms >= 0
+
+            for index in range(63):
+                with store.transaction():
+                    store.set_cursor(f"s{index}")
+                assert store._checkpoint_thread is None
+            with store.transaction():
+                pass  # The threshold counts writing commits only.
+            assert store._checkpoint_thread is None
+        with store.transaction():
+            store.set_cursor("retry")
+        retry = store._checkpoint_thread
+        assert retry is not None and retry is not first
+        retry.join(5)
+        assert not retry.is_alive()
+        with store.transaction():
+            store.set_cursor("reset")
+        assert Path(f"{store.path}-wal").stat().st_size <= 4 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
+    tmp_path, monkeypatch, caplog
+):
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    interrupted = threading.Event()
+    closed = threading.Event()
+    pragmas = []
+
+    class SlowCheckpoint(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if sql == "PRAGMA wal_checkpoint(PASSIVE)":
+                pragmas.extend(
+                    self.execute(f"PRAGMA {name}").fetchone()[0]
+                    for name in ("synchronous", "wal_autocheckpoint", "busy_timeout")
+                )
+                loop.call_soon_threadsafe(started.set)
+                if not interrupted.wait(5):
+                    raise sqlite3.OperationalError("checkpoint was not interrupted")
+            return super().execute(sql, *args)
+
+        def interrupt(self):
+            super().interrupt()
+            interrupted.set()
+
+        def close(self):
+            try:
+                with (
+                    pytest.raises(LocalProtocolError, match="lease"),
+                    closing(open_store(tmp_path)),
+                ):
+                    pass
+            finally:
+                super().close()
+            closed.set()
+
+    def connect(*args, **kwargs):
+        return sqlite3.connect(*args, **kwargs, factory=SlowCheckpoint)
+
+    monkeypatch.setattr(
+        durable_store, "sqlite3", SimpleNamespace(connect=connect, Error=sqlite3.Error)
+    )
+    with closing(open_store(tmp_path)) as store:
+        write_input(store, 5 * 1024 * 1024)
+        async with asyncio.timeout(5):
+            await started.wait()
+        thread = store._checkpoint_thread
+        assert thread is not None and thread.daemon and thread.is_alive()
+        assert pragmas == [2, 0, 100]
+        for index in range(3):
+            with store.transaction():
+                store.set_cursor(f"s{index}")
+            assert store._checkpoint_thread is thread
+        await asyncio.sleep(
+            0.11
+        )  # A timer on the loop runs while checkpoint I/O is held.
+        assert not closed.is_set()
+    assert interrupted.is_set() and closed.is_set()
+    assert not thread.is_alive()
+    (checkpoint,) = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("Durable WAL checkpoint:")
+    ]
+    assert checkpoint.levelname == "WARNING"
+    assert checkpoint.args[-1] >= 100
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.cursor == "s2"
+
+
+def test_forked_store_close_drops_checkpoint_references_without_touching_them(tmp_path):
+    with closing(open_store(tmp_path)) as store:
+        # Model a fork from a process with a live, possibly locked worker.
+        store._pid = -1
+        store._checkpoint_thread = store._checkpoint_conn = store._checkpoint_lock = (
+            object()
+        )
+        store._maybe_checkpoint(True)
+        store.close()
+        assert store._checkpoint_thread is None
+        assert store._checkpoint_conn is None
+    open_store(tmp_path).close()

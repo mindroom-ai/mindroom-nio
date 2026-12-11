@@ -22,6 +22,7 @@ ROOM = "!room:example.org"
 ALICE, BOB = "@alice:example.org", "@bob:example.org"
 BODY = "durable plaintext after restart"
 CONSUMER = UUID("6b65c656-3fc1-4a03-99a3-8133d38ade70")
+ACK_BOUNDARIES = ("before_ack_commit", "after_ack_commit")
 
 
 def ordinary_client(path, user, device):
@@ -131,9 +132,54 @@ def kill_self():
     os.kill(os.getpid(), signal.SIGKILL)
 
 
+def quiet_crypto(client):
+    # The two accounts have already exchanged keys in prepare().
+    client.olm.account.shared = True
+    client.olm.tracked_users.update((ALICE, BOB))
+
+
+async def interrupt_ack(session, path, boundary):
+    while batch := await session.next_batch():
+        if session._store.is_only_pending(batch):
+            break
+        await session.ack(batch)
+    assert batch is not None and batch.records
+    (path / "ack-sequence").write_text(str(batch.sequence))
+    if boundary == "before_ack_commit":
+        complete = session._complete_input
+
+        def before_commit():
+            complete()  # Ack, input retirement and marker are written but not committed.
+            kill_self()
+
+        session._complete_input = before_commit
+    await session.ack(batch)
+    assert not session._store.has_input()
+    kill_self()
+
+
+async def assert_ack_replay(session, path, boundary):
+    sequence = int((path / "ack-sequence").read_text())
+    store = session._store
+    batch = await session.next_batch()
+    if boundary == "before_ack_commit":
+        assert store.acked_sequence == sequence - 1
+        assert store.continuation["phase"] == "prepared"
+        assert batch.sequence == sequence and batch.records
+        await session.ack(batch)
+        batch = await session.next_batch()
+    assert store.acked_sequence == sequence
+    assert not store.has_input()
+    assert batch.sequence == sequence + 1 and batch.completes_sync and not batch.records
+    await session.ack(batch)
+    assert await session.next_batch() is None
+
+
 async def receive(mode, path):
     client, session = durable_client(path)
     body = (path / "response.json").read_bytes()
+    if mode in ACK_BOUNDARIES:
+        quiet_crypto(client)
     if mode == "before_capture_commit":
         capture = session._store.capture
 
@@ -153,6 +199,8 @@ async def receive(mode, path):
 
         client._iter_sync = interrupted_prepare
     await session._accept_response(body)
+    if mode in ACK_BOUNDARIES:
+        await interrupt_ack(session, path, mode)
     if mode == "after_prepare":
         kill_self()
     if mode == "after_receive":
@@ -224,10 +272,7 @@ async def restart(path):
 def run_worker(mode, path):
     return subprocess.run(
         [
-            "uv",
-            "run",
-            "--no-sync",
-            "python",
+            sys.executable,
             str(Path(__file__).resolve()),
             mode,
             str(path),
@@ -269,6 +314,21 @@ def test_encrypted_sync_survives_process_interruption(tmp_path, boundary):
     assert proof["had_committed_output"] is (
         boundary in ("healthy", "after_prepare", "after_receive")
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ACK_BOUNDARIES)
+async def test_classic_ack_and_completion_survive_process_kill(tmp_path, boundary):
+    await prepare(tmp_path)
+    result = await asyncio.to_thread(run_worker, boundary, tmp_path)
+    assert result.returncode == -signal.SIGKILL, result.stderr
+    client, session = durable_client(tmp_path)
+    try:
+        assert session.cursor == "s1"
+        await assert_ack_replay(session, tmp_path, boundary)
+    finally:
+        await session.close()
+        await client.close()
 
 
 if __name__ == "__main__":

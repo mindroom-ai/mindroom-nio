@@ -82,9 +82,8 @@ async def test_idle_sync_cycle_commits_once(tmp_path, first, body, config):
             # Capture, preparation, completion and the previous cycle's
             # acknowledgement share the one commit of an idle cycle.
             assert [await cycle() for _ in range(3)] == [(1, 1)] * 3
-            # A message adds its batch's acknowledgement, the completion
-            # commit and a maintenance transaction that writes nothing.
-            assert await cycle("$new") == (4, 3)
+            # A message adds one commit for its acknowledgement and completion.
+            assert await cycle("$new") == (2, 2)
             assert await cycle() == (1, 1)
         finally:
             await session.close()

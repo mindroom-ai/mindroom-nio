@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import sqlite3
+import threading
+import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
@@ -28,6 +32,15 @@ from ..store import (
 from ..store._sqlite_lease import FileLease
 from ..store.database import _schema_is_current
 from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_records
+
+logger = logging.getLogger(__name__)
+
+_SLOW_COMMIT_SECONDS = 0.1
+_WAL_CHECKPOINT_THRESHOLD_BYTES = 4 * 1024 * 1024
+_WAL_AUTOCHECKPOINT_FALLBACK_PAGES = 16000
+_WAL_PARTIAL_RETRY_COMMITS = 64
+_WAL_WARN_UNCHECKPOINTED_FRAMES = 4000
+_SLOW_CHECKPOINT_SECONDS = 0.1
 
 
 class _Database(SqliteDatabase):
@@ -105,6 +118,12 @@ class DurableStore:
         self.path = store_path / (database_name or f"{user_id}_{device_id}.db")
         self._closed = False
         self._pid = os.getpid()
+        self._checkpoint_lock = threading.Lock()
+        self._checkpoint_closing = False
+        self._checkpoint_thread: threading.Thread | None = None
+        self._checkpoint_conn: sqlite3.Connection | None = None
+        self._writes_since_checkpoint = 0
+        self._last_checkpoint_incomplete = False
         self._room_metadata: dict[str, str] | None = None
         self._transaction_depth = 0
         self._intent_cached = False
@@ -175,6 +194,12 @@ class DurableStore:
             if (self.database.pragma("journal_mode") or "").lower() != "wal":
                 self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
+            self.database.execute_sql(
+                f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT_FALLBACK_PAGES}"
+            )
+            self.database.execute_sql(
+                f"PRAGMA journal_size_limit={_WAL_CHECKPOINT_THRESHOLD_BYTES}"
+            )
         except BaseException:
             self.close()
             raise
@@ -268,22 +293,33 @@ class DurableStore:
             raise LocalProtocolError("durable mutation requires a transaction")
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self, *, phase: str = "transaction") -> Iterator[None]:
         self._assert_open()
-        if not self._transaction_depth and self.database.in_transaction():
+        outermost = self._transaction_depth == 0
+        if outermost and self.database.in_transaction():
             raise LocalProtocolError(
                 "durable transaction cannot join another transaction"
             )
         self._transaction_depth += 1
         self._invalidate_local_intent()
+        committed = wrote = False
+        start = commit_start = end = 0.0
+        changes_before = 0
         try:
-            outermost = self._transaction_depth == 1
+            if outermost:
+                start = time.monotonic()
+                changes_before = self.database.connection().total_changes
             with self.database.atomic("IMMEDIATE"):
                 if outermost and self._deferred_ack is not None:
                     self._save_ack(self._deferred_ack)
                 yield
+                if outermost:
+                    commit_start = time.monotonic()
             if outermost:
+                end = time.monotonic()
                 self._deferred_ack = None
+                wrote = self.database.connection().total_changes != changes_before
+                committed = True
         except BaseException:
             # A failed commit or nested rollback invalidates speculative writes.
             # Reload from this connection before comparing another projection.
@@ -293,6 +329,93 @@ class DurableStore:
         finally:
             self._transaction_depth -= 1
             self._invalidate_local_intent()
+
+        if outermost and committed:
+            if end - start >= _SLOW_COMMIT_SECONDS:
+                logger.warning(
+                    "Slow durable transaction: phase=%s total_ms=%.1f commit_ms=%.1f wrote=%s",
+                    phase,
+                    (end - start) * 1000,
+                    (end - commit_start) * 1000,
+                    wrote,
+                )
+            try:
+                self._maybe_checkpoint(wrote)
+            except Exception:
+                # The write already committed; maintenance must not invalidate it.
+                logger.warning("Could not schedule durable WAL checkpoint")
+
+    def _maybe_checkpoint(self, wrote: bool) -> None:
+        if not wrote or self._closed or self._pid != os.getpid():
+            return
+        if self._checkpoint_thread is not None:
+            if self._checkpoint_thread.is_alive():
+                return
+            self._checkpoint_thread.join()
+            self._checkpoint_thread = None
+        self._writes_since_checkpoint += 1
+        if (
+            self._last_checkpoint_incomplete
+            and self._writes_since_checkpoint < _WAL_PARTIAL_RETRY_COMMITS
+        ):
+            return
+        try:
+            size = Path(f"{self.path}-wal").stat().st_size
+        except FileNotFoundError:
+            return
+        if size <= _WAL_CHECKPOINT_THRESHOLD_BYTES:
+            return
+        self._writes_since_checkpoint = 0
+        self._checkpoint_thread = threading.Thread(
+            target=self._run_wal_checkpoint, name="nio-wal-checkpoint", daemon=True
+        )
+        try:
+            self._checkpoint_thread.start()
+        except Exception:
+            self._checkpoint_thread = None
+            raise
+
+    def _run_wal_checkpoint(self) -> None:
+        conn = None
+        try:
+            conn = sqlite3.connect(
+                str(self.path),
+                timeout=0.1,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            with self._checkpoint_lock:
+                if self._checkpoint_closing:
+                    return
+                self._checkpoint_conn = conn
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("PRAGMA busy_timeout=100")
+            start = time.monotonic()
+            busy, log_frames, checkpointed_frames = conn.execute(
+                "PRAGMA wal_checkpoint(PASSIVE)"
+            ).fetchone()
+            elapsed = time.monotonic() - start
+            self._last_checkpoint_incomplete = checkpointed_frames < log_frames
+            if (
+                elapsed >= _SLOW_CHECKPOINT_SECONDS
+                or busy
+                or log_frames - checkpointed_frames >= _WAL_WARN_UNCHECKPOINTED_FRAMES
+            ):
+                logger.warning(
+                    "Durable WAL checkpoint: busy=%s log_frames=%s checkpointed_frames=%s elapsed_ms=%.1f",
+                    busy,
+                    log_frames,
+                    checkpointed_frames,
+                    elapsed * 1000,
+                )
+        except sqlite3.Error:
+            logger.warning("Durable WAL checkpoint failed")
+        finally:
+            if conn is not None:
+                with self._checkpoint_lock:
+                    self._checkpoint_conn = None
+                    conn.close()
 
     def load_room_metadata(self) -> dict[str, str]:
         self._assert_open()
@@ -476,6 +599,17 @@ class DurableStore:
     def has_batches(self) -> bool:
         return bool(self._state().pending)
 
+    def is_only_pending(self, batch: SyncBatch) -> bool:
+        self._assert_open()
+        if self._transaction_depth or batch.stream_id != self.stream_id:
+            return False
+        state = self._state()
+        return (
+            batch.sequence > state.acked_sequence
+            and len(state.pending) == 1
+            and state.pending[0] == batch.sequence
+        )
+
     @property
     def pending_bytes(self) -> int:
         """Count queued payload bytes without loading them on SQLite 3.43+."""
@@ -528,7 +662,9 @@ class DurableStore:
             state.pending.popleft()
             state.acked_sequence = self._deferred_ack = batch.sequence
             return
-        with self.transaction():
+        with (
+            nullcontext() if self._transaction_depth else self.transaction(phase="ack")
+        ):
             self._save_ack(batch.sequence)
             state.pending.popleft()
             state.acked_sequence = batch.sequence
@@ -546,8 +682,18 @@ class DurableStore:
             return
         if self._deferred_ack is not None and not self._transaction_depth:
             # Best effort: losing this write only redelivers an empty batch.
-            with suppress(Exception), self.transaction():
+            with suppress(Exception), self.transaction(phase="close"):
                 pass
+        if self._pid == os.getpid():
+            with self._checkpoint_lock:
+                self._checkpoint_closing = True
+                if self._checkpoint_conn is not None:
+                    self._checkpoint_conn.interrupt()
+            if self._checkpoint_thread is not None:
+                # Never release the lifetime lease while the worker owns a handle.
+                self._checkpoint_thread.join()
+        self._checkpoint_thread = None
+        self._checkpoint_conn = None
         if not self.database.is_closed():
             self.database.close()
         self.database.revoked = True

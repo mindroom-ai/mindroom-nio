@@ -16,9 +16,11 @@ from nio.durable.codec import restore_event
 from nio.durable.model import RecordKind
 
 if __package__:
-    from .crash_test import BOB, BODY, CONSUMER, ROOM, ordinary_client, prepare
+    from . import crash_test as crash
 else:
-    from crash_test import BOB, BODY, CONSUMER, ROOM, ordinary_client, prepare
+    import crash_test as crash
+
+BOB, BODY, CONSUMER, ROOM = crash.BOB, crash.BODY, crash.CONSUMER, crash.ROOM
 
 
 def opened(path):
@@ -34,8 +36,8 @@ def opened(path):
 
 
 async def seeded(path):
-    await prepare(path)
-    client = ordinary_client(path / "receiver", BOB, "BOB")
+    await crash.prepare(path)
+    client = crash.ordinary_client(path / "receiver", BOB, "BOB")
     # This fixture has exchanged keys but has never consumed any sync input.
     client.store.save_sync_token("")
     await client.close()
@@ -63,7 +65,9 @@ async def seeded(path):
 
 
 async def interrupted(path, boundary):
-    _, session = opened(path)
+    client, session = opened(path)
+    if boundary in crash.ACK_BOUNDARIES:
+        crash.quiet_crypto(client)
     if boundary == "capture":
         original = session._store.capture
 
@@ -83,6 +87,8 @@ async def interrupted(path, boundary):
 
         session.client._iter_to_device = devices
     await session._capture_response((path / "sliding.json").read_bytes())
+    if boundary in crash.ACK_BOUNDARIES:
+        await crash.interrupt_ack(session, path, boundary)
     os.kill(os.getpid(), signal.SIGKILL)
 
 
@@ -126,6 +132,27 @@ async def test_sliding_key_and_message_recover_together_after_process_kill(
         # A response prepared before reopening never resumes an old connection.
         if boundary == "committed":
             assert session._sliding.pos is None
+    finally:
+        await session.close()
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", crash.ACK_BOUNDARIES)
+async def test_sliding_ack_and_completion_survive_process_kill(tmp_path, boundary):
+    await seeded(tmp_path)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, str(Path(__file__).resolve()), str(tmp_path), boundary],
+        capture_output=True,
+        timeout=20,
+    )
+    assert result.returncode == -signal.SIGKILL, result.stderr.decode()
+    client, session = opened(tmp_path)
+    try:
+        assert session.cursor == "p1"
+        assert session._sliding.device_cursor == "td1"
+        await crash.assert_ack_replay(session, tmp_path, boundary)
     finally:
         await session.close()
         await client.close()

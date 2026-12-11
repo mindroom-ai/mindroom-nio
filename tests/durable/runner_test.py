@@ -3,14 +3,18 @@
 import asyncio
 import json
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import replace
+from uuid import uuid4
 
 import pytest
 from aiohttp import web
 
-from nio import TimelineEventProvenance
+from nio import TimelineEventProvenance, ToDeviceMessage
+from nio.durable import DurableSyncConfig
 from nio.durable.codec import restore_event
-from nio.durable.model import RecordKind
+from nio.durable.model import RecordKind, SyncRecord
 from nio.durable.transport import HttpError
+from nio.exceptions import LocalProtocolError
 
 from .client_test import (
     ROOM,
@@ -20,6 +24,7 @@ from .client_test import (
     open_session,
     response,
 )
+from .store_test import durable_ack, message, trace
 
 
 @asynccontextmanager
@@ -385,3 +390,162 @@ async def test_runner_completes_empty_input_left_unprepared_by_an_earlier_releas
             await session.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_only_final_batch_ack_commits_completion(tmp_path):
+    session = open_session(tmp_path, config=DurableSyncConfig(max_batch_records=1))
+    try:
+        session.client.olm.account.shared = True
+        await session._accept_response(response(messages=3))
+        store = session._store
+        statements = trace(store)
+        first = await session.next_batch()
+        with pytest.raises(LocalProtocolError, match="another durable stream"):
+            await session.ack(replace(first, stream_id=uuid4()))
+        with pytest.raises(LocalProtocolError, match="oldest"):
+            await session.ack(replace(first, sequence=first.sequence + 1))
+        assert "COMMIT" not in statements
+        while batch := await session.next_batch():
+            statements.clear()
+            await session.ack(batch)
+            await session.ack(batch)  # A duplicate neither writes nor completes again.
+            assert statements.count("COMMIT") == 1
+            assert not any(sql.startswith("SAVEPOINT") for sql in statements)
+            following = await session.next_batch()
+            assert following.sequence == batch.sequence + 1
+            if following.completes_sync:
+                assert not store.has_input()
+                assert not following.records
+                statements.clear()
+                await session.ack(following)
+                assert "COMMIT" not in statements
+                assert durable_ack(store) == (batch.sequence, 1)
+                assert await session.next_batch() is None
+                break
+            assert store.continuation["phase"] == "prepared"
+        else:
+            pytest.fail("last record batch did not publish completion")
+    finally:
+        await session.close()
+
+
+def prepared_batch(session):
+    session.client.olm.account.shared = True
+    with session._store.transaction():
+        session._store.capture(b"{}")
+        session._store.save_continuation({"phase": "prepared"})
+        return session._store.publish((message(),))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "guard", ["pending", "query", "outgoing", "maintenance", "lock"]
+)
+async def test_ack_leaves_prepared_input_when_crypto_needs_the_runner(tmp_path, guard):
+    session = open_session(tmp_path)
+    try:
+        store = session._store
+        batch = prepared_batch(session)
+        if guard == "pending":
+            with store.transaction():
+                session._crypto.enqueue_query({USER})
+        elif guard == "query":
+            session.client.olm.users_for_key_query.add(USER)
+        elif guard == "outgoing":
+            session.client.outgoing_to_device_messages.append(
+                ToDeviceMessage("m.dummy", USER, "ALICE", {})
+            )
+        elif guard == "maintenance":
+            session._outbound.maintenance_due = True
+        pending = session._crypto._pending()
+        outgoing = session.client.outgoing_to_device_messages.copy()
+        statements = trace(store)
+        async with session._crypto_lock if guard == "lock" else nullcontext():
+            await session.ack(batch)
+        assert statements.count("COMMIT") == 1
+        assert durable_ack(store) == (batch.sequence, 0)
+        assert await session.next_batch() is None
+        assert store.continuation["phase"] == "prepared"
+        assert session._crypto._pending() == pending
+        assert session.client.outgoing_to_device_messages == outgoing
+        assert session._crypto._messages == []
+        assert session.client.olm.users_for_key_query == (
+            {USER} if guard == "query" else set()
+        )
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_ack_completion_rolls_back_without_poisoning(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    try:
+        batch = prepared_batch(session)
+
+        def fail_commit():
+            raise RuntimeError("ack commit failed")
+
+        with monkeypatch.context() as failure:
+            failure.setattr(session._store.database, "commit", fail_commit)
+            with pytest.raises(RuntimeError, match="ack commit failed"):
+                await session.ack(batch)
+        assert not session.poisoned
+        assert await session.next_batch() == batch
+        assert session._store.continuation["phase"] == "prepared"
+        await session.ack(batch)
+        assert (await session.next_batch()).completes_sync
+        assert not session._store.has_input()
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack_before_handoff", [False, True])
+async def test_runner_rechecks_completion_after_crypto_lock_handoff(
+    tmp_path, ack_before_handoff
+):
+    session = open_session(tmp_path)
+    waiting = asyncio.Event()
+    maintained = asyncio.Event()
+    maintain = session._maintain_crypto
+
+    async def observe_handoff():
+        waiting.set()
+        await maintain()
+        maintained.set()
+
+    session._maintain_crypto = observe_handoff
+    session._quiescing = True
+    try:
+        async with asyncio.timeout(5):
+            async with session._crypto_lock:
+                session.client.olm.account.shared = True
+                await session._accept_response(b'{"next_batch":"s1"}')
+                runner = asyncio.create_task(session.run())
+                await waiting.wait()
+                # A crypto response can publish observations while the runner
+                # waits for the lock with otherwise drained input.
+                with session._store.transaction(phase="crypto"):
+                    observation = session._store.publish(
+                        (SyncRecord(RecordKind.TO_DEVICE, None, {"type": "m.dummy"}),)
+                    )
+            if ack_before_handoff:
+                # Ack runs synchronously before the woken waiter acquires the lock.
+                await session.ack(observation)
+                assert not session._store.has_input()
+            await maintained.wait()
+            if not ack_before_handoff:
+                assert session._store.has_input()
+                assert await session.next_batch() == observation
+                await session.ack(observation)
+            completion = await session.next_batch()
+            assert completion.completes_sync
+            assert completion.sequence == observation.sequence + 1
+            await session.ack(completion)
+            assert await session.next_batch() is None
+            await runner
+    finally:
+        await session.close()

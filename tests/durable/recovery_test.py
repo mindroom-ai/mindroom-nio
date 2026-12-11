@@ -169,7 +169,11 @@ async def test_recovery_drains_page_before_fetch_and_restarts_at_committed_token
         runner = asyncio.create_task(reopened.run())
         try:
             assert await reopened.next_batch() == batch
-            records = await drain_sync(reopened)
+            await reopened.ack(batch)
+            # The only pending batch was a recovery page, not the prepared tail.
+            assert reopened._store.continuation["phase"] == "recover"
+            assert await reopened.next_batch() is None
+            records = [*batch.records, *await drain_sync(reopened)]
             await runner
             assert [
                 r.source["event_id"] for r in records if r.kind is RecordKind.TIMELINE

@@ -93,8 +93,11 @@ For each response:
    acknowledgement does (step 4), so a restarted consumer can be given a
    completion marker before the session's first request: completion of a
    replayed batch does not show that this process has received a response.
-   Every other acknowledgement commits at once, or with the transaction it
-   is made in.
+   If the last queued batch contains records, its acknowledgement also retires
+   prepared input and publishes the empty completion marker in the same commit
+   when no crypto maintenance is due or in flight. An acknowledgement never
+   completes input while recovery is still in progress. Every non-deferred
+   acknowledgement still commits at once, or with the transaction it is made in.
 4. MindRoom atomically inserts a batch receipt and its admission effects, applies
    ordered lifecycle hooks, then acknowledges nio. A crash between these steps
    redelivers the same batch; business admission is idempotent.
@@ -342,10 +345,18 @@ and storage honor synchronization. Process-kill tests verify crash atomicity;
 they do not simulate hardware failure. Application handoff requires its journal
 to synchronize admission before acknowledging nio; MindRoom already uses FULL
 for its SQLite writer. No claim covers lying storage, disk loss, or unsynchronized
-consumer databases. No new writer thread, database queue, serializer dependency,
-or generic retry framework is introduced. Whole-response JSON is decoded once per
-preparation attempt; prepared batches are encoded once and read without repeated
-canonicalization. Diagnostics exclude message payloads, credentials, and keys.
+consumer databases. Application writes still run on the event loop. After a
+writing commit takes the WAL above 4 MiB, one coalesced, short-lived daemon thread
+can run a non-transactional `PASSIVE` checkpoint on its own connection. A partial
+checkpoint backs off for 64 writing commits; it never escalates to `RESTART` or
+`TRUNCATE`. SQLite retains a fallback autocheckpoint at 16,000 pages
+(`wal_autocheckpoint=16000`) and a 4 MiB `journal_size_limit`, which trims the file
+on the first commit after a WAL reset. Close interrupts any active checkpoint
+and joins the thread before releasing the store lease. No database queue,
+serializer dependency, or generic retry framework is introduced. Whole-response
+JSON is decoded once per preparation attempt; prepared batches are encoded once
+and read without repeated canonicalization. Diagnostics exclude message payloads,
+credentials, and keys.
 Response-validation logs contain the response class, exception class and schema
 rule, not the instance or server-provided error text. Server error details remain
 available on returned error responses for callers to handle deliberately.
@@ -538,6 +549,9 @@ preparation completes (step 2 above) commits twice (preparation and
 acknowledgement) instead of four times, each commit an fsync on the event loop.
 Writing an empty batch's acknowledgement with the next commit (step 3) then
 left an idle cycle one commit, and every other cycle one commit less again.
+Co-committing the last batch's acknowledgement with completion and skipping idle
+crypto transactions leaves a warm single-batch cycle at two commits, both
+writing, for Classic and Sliding Sync. Idle cycles still cost one writing commit.
 Full-run sampling found Nio's synchronous commits on the main thread, but that
 is a blocking location, not proof of the exact startup critical path. The
 remaining limit is unresolved.

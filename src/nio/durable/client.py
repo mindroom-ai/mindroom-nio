@@ -488,7 +488,13 @@ class DurableSync:
                     ):
                         continue
                     await self._maintain_crypto()
-                    with self._store.transaction():
+                    if (
+                        not self._store.has_input()
+                        or self._store.has_batches()
+                        or (self._store.continuation or {}).get("phase") != "prepared"
+                    ):
+                        continue
+                    with self._store.transaction(phase="completion"):
                         self._complete_input()
                     self._changed.set()
                     continue
@@ -633,7 +639,7 @@ class DurableSync:
                 if intent["sequence"] <= self._store.acked_sequence and intent.get(
                     "observed"
                 ):
-                    with self._store.transaction():
+                    with self._store.transaction(phase="local_membership"):
                         self._store.delete_local_intent()
                     return
             self._changed.clear()
@@ -716,7 +722,7 @@ class DurableSync:
                 return False
             if self._read_local_intent() is not None:
                 raise LocalProtocolError("another local membership command is pending")
-            with self._store.transaction():
+            with self._store.transaction(phase="local_membership"):
                 self._store.save_local_intent(intent, create=True)
             self._source_ready.clear()
             if self._poll is not None:
@@ -734,7 +740,7 @@ class DurableSync:
 
     async def _apply_local_intent(self, intent: dict[str, Any]) -> bool:
         if not self._local_position_matches(intent):
-            with self._store.transaction():
+            with self._store.transaction(phase="local_membership"):
                 self._store.delete_local_intent()
             self._changed.set()
             return False
@@ -751,7 +757,7 @@ class DurableSync:
                 and metadata.get("nonjoined_cursor") == self.cursor
                 else None
             )
-            with self._store.transaction():
+            with self._store.transaction(phase="local_membership"):
                 self._store.save_local_intent(intent)
         method, path = (
             Api.join("", room_id) if target == "join" else Api.room_leave("", room_id)
@@ -759,13 +765,13 @@ class DurableSync:
         try:
             await self._transport.request(method, path, "{}")
         except HttpError:
-            with self._store.transaction():
+            with self._store.transaction(phase="local_membership"):
                 self._store.delete_local_intent()
             self._changed.set()
             raise
         self._assert_active()
         try:
-            with self._store.transaction():
+            with self._store.transaction(phase="local_membership"):
                 previous, epoch = (
                     intent["previous_membership"],
                     intent["previous_epoch"],
@@ -825,9 +831,25 @@ class DurableSync:
         if self._running is not None and self._running is not asyncio.current_task():
             await asyncio.shield(self._running)
 
+    def _should_complete_with_ack(self, batch: SyncBatch) -> bool:
+        return (
+            bool(batch.records)
+            and self._store.is_only_pending(batch)
+            and self._store.has_input()
+            and (self._store.continuation or {}).get("phase") == "prepared"
+            and not self._crypto_lock.locked()
+            and not self._outbound.maintenance_due
+            and not self._crypto.has_due_request()
+        )
+
     async def ack(self, batch: SyncBatch) -> None:
         self._assert_active()
-        self._store.ack(batch)
+        if self._should_complete_with_ack(batch):
+            with self._store.transaction(phase="ack_complete"):
+                self._store.ack(batch)
+                self._complete_input()
+        else:
+            self._store.ack(batch)
         self._changed.set()
 
     async def wait_for_work(self) -> None:
@@ -891,7 +913,7 @@ def open_durable_sync(
         source_store_class=source_store_class,
     )
     try:
-        with store.transaction():
+        with store.transaction(phase="open"):
             client.store = store.matrix
             client.store_path = str(store_path)
             if client.config.encryption_enabled:
