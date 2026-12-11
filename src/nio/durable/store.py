@@ -14,7 +14,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 from peewee import SqliteDatabase
@@ -45,6 +45,28 @@ _SLOW_CHECKPOINT_SECONDS = 0.1
 
 class _Database(SqliteDatabase):
     revoked = False
+    server_version = sqlite3.sqlite_version_info
+
+    if TYPE_CHECKING:
+        _timeout: float
+
+        def _add_conn_hooks(self, connection: sqlite3.Connection) -> None: ...
+
+    def _connect(self) -> sqlite3.Connection:
+        # Peewee can select a different SQLite library. Both durable connections
+        # must share the same library's in-process WAL locking.
+        conn = sqlite3.connect(
+            self.database,
+            timeout=self._timeout,
+            isolation_level=None,
+            **self.connect_params,
+        )
+        try:
+            self._add_conn_hooks(conn)
+        except BaseException:
+            conn.close()
+            raise
+        return conn
 
     def connect(self, reuse_if_open=False):
         if self.revoked:
@@ -115,7 +137,8 @@ class DurableStore:
             )
         store_path = Path(store_path)
         store_path.mkdir(parents=True, exist_ok=True)
-        self.path = store_path / (database_name or f"{user_id}_{device_id}.db")
+        database_path = store_path / (database_name or f"{user_id}_{device_id}.db")
+        self.path = database_path.resolve()
         self._closed = False
         self._pid = os.getpid()
         self._checkpoint_lock = threading.Lock()
@@ -190,7 +213,7 @@ class DurableStore:
                     self.stream_id = uuid4()
                     self._create_schema(consumer_id, user_id, device_id)
                     if source_store_class is DefaultStore:
-                        self._adopt_trust(user_id, device_id)
+                        self._adopt_trust(database_path.parent, user_id, device_id)
             if (self.database.pragma("journal_mode") or "").lower() != "wal":
                 self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
@@ -256,13 +279,13 @@ class DurableStore:
             ),
         )
 
-    def _adopt_trust(self, user_id: str, device_id: str) -> None:
+    def _adopt_trust(self, sidecar_dir: Path, user_id: str, device_id: str) -> None:
+        # Legacy trust sidecars stay at their original location, even if the DB
+        # is a symlink into a different directory.
         sidecars = [
             (
                 state,
-                KeyStore(
-                    str(self.path.parent / f"{user_id}_{device_id}.{suffix}_devices")
-                ),
+                KeyStore(str(sidecar_dir / f"{user_id}_{device_id}.{suffix}_devices")),
             )
             for state, suffix in (
                 (TrustState.verified, "trusted"),

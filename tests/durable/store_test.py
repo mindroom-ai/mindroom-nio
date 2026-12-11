@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
+import peewee
 import pytest
 from vodozemac import LibolmPickleException
 
@@ -185,7 +186,8 @@ def test_consumer_binding_and_store_lease(tmp_path):
     reopened.close()
 
 
-def test_adoption_preserves_effective_default_store_trust(tmp_path):
+@pytest.mark.parametrize("symlink_database", [False, True])
+def test_adoption_preserves_effective_default_store_trust(tmp_path, symlink_database):
     ordinary = DefaultStore(USER, DEVICE, str(tmp_path))
     account = OlmAccount()
     ordinary.save_account(account)
@@ -198,6 +200,12 @@ def test_adoption_preserves_effective_default_store_trust(tmp_path):
     ordinary.blacklist_device(devices["@bob:example.org"]["blacklisted"])
     ordinary.ignore_device(devices["@bob:example.org"]["ignored"])
     ordinary.database.close()
+    if symlink_database:
+        alias = Path(ordinary.database_path)
+        target = tmp_path / "target" / alias.name
+        target.parent.mkdir()
+        alias.rename(target)
+        alias.symlink_to(target)
 
     store = open_store(tmp_path, source_store_class=DefaultStore)
     try:
@@ -298,6 +306,19 @@ def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
             assert store.database.pragma("journal_size_limit") == 4 * 1024 * 1024
         finally:
             store.close()
+
+
+def test_durable_writer_uses_stdlib_even_if_peewee_selects_another_driver(
+    tmp_path, monkeypatch
+):
+    def connect(*args, **kwargs):
+        pytest.fail("Durable writer must use stdlib SQLite")
+
+    monkeypatch.setattr(
+        peewee, "sqlite3", SimpleNamespace(connect=connect, Binary=sqlite3.Binary)
+    )
+    with closing(open_store(tmp_path)) as store:
+        assert isinstance(store.database.connection(), sqlite3.Connection)
 
 
 @pytest.mark.parametrize(
@@ -528,6 +549,34 @@ def test_passive_checkpoints_bound_wal_growth_across_resets(tmp_path):
         assert sizes[checkpoints[0] + 1] <= limit
 
 
+@pytest.mark.parametrize("change_cwd", [False, True])
+def test_checkpoint_uses_the_leased_database_through_a_symlink(
+    tmp_path, monkeypatch, change_cwd
+):
+    target = tmp_path / "target" / "durable.db"
+    target.parent.mkdir()
+    target.touch()
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(target)
+    monkeypatch.chdir(tmp_path)
+
+    with closing(open_store(Path("."), database_name=alias.name)) as store:
+        with pytest.raises(LocalProtocolError, match="lease"):
+            open_store(target.parent, database_name=target.name)
+        if change_cwd:
+            monkeypatch.chdir(target.parent)
+        write_input(store, 5 * 1024 * 1024)
+        wal = Path(f"{target}-wal")
+        assert wal.stat().st_size > 4 * 1024 * 1024
+        thread = store._checkpoint_thread
+        assert thread is not None
+        thread.join(5)
+        assert not thread.is_alive()
+        with store.transaction():
+            store.set_cursor("reset")
+        assert wal.stat().st_size <= 4 * 1024 * 1024
+
+
 def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog):
     with closing(open_store(tmp_path)) as store:
         with store.transaction():
@@ -609,7 +658,9 @@ async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
             closed.set()
 
     def connect(*args, **kwargs):
-        return sqlite3.connect(*args, **kwargs, factory=SlowCheckpoint)
+        if kwargs.get("check_same_thread") is False:
+            kwargs["factory"] = SlowCheckpoint
+        return sqlite3.connect(*args, **kwargs)
 
     monkeypatch.setattr(
         durable_store, "sqlite3", SimpleNamespace(connect=connect, Error=sqlite3.Error)

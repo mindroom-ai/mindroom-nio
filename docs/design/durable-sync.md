@@ -347,9 +347,10 @@ to synchronize admission before acknowledging nio; MindRoom already uses FULL
 for its SQLite writer. No claim covers lying storage, disk loss, or unsynchronized
 consumer databases. Application writes still run on the event loop. After a
 writing commit takes the WAL above 4 MiB, one coalesced, short-lived daemon thread
-can run a non-transactional `PASSIVE` checkpoint on its own connection. A partial
-checkpoint backs off for 64 writing commits; it never escalates to `RESTART` or
-`TRUNCATE`. SQLite retains a fallback autocheckpoint at 16,000 pages
+can run a non-transactional `PASSIVE` checkpoint on its own connection. The writer
+and checkpointer use the same standard-library SQLite driver and resolved database
+path. A partial checkpoint backs off for 64 writing commits; it never escalates
+to `RESTART` or `TRUNCATE`. SQLite retains a fallback autocheckpoint at 16,000 pages
 (`wal_autocheckpoint=16000`) and a 4 MiB `journal_size_limit`, which trims the file
 on the first commit after a WAL reset. Close interrupts any active checkpoint
 and joins the thread before releasing the store lease. No database queue,
