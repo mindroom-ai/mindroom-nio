@@ -15,6 +15,7 @@ from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable import store as durable_store
+from nio.durable._wal import sqlite_supports_offloop_checkpoint
 from nio.durable.model import RecordKind, SyncRecord
 from nio.durable.store import DurableStore, _Database
 from nio.exceptions import LocalProtocolError
@@ -24,7 +25,7 @@ USER = "@alice:example.org"
 DEVICE = "ALICE"
 CONSUMER = UUID("4f840c4b-c85c-4fb1-b153-0dcefe4361eb")
 requires_offloop_checkpoint = pytest.mark.skipif(
-    not durable_store._sqlite_supports_offloop_checkpoint(sqlite3.sqlite_version_info),
+    not sqlite_supports_offloop_checkpoint(sqlite3.sqlite_version_info),
     reason="off-loop checkpoints require the SQLite WAL-reset fix",
 )
 
@@ -313,7 +314,7 @@ def test_preexisting_default_handle_cannot_change_trust_after_adoption(tmp_path)
     ],
 )
 def test_sqlite_supports_offloop_checkpoint(version, supported):
-    assert durable_store._sqlite_supports_offloop_checkpoint(version) is supported
+    assert sqlite_supports_offloop_checkpoint(version) is supported
 
 
 def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
@@ -324,9 +325,7 @@ def test_durable_writer_uses_full_synchronous_on_open_and_reopen(tmp_path):
             assert (
                 store.database.execute_sql("PRAGMA journal_mode").fetchone()[0] == "wal"
             )
-            if durable_store._sqlite_supports_offloop_checkpoint(
-                sqlite3.sqlite_version_info
-            ):
+            if sqlite_supports_offloop_checkpoint(sqlite3.sqlite_version_info):
                 assert store.database.pragma("wal_autocheckpoint") == 16000
                 assert store.database.pragma("journal_size_limit") == 4 * 1024 * 1024
         finally:
@@ -549,7 +548,7 @@ def test_checkpoint_scheduling_failure_does_not_invalidate_committed_state(
             )
             raise OSError("path must not be logged")
 
-        monkeypatch.setattr(store, "_maybe_checkpoint", fail)
+        monkeypatch.setattr(store._checkpointer, "schedule", fail)
         state = store._state()
         with store.transaction():
             store.set_cursor("s1")
@@ -576,10 +575,10 @@ def test_unpatched_sqlite_keeps_default_checkpointing(tmp_path, monkeypatch):
         assert store.database.pragma("wal_autocheckpoint") == autocheckpoint
         assert store.database.pragma("journal_size_limit") == size_limit
         # Do not run a real checkpoint on an unpatched build if the guard regresses.
-        monkeypatch.setattr(store, "_run_wal_checkpoint", lambda: None)
+        monkeypatch.setattr(store._checkpointer, "_run", lambda: None)
         write_input(store, 5 * 1024 * 1024)
         assert Path(f"{store.path}-wal").stat().st_size > 4 * 1024 * 1024
-        assert store._checkpoint_thread is None
+        assert store._checkpointer._thread is None
 
 
 @requires_offloop_checkpoint
@@ -591,7 +590,7 @@ def test_passive_checkpoints_bound_wal_growth_across_resets(tmp_path):
         for index in range(24):
             write_input(store, 1024 * 1024)
             sizes.append(wal.stat().st_size)
-            if thread := store._checkpoint_thread:
+            if thread := store._checkpointer._thread:
                 checkpoints.append(index)
                 thread.join(5)
                 assert not thread.is_alive()
@@ -621,7 +620,7 @@ def test_checkpoint_uses_the_leased_database_through_a_symlink(
         write_input(store, 5 * 1024 * 1024)
         wal = Path(f"{target}-wal")
         assert wal.stat().st_size > 4 * 1024 * 1024
-        thread = store._checkpoint_thread
+        thread = store._checkpointer._thread
         assert thread is not None
         thread.join(5)
         assert not thread.is_alive()
@@ -634,10 +633,10 @@ def assert_checkpoint_backoff(store):
     for index in range(63):
         with store.transaction():
             store.set_cursor(f"s{index}")
-        assert store._checkpoint_thread is None
+        assert store._checkpointer._thread is None
     with store.transaction():
         pass  # The threshold counts writing commits only.
-    assert store._checkpoint_thread is None
+    assert store._checkpointer._thread is None
 
 
 @requires_offloop_checkpoint
@@ -651,7 +650,7 @@ def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog)
                 "pinned",
             )
             write_input(store, store.database.pragma("page_size") * 4100)
-            first = store._checkpoint_thread
+            first = store._checkpointer._thread
             assert first is not None
             first.join(5)
             assert not first.is_alive()
@@ -669,7 +668,7 @@ def test_pinned_reader_leaves_partial_checkpoint_and_backs_off(tmp_path, caplog)
             assert_checkpoint_backoff(store)
         with store.transaction():
             store.set_cursor("retry")
-        retry = store._checkpoint_thread
+        retry = store._checkpointer._thread
         assert retry is not None and retry is not first
         retry.join(5)
         assert not retry.is_alive()
@@ -700,15 +699,51 @@ def test_checkpoint_failure_backs_off(tmp_path, monkeypatch, result):
             ),
         )
         write_input(store, 5 * 1024 * 1024)
-        first = store._checkpoint_thread
+        first = store._checkpointer._thread
         assert first is not None
         first.join(5)
         assert not first.is_alive()
-        assert store._last_checkpoint_incomplete
         assert_checkpoint_backoff(store)
         with store.transaction():
             store.set_cursor("retry")
-        assert store._checkpoint_thread not in (None, first)
+        assert store._checkpointer._thread not in (None, first)
+
+
+@requires_offloop_checkpoint
+@pytest.mark.parametrize("late_start", [False, True], ids=["unstarted", "late-start"])
+def test_close_after_checkpoint_start_interrupt(tmp_path, monkeypatch, late_start):
+    worker = None
+
+    def interrupted_start(thread):
+        nonlocal worker
+        worker = thread
+        raise KeyboardInterrupt
+
+    size = 5 * 1024 * 1024
+    with closing(open_store(tmp_path)) as store:
+        with monkeypatch.context() as startup:
+            startup.setattr(threading.Thread, "start", interrupted_start)
+            with pytest.raises(KeyboardInterrupt):
+                write_input(store, size)
+    assert store.database.is_closed()
+    assert worker is not None
+
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.input == (b"x" * size, {})
+        if late_start:
+            paths = []
+            connect = sqlite3.connect
+
+            def track_connect(path, **kwargs):
+                paths.append(path)
+                return connect(path, **kwargs)
+
+            monkeypatch.setattr(sqlite3, "connect", track_connect)
+            # Model a native thread that was not yet joinable at close().
+            worker.start()
+            worker.join(5)
+            assert not worker.is_alive()
+            assert paths == []
 
 
 @requires_offloop_checkpoint
@@ -775,13 +810,13 @@ async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
             write_input(store, 5 * 1024 * 1024)
         async with asyncio.timeout(5):
             await started.wait()
-        thread = store._checkpoint_thread
+        thread = store._checkpointer._thread
         assert thread is not None and thread.daemon and thread.is_alive()
         assert pragmas == [2, 0, 100]
         for index in range(3):
             with store.transaction():
                 store.set_cursor(f"s{index}")
-            assert store._checkpoint_thread is thread
+            assert store._checkpointer._thread is thread
         await asyncio.sleep(
             0.11
         )  # A timer on the loop runs while checkpoint I/O is held.
@@ -802,12 +837,12 @@ async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
 def test_forked_store_close_drops_checkpoint_references_without_touching_them(tmp_path):
     with closing(open_store(tmp_path)) as store:
         # Model a fork from a process with a live, possibly locked worker.
-        store._pid = -1
-        store._checkpoint_thread = store._checkpoint_conn = store._checkpoint_lock = (
-            object()
-        )
-        store._maybe_checkpoint(True)
+        checkpointer = store._checkpointer
+        checkpointer._pid = -1
+        checkpointer._enabled = True
+        checkpointer._thread = checkpointer._conn = checkpointer._lock = object()
+        checkpointer.schedule(True)
         store.close()
-        assert store._checkpoint_thread is None
-        assert store._checkpoint_conn is None
+        assert checkpointer._thread is None
+        assert checkpointer._conn is None
     open_store(tmp_path).close()

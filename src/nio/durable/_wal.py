@@ -1,0 +1,155 @@
+"""Off-loop WAL maintenance for a leased durable database."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+WAL_CHECKPOINT_THRESHOLD_BYTES = 4 * 1024 * 1024
+WAL_AUTOCHECKPOINT_FALLBACK_PAGES = 16000
+_WAL_PARTIAL_RETRY_COMMITS = 64
+_WAL_WARN_UNCHECKPOINTED_FRAMES = 4000
+_SLOW_CHECKPOINT_SECONDS = 0.1
+
+
+def sqlite_supports_offloop_checkpoint(version: tuple[int, ...]) -> bool:
+    """Whether SQLite includes the WAL-reset race fix."""
+    return (
+        version >= (3, 51, 3)
+        or (3, 50, 7) <= version < (3, 51, 0)
+        or (3, 44, 6) <= version < (3, 45, 0)
+    )
+
+
+class WalCheckpointer:
+    """Own at most one checkpoint worker for the store's writer thread."""
+
+    def __init__(self, path: Path, *, enabled: bool) -> None:
+        self._path = path
+        self._enabled = enabled
+        self._pid = os.getpid()
+        self._lock = threading.Lock()
+        self._closing = False
+        self._thread: threading.Thread | None = None
+        self._conn: sqlite3.Connection | None = None
+        self._writes_since_checkpoint = 0
+        self._last_incomplete = False
+
+    def schedule(self, wrote: bool) -> None:
+        if not self._enabled or not wrote or self._closing or self._pid != os.getpid():
+            return
+        if (thread := self._thread) is not None:
+            if thread.is_alive():
+                return
+            try:
+                thread.join()
+            except RuntimeError:
+                # A caller can catch KeyboardInterrupt from start() and keep writing.
+                pass
+            self._thread = None
+        self._writes_since_checkpoint += 1
+        if (
+            self._last_incomplete
+            and self._writes_since_checkpoint < _WAL_PARTIAL_RETRY_COMMITS
+        ):
+            return
+        try:
+            size = Path(f"{self._path}-wal").stat().st_size
+        except FileNotFoundError:
+            return
+        if size <= WAL_CHECKPOINT_THRESHOLD_BYTES:
+            return
+        self._writes_since_checkpoint = 0
+        thread = threading.Thread(
+            target=self._run, name="nio-wal-checkpoint", daemon=True
+        )
+        with self._lock:
+            if self._closing:
+                return
+            self._thread = thread
+        try:
+            thread.start()
+        except Exception:
+            # Keep the reference on KeyboardInterrupt: the worker may have started.
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
+            raise
+
+    def _run(self) -> None:
+        with self._lock:
+            if self._closing or self._thread is not threading.current_thread():
+                return
+        conn = None
+        try:
+            conn = sqlite3.connect(
+                str(self._path),
+                timeout=0.1,
+                isolation_level=None,
+                check_same_thread=False,
+            )
+            with self._lock:
+                if self._closing or self._thread is not threading.current_thread():
+                    return
+                self._conn = conn
+            conn.execute("PRAGMA synchronous=FULL")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            start = time.monotonic()
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if row is None:
+                self._last_incomplete = True
+                return
+            busy, log_frames, checkpointed_frames = row
+            elapsed = time.monotonic() - start
+            self._last_incomplete = (
+                bool(busy) or log_frames < 0 or checkpointed_frames < log_frames
+            )
+            if (
+                elapsed >= _SLOW_CHECKPOINT_SECONDS
+                or busy
+                or log_frames - checkpointed_frames >= _WAL_WARN_UNCHECKPOINTED_FRAMES
+            ):
+                logger.warning(
+                    "Durable WAL checkpoint: busy=%s log_frames=%s checkpointed_frames=%s elapsed_ms=%.1f",
+                    busy,
+                    log_frames,
+                    checkpointed_frames,
+                    elapsed * 1000,
+                )
+        except sqlite3.Error:
+            self._last_incomplete = True
+            logger.warning("Durable WAL checkpoint failed")
+        finally:
+            if conn is not None:
+                with self._lock:
+                    if self._conn is conn:
+                        self._conn = None
+                    conn.close()
+
+    def close(self) -> None:
+        if self._pid != os.getpid():
+            self._closing = True
+            self._thread = None
+            self._conn = None
+            return
+        with self._lock:
+            self._closing = True
+            thread = self._thread
+            if self._conn is not None:
+                self._conn.interrupt()
+        if thread is not None:
+            try:
+                thread.join()
+            except RuntimeError:
+                # If not yet joinable, the thread hasn't entered _run(). A late
+                # start sees _closing under the lock before connecting to SQLite.
+                pass
+        with self._lock:
+            self._thread = None
+            self._conn = None

@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import sqlite3
-import threading
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -31,25 +30,17 @@ from ..store import (
 )
 from ..store._sqlite_lease import FileLease
 from ..store.database import _schema_is_current
+from ._wal import (
+    WAL_AUTOCHECKPOINT_FALLBACK_PAGES,
+    WAL_CHECKPOINT_THRESHOLD_BYTES,
+    WalCheckpointer,
+    sqlite_supports_offloop_checkpoint,
+)
 from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_records
 
 logger = logging.getLogger(__name__)
 
 _SLOW_COMMIT_SECONDS = 0.1
-_WAL_CHECKPOINT_THRESHOLD_BYTES = 4 * 1024 * 1024
-_WAL_AUTOCHECKPOINT_FALLBACK_PAGES = 16000
-_WAL_PARTIAL_RETRY_COMMITS = 64
-_WAL_WARN_UNCHECKPOINTED_FRAMES = 4000
-_SLOW_CHECKPOINT_SECONDS = 0.1
-
-
-def _sqlite_supports_offloop_checkpoint(version: tuple[int, ...]) -> bool:
-    """Whether SQLite includes the WAL-reset race fix."""
-    return (
-        version >= (3, 51, 3)
-        or (3, 50, 7) <= version < (3, 51, 0)
-        or (3, 44, 6) <= version < (3, 45, 0)
-    )
 
 
 class _Database(SqliteDatabase):
@@ -150,15 +141,10 @@ class DurableStore:
         self.path = database_path.resolve()
         self._closed = False
         self._pid = os.getpid()
-        self._offloop_checkpoint_enabled = _sqlite_supports_offloop_checkpoint(
+        offloop_checkpoint = sqlite_supports_offloop_checkpoint(
             sqlite3.sqlite_version_info
         )
-        self._checkpoint_lock = threading.Lock()
-        self._checkpoint_closing = False
-        self._checkpoint_thread: threading.Thread | None = None
-        self._checkpoint_conn: sqlite3.Connection | None = None
-        self._writes_since_checkpoint = 0
-        self._last_checkpoint_incomplete = False
+        self._checkpointer = WalCheckpointer(self.path, enabled=offloop_checkpoint)
         self._room_metadata: dict[str, str] | None = None
         self._transaction_depth = 0
         self._intent_cached = False
@@ -229,12 +215,12 @@ class DurableStore:
             if (self.database.pragma("journal_mode") or "").lower() != "wal":
                 self.database.execute_sql("PRAGMA journal_mode=WAL")
             self.database.execute_sql("PRAGMA synchronous=FULL")
-            if self._offloop_checkpoint_enabled:
+            if offloop_checkpoint:
                 self.database.execute_sql(
-                    f"PRAGMA wal_autocheckpoint={_WAL_AUTOCHECKPOINT_FALLBACK_PAGES}"
+                    f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_FALLBACK_PAGES}"
                 )
                 self.database.execute_sql(
-                    f"PRAGMA journal_size_limit={_WAL_CHECKPOINT_THRESHOLD_BYTES}"
+                    f"PRAGMA journal_size_limit={WAL_CHECKPOINT_THRESHOLD_BYTES}"
                 )
         except BaseException:
             self.close()
@@ -375,91 +361,10 @@ class DurableStore:
                     wrote,
                 )
             try:
-                self._maybe_checkpoint(wrote)
+                self._checkpointer.schedule(wrote)
             except Exception:
                 # The write already committed; maintenance must not invalidate it.
                 logger.warning("Could not schedule durable WAL checkpoint")
-
-    def _maybe_checkpoint(self, wrote: bool) -> None:
-        if (
-            not self._offloop_checkpoint_enabled
-            or not wrote
-            or self._closed
-            or self._pid != os.getpid()
-        ):
-            return
-        if self._checkpoint_thread is not None:
-            if self._checkpoint_thread.is_alive():
-                return
-            self._checkpoint_thread.join()
-            self._checkpoint_thread = None
-        self._writes_since_checkpoint += 1
-        if (
-            self._last_checkpoint_incomplete
-            and self._writes_since_checkpoint < _WAL_PARTIAL_RETRY_COMMITS
-        ):
-            return
-        try:
-            size = Path(f"{self.path}-wal").stat().st_size
-        except FileNotFoundError:
-            return
-        if size <= _WAL_CHECKPOINT_THRESHOLD_BYTES:
-            return
-        self._writes_since_checkpoint = 0
-        self._checkpoint_thread = threading.Thread(
-            target=self._run_wal_checkpoint, name="nio-wal-checkpoint", daemon=True
-        )
-        try:
-            self._checkpoint_thread.start()
-        except Exception:
-            self._checkpoint_thread = None
-            raise
-
-    def _run_wal_checkpoint(self) -> None:
-        conn = None
-        try:
-            conn = sqlite3.connect(
-                str(self.path),
-                timeout=0.1,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-            with self._checkpoint_lock:
-                if self._checkpoint_closing:
-                    return
-                self._checkpoint_conn = conn
-            conn.execute("PRAGMA synchronous=FULL")
-            conn.execute("PRAGMA wal_autocheckpoint=0")
-            start = time.monotonic()
-            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-            if row is None:
-                self._last_checkpoint_incomplete = True
-                return
-            busy, log_frames, checkpointed_frames = row
-            elapsed = time.monotonic() - start
-            self._last_checkpoint_incomplete = (
-                bool(busy) or log_frames < 0 or checkpointed_frames < log_frames
-            )
-            if (
-                elapsed >= _SLOW_CHECKPOINT_SECONDS
-                or busy
-                or log_frames - checkpointed_frames >= _WAL_WARN_UNCHECKPOINTED_FRAMES
-            ):
-                logger.warning(
-                    "Durable WAL checkpoint: busy=%s log_frames=%s checkpointed_frames=%s elapsed_ms=%.1f",
-                    busy,
-                    log_frames,
-                    checkpointed_frames,
-                    elapsed * 1000,
-                )
-        except sqlite3.Error:
-            self._last_checkpoint_incomplete = True
-            logger.warning("Durable WAL checkpoint failed")
-        finally:
-            if conn is not None:
-                with self._checkpoint_lock:
-                    self._checkpoint_conn = None
-                    conn.close()
 
     def load_room_metadata(self) -> dict[str, str]:
         self._assert_open()
@@ -722,20 +627,12 @@ class DurableStore:
     def close(self) -> None:
         if self._closed:
             return
+        # Stop maintenance before flushing a deferred ack or releasing the lease.
+        self._checkpointer.close()
         if self._deferred_ack is not None and not self._transaction_depth:
             # Best effort: losing this write only redelivers an empty batch.
             with suppress(Exception), self.transaction(phase="close"):
                 pass
-        if self._pid == os.getpid():
-            with self._checkpoint_lock:
-                self._checkpoint_closing = True
-                if self._checkpoint_conn is not None:
-                    self._checkpoint_conn.interrupt()
-            if self._checkpoint_thread is not None:
-                # Never release the lifetime lease while the worker owns a handle.
-                self._checkpoint_thread.join()
-        self._checkpoint_thread = None
-        self._checkpoint_conn = None
         if not self.database.is_closed():
             self.database.close()
         self.database.revoked = True
