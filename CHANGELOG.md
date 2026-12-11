@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.10
+
+- Move `DurableStore` hot-path SQLite WAL `fsync` off the asyncio event loop while preserving `PRAGMA synchronous=FULL` as the default and zero `await` inside `DurableStore.transaction()` (#121):
+  - Hold a persistent read-only WAL descriptor (`WalSyncer`) from before the first `sync_later` commit until `close()` so kernel writeback errors (`EIO`) cannot be missed, and sync an inherited WAL once before external effects.
+  - Gate every external effect (`AsyncClient.send`, `export_keys`, transient callbacks, `next_batch`, `dispatch`, `wait_for_work`, `wait_for_room_ready`, `change_membership`, `room_send`/`room_encrypt`, and `DurableSync.run()` before `/sync`) on `make_durable()`.
+  - Preserve recovery continuations on local HTTP closure (`LocalProtocolError`), report unobserved WAL fsync failures once on explicit `close()` after teardown, and keep `DurableSync.close()` retryable when refused inside an open transaction.
+
 ## 1.4.9
 
 - Reduce `DurableStore` asyncio event-loop stalls while preserving `PRAGMA synchronous=FULL` and zero `await` inside `DurableStore.transaction()` (#119):
