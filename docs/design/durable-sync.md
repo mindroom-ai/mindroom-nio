@@ -380,10 +380,11 @@ nothing is left to sync. The store holds one read-only descriptor on the WAL
 from before the first such commit until close, because the kernel reports a
 failed writeback once to each descriptor open at the time; a descriptor opened
 only to fsync could miss it. SQLite creates the WAL lazily, so while none is
-held a commit keeps its own fsync. The first fsync also syncs the WAL's
-directory entry, and a WAL found at open, as a crashed process leaves it, is
-synced once before the first effect; the open fails if that WAL cannot be held
-open, since nothing else would sync it. Every effect outside the process waits
+held a commit keeps its own fsync. The first fsync also tries to sync the WAL's
+directory entry (best effort, like SQLite's `unixSync`). A WAL found at open,
+as a crashed process leaves it, is synced once before the first effect; the
+open fails if that WAL cannot be held open, since nothing else would sync it.
+Every effect outside the process waits
 for `make_durable()`: each HTTP request of the client (`AsyncClient.send`, which
 carries `/sync`, crypto requests, `/messages`, joins and leaves),
 `export_keys()`, transient callbacks after a capture, `next_batch()`,
@@ -400,9 +401,11 @@ those commits. `close()` joins the worker before it closes the descriptor, the
 database and the lease, syncs what is left (a reader can keep SQLite's final
 checkpoint from doing so) and raises a failed fsync, its own or the joined
 worker's, only after releasing everything and poisoning the session; the
-failure still reaches the waiters of the worker as well. Inside an open
-transaction `close()` is refused before it releases anything, so that the
-lease outlives the connection. `DurableSync.close()` first awaits
+failure still reaches the waiters of the worker as well. If the worker's
+failure already closed the store and all waiters were cancelled, the first
+explicit `close()` still raises that `OSError` after releasing everything.
+Inside an open transaction `close()` is refused before it releases anything,
+so that the lease outlives the connection. `DurableSync.close()` first awaits
 that sync off the loop, before it joins the runner it cancelled, so that it
 raises a failure the runner no longer waits for. The runner waits for the
 fsync itself before each `/sync` poll, since poisoning cancels a poll before

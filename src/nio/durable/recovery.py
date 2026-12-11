@@ -11,7 +11,6 @@ from ..client.base_client import _SyncItem
 from ..client.sliding_sync import iter_sliding_sync
 from ..event_provenance import TimelineEventProvenance
 from ..events import BadEvent, RoomMemberEvent, UnknownBadEvent
-from ..exceptions import LocalProtocolError
 from ..responses import (
     RoomInfo,
     RoomMessagesResponse,
@@ -22,7 +21,7 @@ from ..responses import (
 from .model import OwnMembership, RecordKind, SyncRecord, encode_json
 from .processor import Processor
 from .projection import restore_room
-from .transport import ResponseTooLarge
+from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
 if TYPE_CHECKING:
     from .client import DurableSync
@@ -541,7 +540,13 @@ class Recovery:
                         session._store.save_continuation(state)
                     return
                 error = "oversized history event"
-            except (LocalProtocolError, ValueError, TypeError, KeyError):
+            except (
+                HttpError,
+                ConnectionRetriesExhausted,
+                ValueError,
+                TypeError,
+                KeyError,
+            ):
                 error = "history unavailable or malformed"
         if error is not None:
             self._commit_page(state, room_id, section, [], None, done=True, loss=error)

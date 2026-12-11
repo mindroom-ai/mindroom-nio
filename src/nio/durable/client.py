@@ -149,7 +149,10 @@ class DurableSync:
         self._poisoned = True
         self.client._dispose()
         try:
-            self._store.close()
+            # The fsync failure callback runs after the store has closed.
+            # Leave any unreported WAL error for an explicit close().
+            if not self._store._closed:
+                self._store.close()
         finally:
             if self._poll is not None:
                 self._poll.cancel()
@@ -896,10 +899,9 @@ class DurableSync:
         if running is not None:
             running.cancel()
         try:
-            # Sync off the loop what the store would sync on it, before joining
-            # the runner: cancelled, it no longer waits for an fsync in flight,
-            # whose failure would then close the store unreported. A poisoned
-            # session has closed its store already.
+            # Wait for the fsync off the loop before joining the runner. A
+            # poisoned session may have closed its store already; close()
+            # below still reports an fsync failure no waiter received.
             with suppress(LocalProtocolError):
                 await self._store.make_durable()
         finally:

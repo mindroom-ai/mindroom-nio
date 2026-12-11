@@ -665,8 +665,41 @@ async def test_work_is_reported_only_after_its_wal_fsync(tmp_path, monkeypatch, 
     finally:
         release.set()
         monkeypatch.undo()
-        await session.close()
+        assert await session.close() is None  # A waiter already saw any failure.
         await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_reports_a_failed_wal_fsync_after_all_waiters_cancel(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    commit_unsynced(session._store)
+    error = OSError(errno.EIO, "lost write")
+    started, release, _ = held_fsync(monkeypatch, error)
+    waiting = [asyncio.create_task(session.wait_for_work()) for _ in range(2)]
+    try:
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            for task in waiting:
+                task.cancel()
+            for task in waiting:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            release.set()
+        async with asyncio.timeout(5):
+            while not session.poisoned:
+                await asyncio.sleep(0.001)
+        assert not session.closed
+        with pytest.raises(OSError) as exc:
+            await session.close()
+        assert exc.value is error
+        assert session.closed and session.poisoned and session.client.disposed
+        assert session._store._lease.fd < 0
+        assert await session.close() is None
+    finally:
+        await session.close()
 
 
 @pytest.mark.asyncio

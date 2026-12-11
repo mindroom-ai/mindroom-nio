@@ -439,12 +439,19 @@ class DurableStore:
             if self._wal.synced >= self._wal.commits:
                 return
             # A cancelled caller stops waiting, never the fsync or its outcome.
-            await asyncio.shield(self._wal.flush())
+            try:
+                await asyncio.shield(self._wal.flush())
+            except OSError as error:
+                if error is self._wal.error:
+                    self._wal.error_reported = True
+                raise
 
     def _fsync_failed(self) -> None:
-        # Close without another fsync: SQLite would sync a deferred ack's commit.
-        self._deferred_ack = None
-        self.close()
+        # The syncer already closed its descriptor. Don't write a deferred ack
+        # or consume the error from an already-closed store in this callback.
+        if not self._closed:
+            self._deferred_ack = None
+            self.close()
 
     def load_room_metadata(self) -> dict[str, str]:
         self._assert_open()
@@ -709,9 +716,13 @@ class DurableStore:
 
         Sync the ``sync_later`` commits ``make_durable()`` has not. If that
         fsync fails, or one still in flight, call ``on_failure`` and raise its
-        OSError once everything is released.
+        OSError once everything is released. If the worker already closed the
+        store but no waiter received its OSError, report it on explicit close.
         """
         if self._closed:
+            if self._wal.error is not None and not self._wal.error_reported:
+                self._wal.error_reported = True
+                raise self._wal.error
             return
         if self.database.in_transaction():
             # As Peewee refuses, but before anything is released: the lease

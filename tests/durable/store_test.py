@@ -674,21 +674,26 @@ async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
             await sync
     monkeypatch.undo()
     assert failures == [True] and store._wal._fd is None
-    # The kernel may not report the lost write again: no later fsync may
-    # certify it, and close() has nothing more to report.
+    # No later fsync may certify the lost write. Report it on explicit close
+    # only if neither a waiter nor an earlier close received it.
     with pytest.raises(LocalProtocolError, match="closed"):
         await store.make_durable()
-    store.close()
+    if waiter == "cancelled":
+        with pytest.raises(OSError, match="lost write"):
+            store.close()
+    assert store.close() is None
     open_store(tmp_path).close()
-    # on_failure reported it: when the fsync's future goes, even with no waiter
-    # left to take its exception, the loop is not told it was never retrieved.
-    # (From Python 3.14, shield() itself logs a failure no caller waited for.)
+    # Neither settling after close nor an unobserved fsync exception should
+    # get reported to the event loop (including after the future is collected).
     del store, sync
     # The loop holds the task that woke this one until it runs the next.
     await asyncio.sleep(0)
     gc.collect()
     assert flush() is None
-    assert not [text for text in reported if "never retrieved" in text]
+    # Python 3.14 can log the failure in shield() when its waiter was cancelled.
+    assert not [
+        text for text in reported if text != "OSError exception in shielded future"
+    ]
 
 
 @pytest.mark.parametrize("failed", [False, True])

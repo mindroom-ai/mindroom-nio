@@ -200,6 +200,7 @@ class WalSyncer:
         # fsync, of the worker or of close(), no later one may certify these
         # commits.
         self.error: OSError | None = None
+        self.error_reported: bool = False
         # Commits that skipped their fsync, and how many a finished fsync
         # covers. A crashed process may have left some in its WAL, which is
         # synced once before the first effect.
@@ -286,8 +287,8 @@ class WalSyncer:
             return
         # A close() that came first raised this to its own caller as well.
         flush.set_exception(self.error)
-        # on_failure reports it, so mark it retrieved: with every waiter
-        # cancelled, the loop would log it as never retrieved.
+        # Mark the future's exception retrieved even if all waiters cancelled.
+        # That does not count as reporting the error to a caller.
         flush.exception()
         self.close(sync=False)
         self._on_failure()
@@ -325,4 +326,5 @@ class WalSyncer:
             os.close(self._fd)
             self._fd = None
         if sync and self.error is not None:
+            self.error_reported = True
             raise self.error
