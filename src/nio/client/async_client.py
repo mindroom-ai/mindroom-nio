@@ -985,7 +985,7 @@ class AsyncClient(Client):
                 raising `asyncio.TimeoutError`.
                 Overrides `AsyncClient.config.request_timeout` if not `None`.
         """
-        assert self.client_session
+        session = await self._http_session()
 
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
@@ -996,7 +996,7 @@ class AsyncClient(Client):
         )
         request_ssl = self.ssl if self.ssl is not None else True
 
-        return await self.client_session.request(
+        return await session.request(
             method,
             self.homeserver + path,
             data=data,
@@ -2354,11 +2354,17 @@ class AsyncClient(Client):
         assert self.olm
         retried = False
         while True:
+            durable = self._durable_session
+            if durable is not None:
+                # Choose between plaintext and encryption as send() starts a
+                # request: with nothing left to sync and the HTTP session
+                # bound. A plaintext request then starts without waiting, so
+                # neither durable sync nor close() can come in between.
+                await self._http_session()
             room = self.rooms.get(room_id)
             if room is None:
                 raise LocalProtocolError(f"No such room with id {room_id} found.")
 
-            durable = self._durable_session
             if retried:
                 if durable is None:
                     raise LocalProtocolError("durable sync detached during preparation")
@@ -3027,6 +3033,30 @@ class AsyncClient(Client):
             ),
         )
 
+    @client_session
+    async def _http_session(self) -> ClientSession:
+        """Return the HTTP session once durable sync's commits survive power loss.
+
+        A request may depend on those commits. The session is bound before
+        the wait, so that a close() during it fails the request instead of
+        leaving it to open another session.
+        """
+        session = self.client_session
+        assert session
+        await self._make_durable()
+        if session.closed:
+            raise LocalProtocolError("client was closed before the request was sent")
+        return session
+
+    async def _make_durable(self) -> None:
+        """Wait until durable sync's commits survive power loss.
+
+        The client can be closed during the wait. Raise ``LocalProtocolError``
+        if the durable session is closing or closed, before or after it.
+        """
+        if self._durable_session is not None:
+            await self._durable_session._make_durable()
+
     async def close(self):
         """Close the underlying HTTP session."""
         if self.client_session:
@@ -3049,8 +3079,10 @@ class AsyncClient(Client):
                 derivation. It is not recommended to specify it unless
                 absolutely sure of the consequences.
         """
-        assert self.store
-        assert self.olm
+        # Export only keys that survive power loss.
+        await self._make_durable()
+        if not self.store or not self.olm:
+            raise LocalProtocolError("Matrix store and olm account is not loaded.")
 
         loop = asyncio.get_event_loop()
 

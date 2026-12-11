@@ -1,7 +1,14 @@
 """Crash boundaries and ownership of the compact durable store."""
 
+import asyncio
+import errno
+import gc
+import os
 import shutil
 import sqlite3
+import stat
+import threading
+import weakref
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +20,7 @@ from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable import store as durable_store
+from nio.durable._wal import WalSyncer
 from nio.durable.model import RecordKind, SyncRecord
 from nio.durable.store import DurableStore, _Database
 from nio.exceptions import LocalProtocolError
@@ -500,3 +508,346 @@ def test_transaction_timing_only_warns_after_slow_outermost_commits(
             "Slow durable transaction: phase=crypto total_ms=125.0 commit_ms=125.0 wrote=False",
         ]
         assert [record.levelname for record in caplog.records] == ["WARNING", "WARNING"]
+
+
+def synchronous(store):
+    return store.database.execute_sql("PRAGMA synchronous").fetchone()[0]
+
+
+def commit_unsynced(store, records=()):
+    """Leave one commit's fsync to make_durable(), as the sync loop does."""
+    if not store._wal.ready:
+        # SQLite creates the WAL with its first commit at the latest.
+        with store.transaction():
+            store.set_cursor("s0")
+    with store.transaction(sync_later=True):
+        store.publish(records)
+    assert store._wal.synced < store._wal.commits
+
+
+def recorded_fsyncs(monkeypatch):
+    """Record each fsync's inode and whether it ran on the event loop's thread."""
+    synced = []
+    fsync = os.fsync
+
+    def record(fd):
+        on_loop = threading.current_thread() is threading.main_thread()
+        synced.append((os.fstat(fd).st_ino, on_loop))
+        fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", record)
+    return synced
+
+
+def held_fsync(monkeypatch, error=None):
+    """Hold the first WAL fsync until released; each then syncs or raises error."""
+    started, release, calls = threading.Event(), threading.Event(), []
+    fsync = os.fsync
+
+    def hold(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            return fsync(fd)
+        calls.append(fd)
+        started.set()
+        assert release.wait(5)
+        if error is not None:
+            raise error
+        return fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", hold)
+    return started, release, calls
+
+
+@pytest.mark.asyncio
+async def test_sync_later_commits_share_off_loop_fsyncs_of_one_held_descriptor(
+    tmp_path, monkeypatch
+):
+    with closing(open_store(tmp_path)) as store:
+        with store.transaction():
+            assert synchronous(store) == 2
+            store.set_cursor("s0")
+        held = store._wal._fd
+        assert held is not None
+        with store.transaction(sync_later=True):
+            assert synchronous(store) == 1
+            store.publish((message(),))
+        with store.transaction(sync_later=True):
+            store.publish(())
+        assert synchronous(store) == 2
+        synced = recorded_fsyncs(monkeypatch)
+        opened = []
+        os_open = os.open
+        monkeypatch.setattr(
+            os,
+            "open",
+            lambda path, *a, **k: opened.append(path) or os_open(path, *a, **k),
+        )
+        await store.make_durable()
+        await store.make_durable()
+        # One fsync off the loop covers both commits; the first also syncs
+        # the WAL's directory entry.
+        wal = os.stat(f"{store.path}-wal").st_ino
+        assert synced == [(os.stat(store.path.parent).st_ino, False), (wal, False)]
+        with store.transaction(sync_later=True):
+            store.publish(())
+        await store.make_durable()
+        assert synced[2:] == [(wal, False)]
+        # Every fsync used the descriptor held since before those commits.
+        assert store._wal._fd == held and opened == [str(store.path.parent)]
+
+
+def test_commits_keep_their_fsync_until_the_wal_is_held_open(tmp_path, monkeypatch):
+    with monkeypatch.context() as opening:
+        # As when SQLite has not created the WAL by the end of open.
+        opening.setattr(WalSyncer, "open", lambda self: None)
+        store = open_store(tmp_path)
+    with closing(store):
+        assert not store._wal.ready
+        with store.transaction(sync_later=True):
+            assert synchronous(store) == 2
+            store.publish(())
+        # That commit synced itself, and the WAL it wrote is held open since.
+        assert store._wal.ready and store._wal.commits == 0
+        with store.transaction(sync_later=True):
+            assert synchronous(store) == 1
+            store.publish(())
+        assert store._wal.commits == 1
+
+
+@pytest.mark.asyncio
+async def test_make_durable_returns_only_when_nothing_is_left_to_sync(
+    tmp_path, monkeypatch
+):
+    with closing(open_store(tmp_path)) as store:
+        commit_unsynced(store, (message(),))
+        started, release, calls = held_fsync(monkeypatch)
+        first = asyncio.create_task(store.make_durable())
+        assert await asyncio.to_thread(started.wait, 5)
+        # A commit lands while the WAL fsync is in flight.
+        with store.transaction(sync_later=True):
+            store.publish((message("$two"),))
+        second = asyncio.create_task(store.make_durable())
+        release.set()
+        await first
+        assert store._wal.synced == store._wal.commits
+        await second
+        assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waiter", ["awaited", "cancelled", "closed"])
+async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
+    tmp_path, monkeypatch, waiter
+):
+    store = open_store(tmp_path)
+    failures = []
+    store.on_failure = lambda: failures.append(store._closed)
+    reported = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda _, context: reported.append(context["message"])
+    )
+    commit_unsynced(store)
+    started, release, _ = held_fsync(monkeypatch, OSError(errno.EIO, "lost write"))
+    sync = asyncio.create_task(store.make_durable())
+    assert await asyncio.to_thread(started.wait, 5)
+    flush = weakref.ref(store._wal._flush)
+    if waiter == "cancelled":
+        # The outcome still reaches the store without a waiter.
+        sync.cancel()
+        await asyncio.gather(sync, return_exceptions=True)
+        release.set()
+        async with asyncio.timeout(5):
+            while not failures:
+                await asyncio.sleep(0.001)
+    elif waiter == "closed":
+        release.set()
+        # close() joins the worker before the loop settles its fsync, and
+        # reports the failure without taking it from the waiter.
+        with pytest.raises(OSError, match="lost write"):
+            store.close()
+        assert store._lease.fd < 0 and failures == [True]
+        with pytest.raises(OSError, match="lost write"):
+            await sync
+    else:
+        release.set()
+        with pytest.raises(OSError, match="lost write"):
+            await sync
+    monkeypatch.undo()
+    assert failures == [True] and store._wal._fd is None
+    # No later fsync may certify the lost write. Report it on explicit close
+    # only if neither a waiter nor an earlier close received it.
+    with pytest.raises(LocalProtocolError, match="closed"):
+        await store.make_durable()
+    if waiter == "cancelled":
+        with pytest.raises(OSError, match="lost write"):
+            store.close()
+    assert store.close() is None
+    open_store(tmp_path).close()
+    # Neither settling after close nor an unobserved fsync exception should
+    # get reported to the event loop (including after the future is collected).
+    del store, sync
+    # The loop holds the task that woke this one until it runs the next.
+    await asyncio.sleep(0)
+    gc.collect()
+    assert flush() is None
+    # Python 3.14 can log the failure in shield() when its waiter was cancelled.
+    assert not [
+        text for text in reported if text != "OSError exception in shielded future"
+    ]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_close_syncs_what_a_reader_kept_from_its_checkpoint(
+    tmp_path, monkeypatch, failed
+):
+    store = open_store(tmp_path)
+    failures = []
+    store.on_failure = lambda: failures.append(store._lease.fd)
+    with closing(sqlite3.connect(store.path)) as reader:
+        commit_unsynced(store, (message(),))
+        wal = os.stat(f"{store.path}-wal").st_ino
+        # An open read transaction keeps close() from checkpointing the WAL.
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM NioDurableBatch").fetchone()
+        synced = []
+        fsync = os.fsync
+
+        def sync(fd):
+            synced.append(os.fstat(fd).st_ino)
+            if failed:
+                raise OSError(errno.EIO, "lost write")
+            fsync(fd)
+
+        monkeypatch.setattr(os, "fsync", sync)
+        if failed:
+            with pytest.raises(OSError, match="lost write"):
+                store.close()
+        else:
+            store.close()
+        monkeypatch.undo()
+        assert wal in synced
+        # Everything is released either way, and the failure is reported once,
+        # to the caller and, after the release, to on_failure.
+        assert store._closed and store.database.is_closed()
+        assert store._wal._fd is None and store._lease.fd < 0
+        store.close()
+        assert failures == ([-1] if failed else [])
+        open_store(tmp_path).close()
+
+
+def test_close_inside_a_transaction_releases_nothing(tmp_path):
+    store = open_store(tmp_path)
+    with store.transaction():
+        store.set_cursor("s1")
+        with pytest.raises(peewee.OperationalError, match="transaction is open"):
+            store.close()
+        # The lease outlives the connection, which no other owner may share.
+        with pytest.raises(LocalProtocolError, match="lease"):
+            open_store(tmp_path)
+    # Nothing was released: the store works on, and closes when asked again.
+    commit_unsynced(store)
+    store.close()
+    assert store._closed and store.database.is_closed() and store._lease.fd < 0
+    open_store(tmp_path).close()
+
+
+@pytest.mark.asyncio
+async def test_close_joins_a_cancelled_wal_fsync_before_releasing_the_lease(
+    tmp_path, monkeypatch
+):
+    store = open_store(tmp_path)
+    commit_unsynced(store)
+    started = threading.Event()
+    wal_closing = threading.Event()
+    lease_held = threading.Event()
+    workers = []
+    fsync = os.fsync
+    wal_close = store._wal.close
+
+    def signal_close(*args, **kwargs):
+        wal_closing.set()
+        return wal_close(*args, **kwargs)
+
+    def hold(fd):
+        workers.append(threading.current_thread())
+        if not started.is_set():
+            started.set()
+            assert wal_closing.wait(5)
+            # close() is joining this worker: the lease still covers its WAL.
+            with pytest.raises(LocalProtocolError, match="lease"):
+                open_store(tmp_path)
+            lease_held.set()
+        fsync(fd)
+
+    monkeypatch.setattr(store._wal, "close", signal_close)
+    monkeypatch.setattr(os, "fsync", hold)
+    sync = asyncio.create_task(store.make_durable())
+    assert await asyncio.to_thread(started.wait, 5)
+    sync.cancel()
+    await asyncio.gather(sync, return_exceptions=True)
+    worker = store._wal._thread
+    assert worker is not None and worker.is_alive()
+    store.close()
+    assert lease_held.is_set() and not worker.is_alive()
+    seen = len(workers)
+    with closing(open_store(tmp_path)) as reopened:
+        # The old store's settled fsync reaches the loop only now.
+        await asyncio.sleep(0)
+        commit_unsynced(reopened)
+        await reopened.make_durable()
+        assert reopened._wal.synced == reopened._wal.commits
+        # Only the new owner's worker synced the reopened store's WAL.
+        assert len(workers) > seen and worker not in workers[seen:]
+
+
+@pytest.mark.asyncio
+async def test_a_reopened_store_syncs_an_inherited_wal_before_its_first_effect(
+    tmp_path, monkeypatch
+):
+    killed = open_store(tmp_path / "killed")
+    commit_unsynced(killed, (message(),))
+    # A process killed here leaves its WAL and the commits in it.
+    shutil.copytree(tmp_path / "killed", tmp_path / "store")
+    killed.close()
+    with closing(open_store(tmp_path / "store")) as store:
+        assert (store._wal.synced, store._wal.commits) == (0, 1)
+        synced = recorded_fsyncs(monkeypatch)
+        await store.make_durable()
+        assert synced == [
+            (os.stat(store.path.parent).st_ino, False),
+            (os.stat(f"{store.path}-wal").st_ino, False),
+        ]
+    monkeypatch.undo()
+    with closing(open_store(tmp_path / "store")) as clean:
+        # A clean close left no WAL, so nothing is owed.
+        assert clean._wal.commits == 0
+
+
+def test_an_inherited_wal_that_cannot_be_held_open_fails_the_open(
+    tmp_path, monkeypatch
+):
+    killed = open_store(tmp_path / "killed")
+    commit_unsynced(killed, (message(),))
+    shutil.copytree(tmp_path / "killed", tmp_path / "store")
+    killed.close()
+    os_open = os.open
+
+    def exhausted(path, *args, **kwargs):
+        if str(path).endswith("-wal"):
+            raise OSError(errno.EMFILE, "too many open files")
+        return os_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as descriptors:
+        descriptors.setattr(os, "open", exhausted)
+        # Nothing else would sync the commits a killed process left behind.
+        with pytest.raises(OSError, match="too many open files"):
+            open_store(tmp_path / "store")
+        # A WAL of the store's own only keeps each commit's fsync.
+        with closing(open_store(tmp_path / "fresh")) as fresh:
+            with fresh.transaction(sync_later=True):
+                assert synchronous(fresh) == 2
+                fresh.publish(())
+            assert not fresh._wal.ready and fresh._wal.commits == 0
+    with closing(open_store(tmp_path / "store")) as store:
+        # The failed open released the lease and lost nothing.
+        assert store.next_batch() is not None

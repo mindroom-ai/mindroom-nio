@@ -336,11 +336,12 @@ unmerged prototype formats are unsupported. Normal schema version, identity,
 foreign-key, and decoded-data validation remain. Import without `fcntl` works;
 using ownership without supported locking fails clearly.
 
-Durable SQLite uses WAL with `synchronous=FULL`. Measured batch preparation,
-delivery and acknowledgement for 200 encrypted events took 52.9 ms with NORMAL
-and 61.5 ms with FULL; 1,000 took 270.4 ms and 280.9 ms. That small cost buys
-SQLite's commit synchronization rather than an application protocol. According
-to [SQLite's synchronous documentation](https://sqlite.org/pragma.html#pragma_synchronous),
+Durable SQLite uses WAL with `synchronous=FULL` by default; the sync loop's
+hot-path commits defer their WAL fsync off the event loop as described below.
+Measured batch preparation, delivery and acknowledgement for 200 encrypted
+events took 52.9 ms with NORMAL and 61.5 ms with FULL; 1,000 took 270.4 ms and
+280.9 ms. According to
+[SQLite's synchronous documentation](https://sqlite.org/pragma.html#pragma_synchronous),
 WAL/FULL preserves committed transactions across power loss when the filesystem
 and storage honor synchronization. Process-kill tests verify crash atomicity;
 they do not simulate hardware failure. Application handoff requires its journal
@@ -367,6 +368,57 @@ canonicalization. Diagnostics exclude message payloads, credentials, and keys.
 Response-validation logs contain the response class, exception class and schema
 rule, not the instance or server-provided error text. Server error details remain
 available on returned error responses for callers to handle deliberately.
+
+A FULL commit still fsyncs on the event loop, and the sync loop's commits were
+the largest remaining stall. So the transactions the sync loop runs for every
+response (capture with preparation, each recovery page including its page-size
+retry, and completion in `run()`) commit with `sync_later`: `synchronous=NORMAL`
+for that one commit, which writes the WAL and survives a process crash at once.
+`DurableStore.make_durable()` then fsyncs the WAL on a store-owned worker
+thread, one fsync covering all such commits since the last through the
+generation captured when that fsync was scheduled. The call returns only when
+nothing is left to sync. The store holds one read-only descriptor on the WAL
+from before the first such commit until close, because the kernel reports a
+failed writeback once to each descriptor open at the time; a descriptor opened
+only to fsync could miss it. SQLite creates the WAL lazily, so while none is
+held a commit keeps its own fsync. The first fsync also tries to sync the WAL's
+directory entry (best effort, like SQLite's `unixSync`). A WAL found at open,
+as a crashed process leaves it, is synced once before the first effect; the
+open fails if that WAL cannot be held open, since nothing else would sync it.
+Every effect outside the process waits
+for `make_durable()`: each HTTP request of the client (`AsyncClient.send`, which
+carries `/sync`, crypto requests, `/messages`, joins and leaves),
+`export_keys()`, transient callbacks after a capture, `next_batch()`,
+`dispatch()`, `wait_for_work()`, `wait_for_room_ready()` and the position check
+of `change_membership()`. Each raises `LocalProtocolError` instead if the
+session started closing, or for a request if the HTTP session closed, during
+the wait. `room_send()` and `room_encrypt()` also wait, bound to the HTTP
+session like a request, before they choose
+between plaintext and encryption, so that no plaintext request waits again
+while the sync loop marks its room encrypted or drops its baseline. A failed
+fsync raises `OSError` to its waiters, closes the store
+without another fsync and poisons the session, since no later fsync may certify
+those commits. `close()` joins the worker before it closes the descriptor, the
+database and the lease, syncs what is left (a reader can keep SQLite's final
+checkpoint from doing so) and raises a failed fsync, its own or the joined
+worker's, only after releasing everything and poisoning the session; the
+failure still reaches the waiters of the worker as well. If the worker's
+failure already closed the store and all waiters were cancelled, the first
+explicit `close()` still raises that `OSError` after releasing everything.
+Inside an open transaction `close()` is refused before it releases anything,
+so that the lease outlives the connection. `DurableSync.close()` first awaits
+that sync off the loop, before it joins the runner it cancelled, so that it
+raises a failure the runner no longer waits for. The runner waits for the
+fsync itself before each `/sync` poll, since poisoning cancels a poll before
+it could raise the failure. Acknowledgements, the completion committed with
+one, and crypto and membership commits stay FULL and are durable when their
+call returns. The exception is an acknowledgement of the only queued batch
+when it is empty and no transaction is open: `_deferred_ack` leaves its
+deletion to the next commit (which may be `sync_later`) or to `close()`.
+Until an fsync, tasks in the process can read room and crypto state, `cursor` and
+`progress_generation` that a power loss would roll back; the server sends that
+interval again after a restart. The first write after a WAL restart still
+fsyncs the WAL header on the loop.
 
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a
@@ -553,7 +605,8 @@ None of these was adopted for startup. Combining capture and preparation commits
 and completing an empty cycle in that same commit, was adopted later for
 steady-state cost: every sync cycle commits once less, and an empty cycle that
 preparation completes (step 2 above) commits twice (preparation and
-acknowledgement) instead of four times, each commit an fsync on the event loop.
+acknowledgement) instead of four times, each commit then an fsync on the event
+loop.
 Writing an empty batch's acknowledgement with the next commit (step 3) then
 left an idle cycle one commit, and every other cycle one commit less again.
 Co-committing the last batch's acknowledgement with completion and skipping idle

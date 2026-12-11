@@ -11,7 +11,6 @@ from ..client.base_client import _SyncItem
 from ..client.sliding_sync import iter_sliding_sync
 from ..event_provenance import TimelineEventProvenance
 from ..events import BadEvent, RoomMemberEvent, UnknownBadEvent
-from ..exceptions import LocalProtocolError
 from ..responses import (
     RoomInfo,
     RoomMessagesResponse,
@@ -22,7 +21,7 @@ from ..responses import (
 from .model import OwnMembership, RecordKind, SyncRecord, encode_json
 from .processor import Processor
 from .projection import restore_room
-from .transport import ResponseTooLarge
+from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
 if TYPE_CHECKING:
     from .client import DurableSync
@@ -213,7 +212,7 @@ class Recovery:
         if state.get("phase") == "recover":
             return
         try:
-            with session._store.transaction(phase="prepare"):
+            with session._store.transaction(phase="prepare", sync_later=True):
                 if new_input is not None:
                     session._store.capture(new_input[0])
                 if "phase" not in state:
@@ -535,11 +534,19 @@ class Recovery:
             except ResponseTooLarge:
                 if state["limit"] > 1:
                     state["limit"] = max(1, state["limit"] // 2)
-                    with session._store.transaction(phase="recovery_page"):
+                    with session._store.transaction(
+                        phase="recovery_page", sync_later=True
+                    ):
                         session._store.save_continuation(state)
                     return
                 error = "oversized history event"
-            except (LocalProtocolError, ValueError, TypeError, KeyError):
+            except (
+                HttpError,
+                ConnectionRetriesExhausted,
+                ValueError,
+                TypeError,
+                KeyError,
+            ):
                 error = "history unavailable or malformed"
         if error is not None:
             self._commit_page(state, room_id, section, [], None, done=True, loss=error)
@@ -604,7 +611,7 @@ class Recovery:
     ) -> None:
         session = self.session
         try:
-            with session._store.transaction(phase="recovery_page"):
+            with session._store.transaction(phase="recovery_page", sync_later=True):
                 processor = Processor(
                     session,
                     state["history_rooms"],

@@ -1,6 +1,7 @@
 """WAL settings, size bounds, and off-loop checkpoint lifecycle."""
 
 import asyncio
+import os
 import sqlite3
 import threading
 from contextlib import closing
@@ -583,3 +584,30 @@ async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
         assert sum(1 for _ in store.matrix.load_inbound_group_sessions()) == count
     finally:
         await session.close()
+
+
+@requires_offloop_checkpoint
+@pytest.mark.asyncio
+async def test_held_wal_descriptor_survives_checkpoints_and_resets(
+    tmp_path, monkeypatch
+):
+    with closing(open_store(tmp_path)) as store:
+        wal = Path(f"{store.path}-wal")
+        write_input(store, 5 * 1024 * 1024)
+        held = store._wal._fd
+        assert held is not None
+        thread = store._checkpointer._thread
+        assert thread is not None
+        await wait_for_checkpoint(thread)
+        with store.transaction(sync_later=True):
+            store.set_cursor("reset")
+        # The checkpointed WAL restarted and shrank in place: it is the same
+        # file, so the held descriptor still syncs what SQLite writes.
+        assert wal.stat().st_size <= WAL_CHECKPOINT_THRESHOLD_BYTES
+        synced = []
+        fsync = os.fsync
+        monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or fsync(fd))
+        await store.make_durable()
+        assert store._wal._fd == held and synced[-1] == held
+        assert os.fstat(held).st_ino == wal.stat().st_ino
+        assert store._wal.synced == store._wal.commits == 1

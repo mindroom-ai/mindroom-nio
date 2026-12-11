@@ -9,9 +9,11 @@ from aiohttp import web
 from nio import TimelineEventProvenance
 from nio.durable import DurableSyncConfig
 from nio.durable.model import RecordKind
+from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session, response
 from .runner_test import drain_sync, homeserver
+from .store_test import held_fsync
 
 
 def message(event_id):
@@ -88,6 +90,7 @@ async def test_recovery_orders_tenures_and_resets_rejoin_projection(tmp_path):
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
+        commits = session._store._wal.commits
         await session._capture_response(limited())
         session._quiescing = True
         runner = asyncio.create_task(session.run())
@@ -116,8 +119,64 @@ async def test_recovery_orders_tenures_and_resets_rejoin_projection(tmp_path):
             assert set(nio_client.rooms[ROOM].users) == {USER}
             assert session.cursor == "s2"
             assert len([p for p, _ in requests if p.endswith("/messages")]) == 1
+            # Capture, the history page, the tail and completion left their
+            # fsync to make_durable().
+            assert session._store._wal.commits - commits == 4
         finally:
             await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_closing_http_during_recovery_preserves_the_continuation(
+    tmp_path, monkeypatch
+):
+    async def sync(request):
+        raise AssertionError("retained input must finish without polling")
+
+    async def history(request):
+        assert request.path.endswith(f"/rooms/{ROOM}/messages")
+        assert request.query["from"] == "s1"
+        return web.json_response(
+            {"start": "s1", "end": "tail", "chunk": [message("$recovered")]}
+        )
+
+    async with homeserver(sync, membership=history) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        try:
+            await baseline(session)
+            await session._capture_response(limited())
+            continuation = session._store.continuation
+            started, release, _ = held_fsync(monkeypatch)
+            advancing = asyncio.create_task(session._recovery.advance())
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                await nio_client.close()
+            finally:
+                release.set()
+            with pytest.raises(LocalProtocolError, match="closed"):
+                await advancing
+            assert not requests
+            assert await session.next_batch() is None  # No LOSS was published.
+            assert session._store.continuation == continuation
+        finally:
+            await session.close()
+            await nio_client.close()
+
+        nio_client = client()
+        nio_client.homeserver = url
+        reopened = open_session(tmp_path, nio_client)
+        try:
+            assert reopened._store.continuation == continuation
+            await reopened._recovery.advance()
+            batch = await reopened.next_batch()
+            assert [(r.kind, r.source.get("event_id")) for r in batch.records] == [
+                (RecordKind.TIMELINE, "$recovered")
+            ]
+        finally:
+            await reopened.close()
             await nio_client.close()
 
 
