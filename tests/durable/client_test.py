@@ -671,8 +671,11 @@ async def test_work_is_reported_only_after_its_wal_fsync(tmp_path, monkeypatch, 
     ("call", "end", "raises"),
     [
         ("send", "close", True),
+        ("send", "closing", True),
+        ("send", "session", True),
         ("export_keys", "close", False),
         ("export_keys", "dispose", True),
+        ("export_keys", "session", True),
     ],
 )
 async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
@@ -681,6 +684,7 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
     nio_client = client()
     session = open_session(tmp_path, nio_client)
     started, release, _ = held_fsync(monkeypatch)
+    ending, torn_down = None, asyncio.Event()
     try:
         commit_unsynced(session._store)
         keys = tmp_path / "keys.txt"
@@ -692,6 +696,25 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
         assert await asyncio.to_thread(started.wait, 5)
         if end == "close":
             await nio_client.close()
+        elif end == "closing":
+            # aiohttp closes the session before it has torn down the connector.
+            connector = nio_client.client_session.connector
+            closed, close = asyncio.Event(), connector.close
+
+            async def held_close():
+                await close()
+                closed.set()
+                await torn_down.wait()
+
+            monkeypatch.setattr(connector, "close", held_close)
+            ending = asyncio.create_task(nio_client.close())
+            await closed.wait()
+            assert nio_client.client_session.closed
+        elif end == "session":
+            # The closing session waits for the same fsync, behind the call.
+            ending = asyncio.create_task(session.close())
+            await asyncio.sleep(0)
+            assert session.closing and not session.closed
         else:
             nio_client._dispose()
         release.set()
@@ -701,12 +724,40 @@ async def test_client_ended_during_the_wal_fsync_fails_without_attribute_error(
         else:
             # Exporting keys needs no HTTP session.
             await waiting
-            assert keys.exists()
+        assert keys.exists() is not raises
     finally:
         release.set()
+        torn_down.set()
         monkeypatch.undo()
+        if ending is not None:
+            await ending
         await session.close()
         await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_close_leaves_a_failed_wal_fsync_to_poison_the_session(
+    tmp_path, monkeypatch
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    commit_unsynced(session._store)
+    started, release, _ = held_fsync(monkeypatch, OSError(errno.EIO, "lost write"))
+    waiting = asyncio.create_task(session.wait_for_work())
+    ending = asyncio.create_task(session.close())
+    assert await asyncio.to_thread(started.wait, 5)
+    # The cancelled close() joins the worker before the loop settles its fsync.
+    ending.cancel()
+    release.set()
+    with pytest.raises(OSError, match="lost write"):
+        await ending
+    monkeypatch.undo()
+    assert session.closed and nio_client.disposed and session._store._lease.fd < 0
+    # The failure still reaches the other waiter and poisons the session.
+    with pytest.raises(OSError, match="lost write"):
+        await waiting
+    assert session.poisoned
+    await nio_client.close()
 
 
 @pytest.mark.asyncio

@@ -381,18 +381,23 @@ failed writeback once to each descriptor open at the time; a descriptor opened
 only to fsync could miss it. SQLite creates the WAL lazily, so while none is
 held a commit keeps its own fsync. The first fsync also syncs the WAL's
 directory entry, and a WAL found at open, as a crashed process leaves it, is
-synced once before the first effect. Every effect outside the process waits for
-`make_durable()`: each HTTP request of the client (`AsyncClient.send`, which
+synced once before the first effect; the open fails if that WAL cannot be held
+open, since nothing else would sync it. Every effect outside the process waits
+for `make_durable()`: each HTTP request of the client (`AsyncClient.send`, which
 carries `/sync`, crypto requests, `/messages`, joins and leaves),
 `export_keys()`, transient callbacks after a capture, `next_batch()`,
 `dispatch()`, `wait_for_work()`, `wait_for_room_ready()` and the position check
-of `change_membership()`. A failed fsync raises `OSError` to its waiters,
-closes the store without another fsync and poisons the session, since no later
-fsync may certify those commits. `close()` joins the worker before it closes
-the descriptor, the database and the lease, syncs what is left (a reader can
-keep SQLite's final checkpoint from doing so) and raises a failed final fsync
-only after releasing everything; `DurableSync.close()` first awaits that sync
-off the loop. Acknowledgements, the completion committed with one, and crypto
+of `change_membership()`. Each raises `LocalProtocolError` instead if the
+session started closing, or for a request if the HTTP session closed, during
+the wait. A failed fsync raises `OSError` to its waiters, closes the store
+without another fsync and poisons the session, since no later fsync may certify
+those commits. `close()` joins the worker before it closes the descriptor, the
+database and the lease, syncs what is left (a reader can keep SQLite's final
+checkpoint from doing so) and raises a failed fsync, its own or the joined
+worker's, only after releasing everything; the worker's still reaches its
+waiters and poisons the session as well. `DurableSync.close()` first awaits
+that sync off the loop. Acknowledgements, the completion committed with one,
+and crypto
 and membership commits stay FULL and are durable when their call returns. Until
 an fsync, tasks in the process can read room and crypto state, `cursor` and
 `progress_generation` that a power loss would roll back; the server sends that

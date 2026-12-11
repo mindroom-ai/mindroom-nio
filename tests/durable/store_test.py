@@ -634,7 +634,7 @@ async def test_make_durable_returns_only_when_nothing_is_left_to_sync(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("waiter", ["awaited", "cancelled"])
+@pytest.mark.parametrize("waiter", ["awaited", "cancelled", "closed"])
 async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
     tmp_path, monkeypatch, waiter
 ):
@@ -653,6 +653,15 @@ async def test_a_failed_wal_fsync_closes_the_store_and_reports_it(
         async with asyncio.timeout(5):
             while not failures:
                 await asyncio.sleep(0.001)
+    elif waiter == "closed":
+        release.set()
+        # close() joins the worker before the loop settles its fsync, and
+        # reports the failure without taking it from the waiter.
+        with pytest.raises(OSError, match="lost write"):
+            store.close()
+        assert store._lease.fd < 0 and not failures
+        with pytest.raises(OSError, match="lost write"):
+            await sync
     else:
         release.set()
         with pytest.raises(OSError, match="lost write"):
@@ -767,3 +776,33 @@ async def test_a_reopened_store_syncs_an_inherited_wal_before_its_first_effect(
     with closing(open_store(tmp_path / "store")) as clean:
         # A clean close left no WAL, so nothing is owed.
         assert clean._wal.commits == 0
+
+
+def test_an_inherited_wal_that_cannot_be_held_open_fails_the_open(
+    tmp_path, monkeypatch
+):
+    killed = open_store(tmp_path / "killed")
+    commit_unsynced(killed, (message(),))
+    shutil.copytree(tmp_path / "killed", tmp_path / "store")
+    killed.close()
+    os_open = os.open
+
+    def exhausted(path, *args, **kwargs):
+        if str(path).endswith("-wal"):
+            raise OSError(errno.EMFILE, "too many open files")
+        return os_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as descriptors:
+        descriptors.setattr(os, "open", exhausted)
+        # Nothing else would sync the commits a killed process left behind.
+        with pytest.raises(OSError, match="too many open files"):
+            open_store(tmp_path / "store")
+        # A WAL of the store's own only keeps each commit's fsync.
+        with closing(open_store(tmp_path / "fresh")) as fresh:
+            with fresh.transaction(sync_later=True):
+                assert synchronous(fresh) == 2
+                fresh.publish(())
+            assert not fresh._wal.ready and fresh._wal.commits == 0
+    with closing(open_store(tmp_path / "store")) as store:
+        # The failed open released the lease and lost nothing.
+        assert store.next_batch() is not None

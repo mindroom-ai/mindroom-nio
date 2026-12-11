@@ -712,7 +712,8 @@ class DurableStore:
         """Release the database and its lease.
 
         Sync the ``sync_later`` commits ``make_durable()`` has not, and raise
-        the OSError of that fsync once everything is released.
+        the OSError of that fsync, or of one still in flight, once everything
+        is released.
         """
         if self._closed:
             return

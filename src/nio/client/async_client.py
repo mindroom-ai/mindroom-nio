@@ -987,7 +987,9 @@ class AsyncClient(Client):
         """
         # A request may depend on what durable sync has committed.
         await self._make_durable()
-        if self.client_session is None:
+        # close() may have run during that wait, and may still be closing it.
+        session = self.client_session
+        if session is None or session.closed:
             raise LocalProtocolError("client was closed before the request was sent")
 
         request_headers = dict(headers) if headers is not None else {}
@@ -999,7 +1001,7 @@ class AsyncClient(Client):
         )
         request_ssl = self.ssl if self.ssl is not None else True
 
-        return await self.client_session.request(
+        return await session.request(
             method,
             self.homeserver + path,
             data=data,
@@ -3033,11 +3035,11 @@ class AsyncClient(Client):
     async def _make_durable(self) -> None:
         """Wait until durable sync's commits survive power loss.
 
-        The client can be closed or disposed during the wait.
+        The client can be closed during the wait. Raise ``LocalProtocolError``
+        if the durable session is closing or closed, before or after it.
         """
         if self._durable_session is not None:
-            await self._durable_session._store.make_durable()
-            self._assert_not_disposed()
+            await self._durable_session._make_durable()
 
     async def close(self):
         """Close the underlying HTTP session."""

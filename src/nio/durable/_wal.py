@@ -196,12 +196,14 @@ class WalSyncer:
         self._flush: asyncio.Future[None] | None = None
         self._fd: int | None = None
         self._entry_synced = False
-        # A crashed process may have left commits in its WAL unsynced.
-        self._inherited = os.path.exists(self._path)
-        # A failed fsync that neither a flush() waiter nor close() has reported.
+        # The kernel may report a lost write only once, so after a failed
+        # fsync no later one may certify these commits.
         self._error: OSError | None = None
-        # Commits that skipped their fsync, and how many a finished fsync covers.
-        self.commits = self.synced = 0
+        # Commits that skipped their fsync, and how many a finished fsync
+        # covers. A crashed process may have left some in its WAL, which is
+        # synced once before the first effect.
+        self.commits = int(os.path.exists(self._path))
+        self.synced = 0
 
     @property
     def ready(self) -> bool:
@@ -211,10 +213,16 @@ class WalSyncer:
     def open(self) -> None:
         """Hold the WAL open once SQLite, which creates it lazily, has."""
         if self._fd is None and not self._closing:
-            with suppress(OSError):
+            try:
                 self._fd = os.open(self._path, os.O_RDONLY)
-                # Sync an inherited WAL once before the first effect.
-                self.commits += int(self._inherited)
+            except FileNotFoundError:
+                # SQLite has yet to create it, having discarded any it found.
+                self.commits = 0
+            except OSError:
+                # Commits keep their own fsync meanwhile, but only an fsync
+                # here covers an inherited WAL.
+                if self.synced < self.commits:
+                    raise
 
     def flush(self) -> asyncio.Future[None]:
         """Return the fsync in flight, starting one for every commit so far."""
@@ -239,12 +247,14 @@ class WalSyncer:
     def _run(
         self, loop: asyncio.AbstractEventLoop, flush: asyncio.Future[None], commits: int
     ) -> None:
+        error = None
         with self._lock:
             if not self._closing and self._thread is threading.current_thread():
                 self._fsync(commits)
+                error = self._error
         # Without a running loop nothing waits, and close() reports a failure.
         with suppress(RuntimeError):
-            loop.call_soon_threadsafe(self._settle, flush)
+            loop.call_soon_threadsafe(self._settle, flush, error)
 
     def _fsync(self, commits: int) -> None:
         assert self._fd is not None
@@ -268,24 +278,23 @@ class WalSyncer:
         else:
             self.synced = commits
 
-    def _settle(self, flush: asyncio.Future[None]) -> None:
+    def _settle(self, flush: asyncio.Future[None], error: OSError | None) -> None:
         if self._flush is flush:
             self._flush = None
-        error, self._error = self._error, None
         if error is None:
             # Waiters check again: a commit may have followed, or close().
             flush.set_result(None)
             return
+        # A close() that joined the worker first raised this to its own caller.
         flush.set_exception(error)
-        # The kernel may report a lost write only once, so no later fsync may
-        # certify these commits.
         self.close(sync=False)
         self._on_failure()
 
     def close(self, *, sync: bool = True) -> None:
-        """Join the worker, fsync what it left unsynced, and close the descriptor.
+        """Join the worker and close the descriptor.
 
-        Raise the OSError of a fsync that no flush() waiter was told about.
+        With ``sync``, fsync what the worker left unsynced, and raise the
+        OSError of that fsync or of the worker's.
         """
         forked = self._pid != os.getpid()
         if not forked:
@@ -313,6 +322,5 @@ class WalSyncer:
         finally:
             os.close(self._fd)
             self._fd = None
-        error, self._error = self._error, None
-        if error is not None:
-            raise error
+        if sync and self._error is not None:
+            raise self._error
