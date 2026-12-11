@@ -8,7 +8,6 @@ import shutil
 import sqlite3
 import stat
 import threading
-import time
 import weakref
 from contextlib import closing
 from pathlib import Path
@@ -754,23 +753,28 @@ async def test_close_joins_a_cancelled_wal_fsync_before_releasing_the_lease(
     store = open_store(tmp_path)
     commit_unsynced(store)
     started = threading.Event()
-    lease_held, workers = [], []
+    wal_closing = threading.Event()
+    lease_held = threading.Event()
+    workers = []
     fsync = os.fsync
+    wal_close = store._wal.close
+
+    def signal_close(*args, **kwargs):
+        wal_closing.set()
+        return wal_close(*args, **kwargs)
 
     def hold(fd):
         workers.append(threading.current_thread())
         if not started.is_set():
             started.set()
-            deadline = time.monotonic() + 5
-            while not store._wal._closing and time.monotonic() < deadline:
-                time.sleep(0.001)
+            assert wal_closing.wait(5)
             # close() is joining this worker: the lease still covers its WAL.
-            try:
-                open_store(tmp_path).close()
-            except LocalProtocolError as error:
-                lease_held.append("lease" in str(error))
+            with pytest.raises(LocalProtocolError, match="lease"):
+                open_store(tmp_path)
+            lease_held.set()
         fsync(fd)
 
+    monkeypatch.setattr(store._wal, "close", signal_close)
     monkeypatch.setattr(os, "fsync", hold)
     sync = asyncio.create_task(store.make_durable())
     assert await asyncio.to_thread(started.wait, 5)
@@ -779,7 +783,7 @@ async def test_close_joins_a_cancelled_wal_fsync_before_releasing_the_lease(
     worker = store._wal._thread
     assert worker is not None and worker.is_alive()
     store.close()
-    assert lease_held == [True] and not worker.is_alive()
+    assert lease_held.is_set() and not worker.is_alive()
     seen = len(workers)
     with closing(open_store(tmp_path)) as reopened:
         # The old store's settled fsync reaches the loop only now.

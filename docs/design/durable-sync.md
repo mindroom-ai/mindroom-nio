@@ -374,7 +374,8 @@ response (capture with preparation, each recovery page including its page-size
 retry, and completion in `run()`) commit with `sync_later`: `synchronous=NORMAL`
 for that one commit, which writes the WAL and survives a process crash at once.
 `DurableStore.make_durable()` then fsyncs the WAL on a store-owned worker
-thread, one fsync for every such commit since the last, and returns only when
+thread, one fsync covering all such commits since the last through the
+generation captured when that fsync was scheduled. The call returns only when
 nothing is left to sync. The store holds one read-only descriptor on the WAL
 from before the first such commit until close, because the kernel reports a
 failed writeback once to each descriptor open at the time; a descriptor opened
@@ -406,9 +407,11 @@ that sync off the loop, before it joins the runner it cancelled, so that it
 raises a failure the runner no longer waits for. The runner waits for the
 fsync itself before each `/sync` poll, since poisoning cancels a poll before
 it could raise the failure. Acknowledgements, the completion committed with
-one, and crypto
-and membership commits stay FULL and are durable when their call returns. Until
-an fsync, tasks in the process can read room and crypto state, `cursor` and
+one, and crypto and membership commits stay FULL and are durable when their
+call returns. The exception is an acknowledgement of the only queued batch
+when it is empty and no transaction is open: `_deferred_ack` leaves its
+deletion to the next commit (which may be `sync_later`) or to `close()`.
+Until an fsync, tasks in the process can read room and crypto state, `cursor` and
 `progress_generation` that a power loss would roll back; the server sends that
 interval again after a restart. The first write after a WAL restart still
 fsyncs the WAL header on the loop.
