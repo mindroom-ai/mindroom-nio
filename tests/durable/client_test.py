@@ -13,6 +13,7 @@ from uuid import UUID
 
 import pytest
 from aiohttp import ClientSession
+from peewee import OperationalError
 
 from nio import (
     AsyncClient,
@@ -667,6 +668,34 @@ async def test_work_is_reported_only_after_its_wal_fsync(tmp_path, monkeypatch, 
         monkeypatch.undo()
         assert await session.close() is None  # A waiter already saw any failure.
         await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_refuses_an_open_transaction_without_stopping_the_session(tmp_path):
+    session = open_session(tmp_path)
+    store = session._store
+    # Give the runner a batch to wait on so it does not poll the server.
+    with store.transaction():
+        store.publish(())
+    runner = asyncio.create_task(session.run())
+    try:
+        await asyncio.sleep(0)
+        assert session._running is runner
+        with store.database.atomic():
+            with pytest.raises(OperationalError, match="transaction is open"):
+                await session.close()
+            assert session.closing is False and session.closed is False
+            assert not session.client.disposed
+            assert session._running is runner and not runner.cancelling()
+            assert not store.database.is_closed() and store._lease.fd >= 0
+
+        await session.close()
+        assert session.closed and session.client.disposed and runner.cancelled()
+        assert store.database.is_closed() and store._lease.fd < 0
+        await open_session(tmp_path).close()
+    finally:
+        await session.close()
+        store.close()
 
 
 @pytest.mark.asyncio

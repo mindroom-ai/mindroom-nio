@@ -892,6 +892,7 @@ class DurableSync:
         """
         if self._closing:
             return
+        self._store._assert_closable()
         self._closing = True
         running = self._running
         if running is asyncio.current_task():
@@ -915,9 +916,12 @@ class DurableSync:
                 try:
                     self._store.close()
                 finally:
-                    self.client._dispose()
-                    self._closed = True
-                    self._changed.set()
+                    if self._store._closed:
+                        self.client._dispose()
+                        self._closed = True
+                        self._changed.set()
+                    else:
+                        self._closing = False
 
 
 def open_durable_sync(

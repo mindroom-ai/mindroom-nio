@@ -711,6 +711,14 @@ class DurableStore:
             "UPDATE NioDurableMeta SET acked_sequence=? WHERE id=1", (sequence,)
         )
 
+    def _assert_closable(self) -> None:
+        if not self._closed and self.database.in_transaction():
+            # As Peewee refuses, but before anything is released: the lease
+            # has to outlive the connection, and close() can be called again.
+            raise OperationalError(
+                "Attempting to close database while transaction is open."
+            )
+
     def close(self) -> None:
         """Release the database and its lease.
 
@@ -724,12 +732,7 @@ class DurableStore:
                 self._wal.error_reported = True
                 raise self._wal.error
             return
-        if self.database.in_transaction():
-            # As Peewee refuses, but before anything is released: the lease
-            # has to outlive the connection, and close() can be called again.
-            raise OperationalError(
-                "Attempting to close database while transaction is open."
-            )
+        self._assert_closable()
         try:
             # Stop maintenance before flushing a deferred ack or releasing the lease.
             self._checkpointer.close()

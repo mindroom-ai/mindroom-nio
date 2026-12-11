@@ -336,11 +336,12 @@ unmerged prototype formats are unsupported. Normal schema version, identity,
 foreign-key, and decoded-data validation remain. Import without `fcntl` works;
 using ownership without supported locking fails clearly.
 
-Durable SQLite uses WAL with `synchronous=FULL`. Measured batch preparation,
-delivery and acknowledgement for 200 encrypted events took 52.9 ms with NORMAL
-and 61.5 ms with FULL; 1,000 took 270.4 ms and 280.9 ms. That small cost buys
-SQLite's commit synchronization rather than an application protocol. According
-to [SQLite's synchronous documentation](https://sqlite.org/pragma.html#pragma_synchronous),
+Durable SQLite uses WAL with `synchronous=FULL` by default; the sync loop's
+hot-path commits defer their WAL fsync off the event loop as described below.
+Measured batch preparation, delivery and acknowledgement for 200 encrypted
+events took 52.9 ms with NORMAL and 61.5 ms with FULL; 1,000 took 270.4 ms and
+280.9 ms. According to
+[SQLite's synchronous documentation](https://sqlite.org/pragma.html#pragma_synchronous),
 WAL/FULL preserves committed transactions across power loss when the filesystem
 and storage honor synchronization. Process-kill tests verify crash atomicity;
 they do not simulate hardware failure. Application handoff requires its journal
