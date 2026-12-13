@@ -424,6 +424,56 @@ async def test_group_ciphertext_survives_cancel_and_restart(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_blacklist_during_group_chunk_commit_discards_the_unsent_request(
+    tmp_path, monkeypatch
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    store = session._store
+    with store.transaction():
+        publish_account(nio_client.olm)
+        _, device = queue_dummy(nio_client.olm)
+        nio_client.olm.outgoing_to_device_messages.clear()
+        nio_client.verify_device(device)
+        session._crypto.capture()
+    room = MatrixRoom(ROOM, USER, encrypted=True)
+    room.add_member(USER, None, None)
+    room.members_synced = True
+    nio_client.rooms[ROOM] = room
+    requests = []
+
+    async def request(method, path, body=None):
+        requests.append(path)
+        return b"{}"
+
+    monkeypatch.setattr(session._transport, "request", request)
+    started, release, _ = held_commit(monkeypatch, store)
+    sharing = asyncio.create_task(nio_client.share_group_session(ROOM))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        pending = session._crypto._pending()
+        assert pending and device.id in json.loads(pending[0].body)["messages"][USER]
+        release.set()
+        assert nio_client.blacklist_device(device)
+        assert ROOM not in nio_client.olm.outbound_group_sessions
+        with pytest.raises(RoomRecipientsChangedError):
+            await sharing
+        assert not requests and session._crypto._pending() is None
+        await session._outbound._finish_pending()
+        assert not requests and not session.poisoned
+    finally:
+        release.set()
+        await asyncio.gather(sharing, return_exceptions=True)
+        await session.close()
+        await nio_client.close()
+    reopened = open_session(tmp_path)
+    try:
+        assert reopened._crypto._pending() is None
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
 async def test_invalidation_during_group_http_prevents_completion(tmp_path):
     nio_client = client()
     replacement = None

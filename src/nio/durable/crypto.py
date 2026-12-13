@@ -416,6 +416,21 @@ class CryptoMaintenance:
             "to_device", Api.to_device("", event_type, content, request_id), request_id
         )
 
+    def discard_unsent_group_share(self, request: CryptoRequest) -> None:
+        self.store._require_transaction()
+        if request.kind != "to_device" or self._pending() != (request, None):
+            raise LocalProtocolError(
+                "group share does not match pending crypto request"
+            )
+        self._clear_pending()
+
+    def _clear_pending(self) -> None:
+        self.store.database.execute_sql(
+            "DELETE FROM NioDurableCrypto WHERE kind='request'"
+        )
+        self._pending_request = self._fingerprint = None
+        self._pending_loaded = True
+
     def apply(
         self, request: CryptoRequest, body: dict[str, Any]
     ) -> tuple[Response, list[ToDeviceEvent]]:
@@ -451,11 +466,7 @@ class CryptoMaintenance:
             )
             self.olm.users_for_key_query.update(dirty | missing)
         observations = self.olm.collect_key_requests()
-        self.store.database.execute_sql(
-            "DELETE FROM NioDurableCrypto WHERE kind='request'"
-        )
-        self._pending_request = self._fingerprint = None
-        self._pending_loaded = True
+        self._clear_pending()
         self.capture()
         return response, observations
 

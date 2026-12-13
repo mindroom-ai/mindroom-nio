@@ -251,10 +251,12 @@ and group-share methods use this same pending-request owner. They never bypass
 the durable crypto transaction. Group sharing still uses nio's normal recipient
 selection and encryption generator; each generated chunk is retained before its
 HTTP send. A concurrent room departure or device change may invalidate an
-outbound group session, so an earlier response cannot mark a replacement session
-shared. A process restart may create a new outbound group session; already
-retained ciphertext is retried unchanged. Public interactive approval or
-cancellation commits its decision and generated sends before returning.
+outbound group session. If invalidation is detected after the retention commit
+but before the first HTTP attempt, the unsent chunk is discarded. An earlier
+response cannot mark a replacement session shared. A process restart may create
+a new outbound group session; retained ciphertext is retried unchanged. Public
+interactive approval or cancellation commits its decision and generated sends
+before returning.
 
 An attached client's `joined_members()` returns the current server response
 without replacing the historical room projection used for recovery. Outgoing
@@ -405,6 +407,8 @@ the connection (including the final checkpoint) on the writer. The file lease
 is released only after both maintenance threads have stopped. Close refuses
 an active transaction body, but not a pending commit. Cancellation is deferred
 until teardown finishes, even if loop shutdown cancels the teardown task itself.
+If the submitting loop has already exited, a later close waits for the writer
+directly and settles the commit without notifying the old loop.
 
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a

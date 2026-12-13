@@ -658,6 +658,82 @@ async def test_cancelled_commit_failure_rolls_back_and_is_reported_on_close(
         assert reopened.next_batch() is None
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_aclose_settles_commit_after_submitting_loop_exits(
+    tmp_path, monkeypatch, failed
+):
+    store = open_store(tmp_path)
+    connection = store.database.connection()
+    error = sqlite3.OperationalError("disk I/O error") if failed else None
+    started, release, _ = held_commit(monkeypatch, store, error)
+
+    async def submit():
+        task = asyncio.create_task(publish(store, (message(),)))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    async def close_from_new_loop():
+        task = asyncio.create_task(store.aclose())
+        await asyncio.sleep(0)
+        assert not task.done() and store._lease.fd >= 0
+        release.set()
+        if error is None:
+            await task
+        else:
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                await task
+            assert failure.value is error
+
+    try:
+        asyncio.run(submit())
+        asyncio.run(close_from_new_loop())
+    finally:
+        release.set()
+        store.close()
+    assert store._lease.fd < 0
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        connection.execute("SELECT 1")
+    with closing(open_store(tmp_path)) as reopened:
+        assert (reopened.next_batch() is None) is failed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_native_close_failure_keeps_connection_and_lease_for_retry(
+    tmp_path, monkeypatch, asynchronous
+):
+    class FailingClose(sqlite3.Connection):
+        def close(self):
+            if fail:
+                raise sqlite3.OperationalError("close failed")
+            super().close()
+
+    fail = True
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sqlite3, "connect", lambda *a, **kw: connect(*a, **kw, factory=FailingClose)
+        )
+        store = open_store(tmp_path)
+    connection = store.database.connection()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="close failed"):
+            if asynchronous:
+                await store.aclose()
+            else:
+                store.close()
+        assert store.database.connection() is connection
+        with pytest.raises(LocalProtocolError, match="lease"):
+            open_store(tmp_path)
+    finally:
+        fail = False
+        await store.aclose()
+    with closing(open_store(tmp_path)):
+        pass
+
+
 @pytest.mark.asyncio
 async def test_sync_orm_and_ack_settle_commit_without_loop_callback(
     tmp_path, monkeypatch

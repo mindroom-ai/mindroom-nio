@@ -52,7 +52,7 @@ def _start_close(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
     return asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True)
 
 
-async def _drain_close(work: asyncio.Future[None]) -> None:
+async def _drain_close(work: asyncio.Future[Any]) -> None:
     """Keep waiting through cancellation so loop shutdown cannot strand a lease."""
     cancelled = None
     while not work.done():
@@ -141,9 +141,9 @@ class _Database(SqliteDatabase):
         return wrote
 
     def rollback(self) -> Any:
-        if self.revoked and self._store._commit_error is not None:
-            # Peewee 4 can pop before commit and ask for rollback after the
-            # writer already rolled back and the failed store was closed.
+        if self._store._commit_error is not None:
+            # The writer has handled a failed commit. Peewee's subsequent
+            # rollback must not reopen or access the failed connection.
             return
         conn = self.connection()
         try:
@@ -155,15 +155,30 @@ class _Database(SqliteDatabase):
     def _close(self, conn: sqlite3.Connection) -> None:
         self._store._writer.submit(conn, None).wait()
 
+    def close(self) -> bool:
+        if self.in_transaction():
+            raise OperationalError(
+                "Attempting to close database while transaction is open."
+            )
+        if self.is_closed():
+            return False
+        # Keep Peewee's connection state if native close failed, so teardown
+        # can retry and the lease still covers the live connection.
+        self._close(self._state.conn)  # type: ignore[attr-defined]
+        self._state.reset()  # type: ignore[attr-defined]
+        return True
+
     async def _aclose(self) -> None:
         if not self.is_closed():
-            job = self._store._writer.submit(self.connection(), None, _WriteJob.resolve)
+            job = self._store._writer.submit(
+                self._state.conn, None, _WriteJob.resolve  # type: ignore[attr-defined]
+            )
             assert job.future is not None
             try:
                 await _drain_close(job.future)
             finally:
-                # Only the native connection is shared with the writer.
-                self._state.reset()  # type: ignore[attr-defined]  # Peewee connection state
+                if job.done.is_set() and job.error is None:
+                    self._state.reset()  # type: ignore[attr-defined]
 
 
 @dataclass(slots=True)
@@ -412,7 +427,12 @@ class DurableStore:
                 DeviceTrustState.replace(device=row, state=state).execute()
 
     def _assert_open(self) -> None:
-        if self._closed or self.database.revoked or self._pid != os.getpid():
+        if (
+            self._closed
+            or self.database.revoked
+            or self._commit_error is not None
+            or self._pid != os.getpid()
+        ):
             raise LocalProtocolError(
                 "durable store is closed or belongs to another process"
             )
@@ -629,9 +649,11 @@ class DurableStore:
             )
 
     async def _await_commit(self, job: _WriteJob) -> None:
-        assert job.future is not None
         try:
-            await asyncio.shield(job.future)
+            await asyncio.shield(job.completion())
+            self._settle_commit(job)  # Needed if the submitting loop exited.
+            if job.error is not None:
+                raise job.error
         except BaseException as error:
             if error is self._commit_error:
                 self._commit_error_reported = True
@@ -935,12 +957,10 @@ class DurableStore:
         self._invalidate_caches()
 
     def _close_connection_sync(self) -> None:
-        try:
-            if self._pid == os.getpid():
-                self.database.close()
-        finally:
-            self._writer.stop()
-            self._finish_close()
+        if self._pid == os.getpid():
+            self.database.close()
+        self._writer.stop()
+        self._finish_close()
 
     def _report_commit_error(self) -> None:
         if self._commit_error is not None and not self._commit_error_reported:
@@ -985,7 +1005,7 @@ class DurableStore:
     async def _aclose(self) -> None:
         cancelled: asyncio.CancelledError | None = None
 
-        async def drain(work: asyncio.Future[None]) -> None:
+        async def drain(work: asyncio.Future[Any]) -> None:
             nonlocal cancelled
             try:
                 await _drain_close(work)
@@ -994,10 +1014,10 @@ class DurableStore:
 
         async def settle_commit() -> None:
             if (job := self._committing) is not None:
-                assert job.future is not None
                 # Leave reporting to the explicit close caller, not this task.
                 with suppress(Exception):
-                    await drain(job.future)
+                    await drain(job.completion())
+                    self._settle_commit(job)
 
         await settle_commit()
         if not self._closed:
@@ -1018,8 +1038,9 @@ class DurableStore:
                     try:
                         await self.database._aclose()
                     finally:
-                        await drain(loop.run_in_executor(None, self._writer.stop))
-                        self._finish_close()
+                        if self.database.is_closed():
+                            await drain(loop.run_in_executor(None, self._writer.stop))
+                            self._finish_close()
         if cancelled is not None:
             raise cancelled
 

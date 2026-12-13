@@ -318,6 +318,25 @@ class OutboundCrypto:
                     room_id, users, ignore_unverified_devices
                 )
                 group = None
+
+                def check_recipients() -> None:
+                    if (
+                        self.client.rooms.get(room_id) is not room
+                        or not room.encrypted
+                        or (
+                            not room.members_synced
+                            and self.member_cache.get(room_id) is not users
+                        )
+                        or (room.members_synced and users != list(room.users))
+                        or (
+                            group is not None
+                            and olm.outbound_group_sessions.get(room_id) is not group
+                        )
+                    ):
+                        raise RoomRecipientsChangedError(
+                            "room membership changed while sharing"
+                        )
+
                 while True:
                     trust_error = None
                     advancing = False
@@ -328,22 +347,7 @@ class OutboundCrypto:
                         ),
                     ):
                         self.session._assert_active()
-                        if (
-                            self.client.rooms.get(room_id) is not room
-                            or (
-                                not room.members_synced
-                                and self.member_cache.get(room_id) is not users
-                            )
-                            or (room.members_synced and users != list(room.users))
-                            or (
-                                group is not None
-                                and olm.outbound_group_sessions.get(room_id)
-                                is not group
-                            )
-                        ):
-                            raise RoomRecipientsChangedError(
-                                "room membership changed while sharing"
-                            )
+                        check_recipients()
                         advancing = True
                         try:
                             chunk = next(chunks, None)
@@ -364,6 +368,15 @@ class OutboundCrypto:
                     if chunk is None:
                         break
                     assert group is not None
+                    # Drain any newer commit before checking, so the HTTP
+                    # transport's own durability barrier cannot suspend again.
+                    await self.session._make_durable()
+                    try:
+                        check_recipients()
+                    except RoomRecipientsChangedError:
+                        async with self.async_transaction():
+                            self.crypto.discard_unsent_group_share(request)
+                        raise
                     await self._send(request)
                     if olm.outbound_group_sessions.get(room_id) is not group:
                         raise RoomRecipientsChangedError(

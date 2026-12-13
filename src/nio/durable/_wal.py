@@ -13,7 +13,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Literal
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -191,8 +191,19 @@ class _WriteJob:
         if self.error is not None:
             raise self.error
 
+    def completion(self) -> asyncio.Future[Any]:
+        assert self.future is not None
+        if self.future.get_loop().is_closed():
+            # A new loop can settle an abandoned commit from the writer event.
+            return asyncio.get_running_loop().run_in_executor(None, self.done.wait)
+        return self.future
+
     def resolve(self) -> None:
-        if self.future is None or self.future.done():
+        if (
+            self.future is None
+            or self.future.done()
+            or self.future.get_loop().is_closed()
+        ):
             return
         if self.error is None:
             self.future.set_result(None)
