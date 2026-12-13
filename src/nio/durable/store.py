@@ -155,11 +155,14 @@ class _Database(SqliteDatabase):
     def _close(self, conn: sqlite3.Connection) -> None:
         self._store._writer.submit(conn, None).wait()
 
-    def close(self) -> bool:
+    def _assert_no_transaction(self) -> None:
         if self.in_transaction():
             raise OperationalError(
                 "Attempting to close database while transaction is open."
             )
+
+    def close(self) -> bool:
+        self._assert_no_transaction()
         if self.is_closed():
             return False
         # Keep Peewee's connection state if native close failed, so teardown
@@ -169,6 +172,7 @@ class _Database(SqliteDatabase):
         return True
 
     async def _aclose(self) -> None:
+        self._assert_no_transaction()
         if not self.is_closed():
             job = self._store._writer.submit(
                 self._state.conn, None, _WriteJob.resolve  # type: ignore[attr-defined]
@@ -651,7 +655,7 @@ class DurableStore:
     async def _await_commit(self, job: _WriteJob) -> None:
         try:
             await asyncio.shield(job.completion())
-            self._settle_commit(job)  # Needed if the submitting loop exited.
+            self._settle_commit(job)  # Needed when the submitting loop is stopped.
             if job.error is not None:
                 raise job.error
         except BaseException as error:
@@ -1014,9 +1018,14 @@ class DurableStore:
 
         async def settle_commit() -> None:
             if (job := self._committing) is not None:
-                # Leave reporting to the explicit close caller, not this task.
-                with suppress(Exception):
+                try:
                     await drain(job.completion())
+                except Exception as error:
+                    # Only the already-settled commit error can be deferred to
+                    # the explicit caller. A broken wait must abort teardown.
+                    if self._committing is not None or error is not job.error:
+                        raise
+                else:
                     self._settle_commit(job)
 
         await settle_commit()

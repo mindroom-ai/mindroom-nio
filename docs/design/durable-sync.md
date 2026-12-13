@@ -407,8 +407,8 @@ the connection (including the final checkpoint) on the writer. The file lease
 is released only after both maintenance threads have stopped. Close refuses
 an active transaction body, but not a pending commit. Cancellation is deferred
 until teardown finishes, even if loop shutdown cancels the teardown task itself.
-If the submitting loop has already exited, a later close waits for the writer
-directly and settles the commit without notifying the old loop.
+If the submitting loop has stopped or closed, a later close waits for the writer
+directly and settles the commit without waiting for the old loop to resume.
 
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a

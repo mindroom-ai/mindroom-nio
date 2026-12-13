@@ -193,10 +193,14 @@ class _WriteJob:
 
     def completion(self) -> asyncio.Future[Any]:
         assert self.future is not None
-        if self.future.get_loop().is_closed():
-            # A new loop can settle an abandoned commit from the writer event.
-            return asyncio.get_running_loop().run_in_executor(None, self.done.wait)
-        return self.future
+        loop = asyncio.get_running_loop()
+        owner = self.future.get_loop()
+        if owner is loop:
+            return self.future
+        if owner.is_running():
+            raise RuntimeError("SQLite commit belongs to another running event loop")
+        # Settle from the writer event if the submitting loop is not running.
+        return loop.run_in_executor(None, self.done.wait)
 
     def resolve(self) -> None:
         if (
@@ -205,7 +209,11 @@ class _WriteJob:
             or self.future.get_loop().is_closed()
         ):
             return
-        if self.error is None:
+        if not self.future.get_loop().is_running():
+            # Settlement and error reporting now belong to the new owner.
+            # Don't strand old waiters or deliver a second error on resumption.
+            self.future.cancel()
+        elif self.error is None:
             self.future.set_result(None)
         else:
             self.future.set_exception(self.error)

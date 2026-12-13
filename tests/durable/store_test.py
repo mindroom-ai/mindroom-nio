@@ -659,8 +659,9 @@ async def test_cancelled_commit_failure_rolls_back_and_is_reported_on_close(
 
 
 @pytest.mark.parametrize("failed", [False, True])
-def test_aclose_settles_commit_after_submitting_loop_exits(
-    tmp_path, monkeypatch, failed
+@pytest.mark.parametrize("loop_state", ["closed", "stopped"])
+def test_aclose_settles_commit_after_submitting_loop_stops(
+    tmp_path, monkeypatch, failed, loop_state
 ):
     store = open_store(tmp_path)
     connection = store.database.connection()
@@ -687,8 +688,19 @@ def test_aclose_settles_commit_after_submitting_loop_exits(
             assert failure.value is error
 
     try:
-        asyncio.run(submit())
-        asyncio.run(close_from_new_loop())
+        with asyncio.Runner() as runner:
+            loop_errors = []
+            runner.get_loop().set_exception_handler(
+                lambda _, context: loop_errors.append(context)
+            )
+            runner.run(submit())
+            if loop_state == "stopped":
+                asyncio.run(close_from_new_loop())
+                assert store._committing is None
+                runner.run(asyncio.sleep(0))  # Run the original settlement callback.
+                assert not loop_errors
+        if loop_state == "closed":
+            asyncio.run(close_from_new_loop())
     finally:
         release.set()
         store.close()
@@ -697,6 +709,29 @@ def test_aclose_settles_commit_after_submitting_loop_exits(
         connection.execute("SELECT 1")
     with closing(open_store(tmp_path)) as reopened:
         assert (reopened.next_batch() is None) is failed
+
+
+@pytest.mark.asyncio
+async def test_aclose_keeps_lease_when_waiting_for_commit_fails(tmp_path, monkeypatch):
+    store = open_store(tmp_path)
+    started, release, _ = held_commit(monkeypatch, store)
+    writing = asyncio.create_task(publish(store))
+
+    def fail_wait(job):
+        raise RuntimeError("cannot wait for commit")
+
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        with monkeypatch.context() as patch:
+            patch.setattr(_WriteJob, "completion", fail_wait)
+            with pytest.raises(RuntimeError, match="cannot wait for commit"):
+                await store.aclose()
+        assert store._committing is not None
+        assert not store.database.is_closed() and store._lease.fd >= 0
+    finally:
+        release.set()
+        await writing
+        await store.aclose()
 
 
 @pytest.mark.asyncio
