@@ -548,7 +548,8 @@ class DurableStore:
             except BaseException:
                 # A failed rollback or disposal must not hide the submission error.
                 logger.warning(
-                    "Could not discard durable transaction after submission failed"
+                    "Could not discard durable transaction after submission failed",
+                    exc_info=True,
                 )
             raise
         self._committing = job
@@ -580,7 +581,9 @@ class DurableStore:
                 try:
                     self.on_commit()
                 except Exception:
-                    logger.warning("Could not notify durable commit observers")
+                    logger.warning(
+                        "Could not notify durable commit observers", exc_info=True
+                    )
         job.resolve()
 
     def _record_commit_error(self, error: BaseException, *, reported: bool) -> None:
@@ -596,12 +599,17 @@ class DurableStore:
             self._checkpointer.close()
             self._close_connection_sync()
         except Exception:
-            logger.warning("Could not close durable store after SQLite commit failure")
+            logger.warning(
+                "Could not close durable store after SQLite commit failure",
+                exc_info=True,
+            )
         if self.on_failure is not None:
             try:
                 self.on_failure()
             except Exception:
-                logger.warning("Could not notify durable commit failure observer")
+                logger.warning(
+                    "Could not notify durable commit failure observer", exc_info=True
+                )
 
     def _settle_pending_commit_sync(self) -> _WriteJob | None:
         if (job := self._committing) is not None:

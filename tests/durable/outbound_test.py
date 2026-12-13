@@ -247,7 +247,15 @@ async def test_close_during_queued_to_device_sends(tmp_path, monkeypatch):
             with pytest.raises(LocalProtocolError, match="closed before the request"):
                 await asyncio.wait_for(sending, 5)
             # gather() raises for the first failure without waiting for its sibling.
-            await asyncio.wait_for(asyncio.gather(*children, return_exceptions=True), 5)
+            results = await asyncio.wait_for(
+                asyncio.gather(*children, return_exceptions=True), 5
+            )
+            assert len(results) == 2
+            assert all(
+                isinstance(result, LocalProtocolError)
+                and "closed before the request" in str(result)
+                for result in results
+            )
             assert not requests
             assert nio_client.client_session is None
             pending, _ = session._crypto._load_pending()

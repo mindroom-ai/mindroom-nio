@@ -765,6 +765,8 @@ class DurableSync:
                 await self._make_durable()
                 if not self._local_position_matches(intent):
                     return False
+                self.client._assert_http_binding(http_binding)
+                http_binding = self.client._http_binding()
                 async with self._store.async_transaction(phase="local_membership"):
                     if self._read_local_intent() is not None:
                         raise LocalProtocolError(
@@ -944,6 +946,7 @@ class DurableSync:
                 raise RuntimeError("Durable sync runner belongs to another event loop")
             self._store._assert_closable()
             self._closing = True
+            self._changed.set()
             run_done = None if called_by_runner else self._run_done
             if running is not None and not called_by_runner:
                 running.cancel()

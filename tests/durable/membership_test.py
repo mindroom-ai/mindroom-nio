@@ -153,8 +153,9 @@ async def test_close_during_local_membership_retention_commit(tmp_path, monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["durable", "http"])
 async def test_local_membership_refuses_close_after_waiting_for_lock(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, close
 ):
     session = open_session(tmp_path)
     waited = asyncio.Event()
@@ -178,9 +179,14 @@ async def test_local_membership_refuses_close_after_waiting_for_lock(
                 )
             )
             await asyncio.wait_for(waited.wait(), 5)
-            # Model close draining its runner before closing the store.
-            session._closing = True
-        with pytest.raises(LocalProtocolError, match="durable sync session is closed"):
+            if close == "http":
+                await session.client.close()
+                error = "closed before the request"
+            else:
+                # Model close draining its runner before closing the store.
+                session._closing = True
+                error = "durable sync session is closed"
+        with pytest.raises(LocalProtocolError, match=error):
             await asyncio.wait_for(task, 5)
         assert session._read_local_intent() is None
         assert not session.poisoned
