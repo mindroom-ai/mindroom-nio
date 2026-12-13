@@ -258,6 +258,10 @@ a new outbound group session; retained ciphertext is retried unchanged. Public
 interactive approval or cancellation commits its decision and generated sends
 before returning.
 
+For a pinned `encrypted_to_device()` send, discard a retained request known to
+be unsent if its recipient becomes invalid. Once HTTP has started (or the
+attempt status is unknown after restart), retry the exact retained ciphertext.
+
 An attached client's `joined_members()` returns the current server response
 without replacing the historical room projection used for recovery. Outgoing
 encryption keeps only a disposable recipient list, invalidated by observed

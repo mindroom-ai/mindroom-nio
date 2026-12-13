@@ -154,7 +154,7 @@ class DurableSync:
     def _poison(self) -> None:
         self._poisoned = True
         self.client._dispose()
-        self._outbound._unsent_check = None
+        self._outbound.clear_unsent_check()
         try:
             # Commit failures own their cleanup and error reporting.
             if (
@@ -964,10 +964,10 @@ class DurableSync:
                 outbound = self._outbound
                 while (
                     not (self._store._closed or self.poisoned)
-                    and (check := outbound._unsent_check) is not None
+                    and outbound.has_unsent_check()
                 ):
                     try:
-                        await outbound._revalidate_unsent(check[0], closing=True)
+                        await outbound.revalidate_unsent_on_close()
                         break
                     except asyncio.CancelledError as error:
                         # Loop shutdown can cancel the teardown task itself.
@@ -977,7 +977,7 @@ class DurableSync:
                     await self._store.aclose()
                 finally:
                     if self._store._closed:
-                        self._outbound._unsent_check = None
+                        self._outbound.clear_unsent_check()
                         self.client._dispose()
                         self._closed = True
                         self._changed.set()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import weakref
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
@@ -56,6 +57,7 @@ class CryptoMaintenance:
             raise LocalProtocolError("durable crypto requires an Olm account")
         self.olm = client.olm
         self._messages: list[tuple[str, ToDeviceMessage]] = []
+        self._discarded_messages: dict[int, weakref.ref[ToDeviceMessage]] = {}
         self._pending_cache: (
             tuple[tuple[CryptoRequest, str | None] | None, str | None] | None
         ) = None
@@ -367,6 +369,10 @@ class CryptoMaintenance:
         self.store._require_transaction()
         return self._retain_request("claim", Api.keys_claim("", users))
 
+    def is_discarded_message(self, message: ToDeviceMessage) -> bool:
+        ref = self._discarded_messages.get(id(message))
+        return ref is not None and ref() is message
+
     def enqueue_message(
         self,
         message: ToDeviceMessage,
@@ -375,6 +381,8 @@ class CryptoMaintenance:
         encrypted_fingerprint: str | None = None,
     ) -> CryptoRequest:
         self.store._require_transaction()
+        if self.is_discarded_message(message):
+            raise LocalProtocolError("to-device message was discarded before sending")
         retained = next(
             (key for key, previous in self._messages if previous is message), None
         )
@@ -421,6 +429,14 @@ class CryptoMaintenance:
                 (message for key, message in self._messages if key == message_id),
                 None,
             )
+            if message is not None:
+                # A caller may already have snapshotted this queued message.
+                msg_id = id(message)
+
+                def forget(_: weakref.ref[ToDeviceMessage]) -> None:
+                    self._discarded_messages.pop(msg_id, None)
+
+                self._discarded_messages[msg_id] = weakref.ref(message, forget)
             self.olm.outgoing_to_device_messages[:] = [
                 queued
                 for queued in self.olm.outgoing_to_device_messages
@@ -460,14 +476,12 @@ class CryptoMaintenance:
             response = KeysClaimResponse.from_dict(body)
         if isinstance(response, ErrorResponse):
             return response, []
+        # An older query response must not consume newer sync invalidations.
+        dirty = set(self.olm.users_for_key_query)
         self.client._handle_olm_response(response)
-        if (
-            isinstance(response, KeysQueryResponse)
-            and response.queried_users is not None
-        ):
-            self.olm.users_for_key_query.update(
-                response.queried_users - response.device_keys.keys()
-            )
+        if isinstance(response, KeysQueryResponse):
+            missing = (response.queried_users or set()) - response.device_keys.keys()
+            self.olm.users_for_key_query.update(dirty | missing)
         observations = self.olm.collect_key_requests()
         self._clear_pending()
         self.capture()

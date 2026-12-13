@@ -13,8 +13,8 @@ from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
-from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
@@ -47,6 +47,10 @@ from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_re
 logger = logging.getLogger(__name__)
 
 _SLOW_COMMIT_SECONDS = 0.1
+
+
+class _LocalIntentState(Enum):
+    UNLOADED = auto()
 
 
 class _Database(SqliteDatabase):
@@ -255,7 +259,9 @@ class DurableStore:
         self._checkpointer = WalCheckpointer(self.path, enabled=offloop_checkpoint)
         self._room_metadata: dict[str, str] | None = None
         self._transaction_depth = 0
-        self._local_intent: dict[str, Any] | None | EllipsisType = ...
+        self._local_intent: dict[str, Any] | None | _LocalIntentState = (
+            _LocalIntentState.UNLOADED
+        )
         self._loop_state: _LoopState | None = None
         # An acknowledged empty batch whose deletion the next commit writes.
         self._deferred_ack: int | None = None
@@ -466,7 +472,7 @@ class DurableStore:
             self._state()
         if self._room_metadata is None:
             self.load_room_metadata()
-        if self._local_intent is ...:
+        if self._local_intent is _LocalIntentState.UNLOADED:
             self.read_local_intent()
         if self._warm_crypto_cache is not None:
             self._warm_crypto_cache()
@@ -474,7 +480,7 @@ class DurableStore:
     def _invalidate_caches(self) -> None:
         self._room_metadata = None
         self._loop_state = None
-        self._local_intent = ...
+        self._local_intent = _LocalIntentState.UNLOADED
         if self.on_rollback is not None:
             self.on_rollback()
 
@@ -724,7 +730,7 @@ class DurableStore:
 
     def read_local_intent(self) -> dict[str, Any] | None:
         self._assert_open()
-        if self._local_intent is ...:
+        if self._local_intent is _LocalIntentState.UNLOADED:
             row = self.database.execute_sql(
                 "SELECT body FROM NioDurableCrypto WHERE kind='membership' AND key='current'"
             ).fetchone()

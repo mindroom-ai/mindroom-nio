@@ -85,6 +85,16 @@ class OutboundCrypto:
             http_binding.check(self.client)
             yield http_binding
 
+    def has_unsent_check(self) -> bool:
+        return self._unsent_check is not None
+
+    def clear_unsent_check(self) -> None:
+        self._unsent_check = None
+
+    async def revalidate_unsent_on_close(self) -> None:
+        if check := self._unsent_check:
+            await self._revalidate_unsent(check[0], closing=True)
+
     async def _revalidate_unsent(
         self, request: CryptoRequest, *, reraise: bool = False, closing: bool = False
     ) -> bool:
@@ -93,6 +103,9 @@ class OutboundCrypto:
             return True
         # Drain newer commits so transport need not suspend again before HTTP.
         await (self.store.make_durable() if closing else self.session._make_durable())
+        if self._unsent_check is not check:
+            pending = self.crypto._pending()
+            return pending is not None and pending[0] == request
         try:
             check[1]()
         except LocalProtocolError:
@@ -181,13 +194,21 @@ class OutboundCrypto:
     ) -> ToDeviceResponse:
         async with self._locked() as http_binding:
             await self.session._make_durable()
+            if self.crypto.is_discarded_message(message):
+                raise LocalProtocolError(
+                    "to-device message was discarded before sending"
+                )
             if pending := self.crypto._pending():
                 request, message_id = pending
                 matches = request.request_id == tx_id or any(
                     key == message_id and previous is message
                     for key, previous in self.crypto._messages
                 )
-                if matches and await self._revalidate_unsent(request):
+                if matches:
+                    if not await self._revalidate_unsent(request, reraise=True):
+                        raise LocalProtocolError(
+                            "to-device message was discarded before sending"
+                        )
                     response = await self._send(request, http_binding=http_binding)
                     assert isinstance(response, ToDeviceResponse)
                     return response

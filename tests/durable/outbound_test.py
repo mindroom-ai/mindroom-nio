@@ -572,13 +572,11 @@ async def test_close_during_room_send_group_share_retention_commit(
             await nio_client.close()
 
 
-async def cancel_before_http(task, session, resume):
+async def cancel_before_http(task):
     assert not task.done()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    if resume != "close":
-        await getattr(session._outbound, resume)()
 
 
 @pytest.mark.asyncio
@@ -613,7 +611,9 @@ async def test_blacklist_during_group_chunk_commit_discards_the_unsent_request(
             assert not requests and session._crypto._pending() is None
             await session._outbound._finish_pending()
         else:
-            await cancel_before_http(sharing, session, resume)
+            await cancel_before_http(sharing)
+            if resume != "close":
+                await getattr(session._outbound, resume)()
         if resume != "close":
             assert session._crypto._pending() is None
         assert not requests and not session.poisoned
@@ -633,7 +633,9 @@ async def test_blacklist_during_group_chunk_commit_discards_the_unsent_request(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resume", [None, "maintain", "_finish_pending", "close"])
+@pytest.mark.parametrize(
+    "resume", [None, "maintain", "_finish_pending", "close", "public_send", "snapshot"]
+)
 async def test_blacklist_during_pinned_send_commit_discards_the_unsent_request(
     tmp_path, monkeypatch, peer, resume
 ):
@@ -668,7 +670,32 @@ async def test_blacklist_during_pinned_send_commit_discards_the_unsent_request(
                     ):
                         await asyncio.wait_for(sending, 5)
                 else:
-                    await cancel_before_http(sending, session, resume)
+                    await cancel_before_http(sending)
+                    if resume == "public_send":
+                        with pytest.raises(
+                            LocalProtocolError, match="unavailable or blocked"
+                        ):
+                            await nio_client.send_to_device_messages()
+                    elif resume == "snapshot":
+                        # Queue maintenance first, then a send holding its own
+                        # reference to the still-queued ciphertext.
+                        async with session._crypto_lock:
+                            maintaining = asyncio.create_task(
+                                session._outbound.maintain()
+                            )
+                            await asyncio.sleep(0)
+                            (message,) = nio_client.outgoing_to_device_messages
+                            stale_send = asyncio.create_task(
+                                nio_client.to_device(message)
+                            )
+                            await asyncio.sleep(0)
+                        await maintaining
+                        with pytest.raises(
+                            LocalProtocolError, match="discarded before sending"
+                        ):
+                            await stale_send
+                    elif resume != "close":
+                        await getattr(session._outbound, resume)()
                 assert not requests and not session.poisoned
                 if resume != "close":
                     assert session._crypto._pending() is None
@@ -938,6 +965,53 @@ async def test_cached_only_recipient_revocation_invalidates_group(tmp_path, revo
         finally:
             await session.close()
             await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_sync_device_change_during_query_stays_dirty_after_reopen(
+    tmp_path, monkeypatch, peer
+):
+    _, keys = peer
+
+    async def query(request):
+        assert (await request.json())["device_keys"] == {PEER: []}
+        assert PEER not in nio_client.olm.users_for_key_query
+        await session._accept_response(
+            json.dumps(
+                {
+                    "next_batch": "changed",
+                    "device_lists": {"changed": [PEER], "left": []},
+                }
+            ).encode()
+        )
+        assert PEER in nio_client.olm.users_for_key_query
+        return web.json_response(query_body(keys))
+
+    async with homeserver(None, query=query) as (url, _):
+        async with transport_client(tmp_path, url, True) as (nio_client, session):
+            olm = nio_client.olm
+            with session._store.transaction():
+                nio_client._handle_olm_response(
+                    KeysQueryResponse.from_dict(query_body(keys))
+                )
+                olm.users_for_key_query.add(PEER)
+                session._crypto.capture()
+
+            handle_query = olm._handle_key_query
+
+            def consume_queried_users(response):
+                handle_query(response)
+                # Olm currently leaves dirty users alone for scoped queries.
+                # Exercise the durable owner's guarantee even if Olm clears them.
+                olm.users_for_key_query.difference_update(response.device_keys)
+
+            monkeypatch.setattr(olm, "_handle_key_query", consume_queried_users)
+            response = await nio_client.keys_query()
+            assert PEER in response.device_keys
+            assert olm.users_for_key_query == {PEER}
+
+        async with transport_client(tmp_path, url, True) as (nio_client, _):
+            assert nio_client.olm.users_for_key_query == {PEER}
 
 
 @pytest.mark.asyncio

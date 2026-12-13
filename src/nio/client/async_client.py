@@ -1786,9 +1786,11 @@ class AsyncClient(Client):
         key when needed. A pin authorizes this send without changing global
         device trust. Invalid/unavailable identities raise LocalProtocolError.
 
-        With DurableSync, encryption and retained HTTP work commit atomically;
-        cancellation/restart retries the exact ciphertext. Ordinary clients
-        retain pending ciphertext only in memory, without crash durability.
+        With DurableSync, encryption and retained HTTP work commit atomically.
+        If the recipient becomes invalid while the request is known to be unsent,
+        it is discarded. Once HTTP has started (or the attempt status is unknown
+        after restart), retries resend the exact retained ciphertext. Ordinary
+        clients retain pending ciphertext only in memory, without crash durability.
         Durable transport failures raise the durable transport exception;
         ordinary send failures return ToDeviceError or raise a transport error.
 
