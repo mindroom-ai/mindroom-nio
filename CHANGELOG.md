@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.11
+
+- Move `DurableStore` SQLite `COMMIT`, WAL-mode initialization, and native `conn.close()` onto a persistent per-store off-loop `_SqliteWriter` thread while preserving `PRAGMA synchronous=FULL`, `PRAGMA cache_spill=OFF`, and single-threaded Peewee/Olm/sync execution on the asyncio event loop (#123):
+  - Replace Step 2a's `WalSyncer` with `_SqliteWriter` and add `async def DurableStore.aclose()` (used by `DurableSync.close()`), achieving zero steady-state on-loop `fsync`/`fdatasync` while retaining the version-gated 4 MiB WAL checkpoint threshold and `journal_size_limit`.
+  - Start `_SqliteWriter` before `database.connect()` so `FileLease` ownership stays fail-closed across startup failures, cancellation, and teardown, and track standalone and durable commits cleanly across interruptions.
+  - Preserve concurrent `device_lists.changed` invalidations during in-flight `/keys/query`, enforce `_HttpBinding` across queued outbound/membership sends without eagerly creating an `aiohttp.ClientSession`, and revalidate or discard invalidated unsent encrypted to-device requests before the first HTTP attempt.
+
 ## 1.4.10
 
 - Move `DurableStore` hot-path SQLite WAL `fsync` off the asyncio event loop while preserving `PRAGMA synchronous=FULL` as the default and zero `await` inside `DurableStore.transaction()` (#121):

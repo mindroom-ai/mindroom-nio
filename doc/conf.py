@@ -28,7 +28,7 @@ author = "Damir Jelić, Paarth Shah"
 # The short X.Y version
 version = "1.4"
 # The full version, including alpha/beta/rc tags
-release = "1.4.10"
+release = "1.4.11"
 
 
 # -- General configuration ---------------------------------------------------
