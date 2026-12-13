@@ -1077,6 +1077,6 @@ class DurableStore:
             try:
                 await _drain_close(task)
             finally:
-                if self._close_task is task:
+                if self._close_task is task and task.done():
                     self._close_task = None
         self._report_commit_error()

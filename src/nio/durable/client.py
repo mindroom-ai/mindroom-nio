@@ -919,9 +919,15 @@ class DurableSync:
             if self._closed:
                 self._store._report_commit_error()
                 return
+            running = self._running
+            if (
+                running is not None
+                and not running.done()
+                and running.get_loop() is not asyncio.get_running_loop()
+            ):
+                raise RuntimeError("Durable sync runner belongs to another event loop")
             self._store._assert_closable()
             self._closing = True
-            running = self._running
             if running is asyncio.current_task():
                 running = None
             if running is not None:
@@ -934,7 +940,7 @@ class DurableSync:
         try:
             await _drain_close(task)
         finally:
-            if self._close_task is task:
+            if self._close_task is task and task.done():
                 self._close_task = None
 
     async def _close(self, running: asyncio.Task[None] | None) -> None:

@@ -742,6 +742,73 @@ async def test_close_refuses_an_open_transaction_without_stopping_the_session(tm
         store.close()
 
 
+async def _assert_foreign_close_rejected(close):
+    attempt = asyncio.create_task(close())
+    # Close drains through cancellation, so bound the wait without cancelling it.
+    # The owning Runner exits first so a timed-out attempt can then unwind.
+    done, _ = await asyncio.wait((attempt,), timeout=0.2)
+    assert done, "close hung on a foreign event loop"
+    with pytest.raises(RuntimeError, match="another event loop"):
+        attempt.result()
+
+
+def test_foreign_loop_close_leaves_paused_runner_active(tmp_path):
+    session = open_session(tmp_path)
+    store = session._store
+    with store.transaction():
+        store.publish(())  # Keep run() waiting for an ack, not polling the server.
+
+    async def start_run():
+        running = asyncio.create_task(session.run())
+        await asyncio.sleep(0)
+        return running
+
+    try:
+        with asyncio.Runner() as foreign, asyncio.Runner() as owning:
+            running = owning.run(start_run())
+            assert session._running is running
+            foreign.run(_assert_foreign_close_rejected(session.close))
+            assert not session.closing and not session.client.disposed
+            assert not running.done() and not running.cancelling()
+            owning.run(session.close())
+        assert running.cancelled() and session.closed and session.client.disposed
+        assert store.database.is_closed() and store._lease.fd < 0
+    finally:
+        asyncio.run(session.close())
+
+
+@pytest.mark.parametrize("owner", ["store", "session"])
+def test_foreign_loop_close_preserves_in_flight_close(tmp_path, owner):
+    session = open_session(tmp_path)
+    store = session._store
+    target, close = (
+        (store, store.aclose) if owner == "store" else (session, session.close)
+    )
+
+    async def start_close():
+        caller = asyncio.create_task(close())
+        await asyncio.sleep(0)
+        return caller
+
+    async def finish_close():
+        await caller
+
+    try:
+        with asyncio.Runner() as foreign, asyncio.Runner() as owning:
+            caller = owning.run(start_close())
+            task = target._close_task
+            assert task is not None and not task.done()
+            foreign.run(_assert_foreign_close_rejected(close))
+            assert target._close_task is task and not task.done()
+            owning.run(finish_close())
+        assert target._close_task is None
+        assert store.database.is_closed() and store._lease.fd < 0
+        if owner == "session":
+            assert session.closed and session.client.disposed
+    finally:
+        asyncio.run(session.close())
+
+
 @pytest.mark.asyncio
 async def test_close_reports_a_failed_commit_after_all_waiters_cancel(
     tmp_path, monkeypatch

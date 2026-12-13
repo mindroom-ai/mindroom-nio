@@ -41,6 +41,8 @@ def _start_close(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
 
 async def _drain_close(work: asyncio.Future[Any]) -> None:
     """Keep waiting through cancellation so loop shutdown cannot strand a lease."""
+    if not work.done() and work.get_loop() is not asyncio.get_running_loop():
+        raise RuntimeError("Close work belongs to another event loop")
     cancelled = None
     while not work.done():
         try:
