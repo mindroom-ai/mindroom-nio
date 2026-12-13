@@ -413,13 +413,25 @@ class CryptoMaintenance:
             "to_device", Api.to_device("", event_type, content, request_id), request_id
         )
 
-    def discard_unsent_group_share(self, request: CryptoRequest) -> None:
+    def discard_unsent_to_device(self, request: CryptoRequest) -> None:
         self.store._require_transaction()
-        if request.kind != "to_device" or self._pending() != (request, None):
+        pending = self._pending()
+        if request.kind != "to_device" or pending is None or pending[0] != request:
             raise LocalProtocolError(
-                "group share does not match pending crypto request"
+                "discarded to-device request does not match pending crypto request"
             )
         self._clear_pending()
+        if (message_id := pending[1]) is not None:
+            message = next(
+                (message for key, message in self._messages if key == message_id),
+                None,
+            )
+            self.olm.outgoing_to_device_messages[:] = [
+                queued
+                for queued in self.olm.outgoing_to_device_messages
+                if queued is not message
+            ]
+            self.capture()
 
     def _clear_pending(self) -> None:
         self.store.database.execute_sql(

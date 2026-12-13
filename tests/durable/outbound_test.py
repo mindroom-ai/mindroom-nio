@@ -21,11 +21,13 @@ from nio.exceptions import (
     OlmUnverifiedDeviceError,
     RoomRecipientsChangedError,
 )
-from nio.responses import JoinedMembersError
+from nio.responses import JoinedMembersError, KeysQueryResponse
 from nio.rooms import MatrixRoom
 
 from .client_test import ROOM, USER, client, open_session
 from .crypto_test import missing_event, publish_account, queue_dummy, room_key_request
+from .pinned_transport_test import PEER, notice, query_body, saved_session, seed_session
+from .pinned_transport_test import peer as peer
 from .runner_test import drain_sync, homeserver
 from .store_test import held_commit
 
@@ -615,6 +617,68 @@ async def test_blacklist_during_group_chunk_commit_discards_the_unsent_request(
         assert reopened._crypto._pending() is None
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_blacklist_during_pinned_send_commit_discards_the_unsent_request(
+    tmp_path, monkeypatch, peer
+):
+    peer_olm, keys = peer
+
+    async def query(_):
+        return KeysQueryResponse.from_dict(query_body(keys))
+
+    async def send(_):
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        await seed_session(nio_client, session, keys)
+        with session._store.transaction():
+            publish_account(nio_client.olm)
+        device = nio_client.olm.device_store[PEER]["OTHER"]
+        before = saved_session(session)
+        monkeypatch.setattr(session._outbound, "_keys_query", query)
+        started, release, _ = held_commit(monkeypatch, session._store)
+        sending = asyncio.create_task(
+            nio_client.encrypted_to_device(
+                notice(), recipient_ed25519=peer_olm.account.identity_keys["ed25519"]
+            )
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            # The synchronous trust change waits for the writer without yielding
+            # to the send task, so the blacklist takes effect before it resumes.
+            release.set()
+            assert nio_client.blacklist_device(device)
+            with pytest.raises(LocalProtocolError, match="unavailable or blocked"):
+                await asyncio.wait_for(sending, 5)
+            assert not requests and not session.poisoned
+            assert session._crypto._pending() is None
+            assert not nio_client.outgoing_to_device_messages
+            committed = saved_session(session)
+            assert committed != before
+        finally:
+            release.set()
+            await asyncio.gather(sending, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+        nio_client = client()
+        nio_client.homeserver = url
+        reopened = open_session(tmp_path, nio_client)
+        try:
+            assert reopened._crypto._pending() is None
+            assert not nio_client.outgoing_to_device_messages
+            assert saved_session(reopened) == committed
+            await reopened._outbound._finish_pending()
+            await reopened._outbound.maintain()
+            assert not requests and not reopened.poisoned
+        finally:
+            await reopened.close()
+            await nio_client.close()
 
 
 @pytest.mark.asyncio

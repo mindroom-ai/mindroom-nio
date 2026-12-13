@@ -742,6 +742,42 @@ async def test_close_refuses_an_open_transaction_without_stopping_the_session(tm
         store.close()
 
 
+@pytest.mark.asyncio
+async def test_external_close_drains_run_without_waiting_for_wrapper_cleanup(tmp_path):
+    session = open_session(tmp_path)
+    await publish(session._store)
+    cleanup = None
+
+    async def run_and_close():
+        nonlocal cleanup
+        try:
+            await session.run()
+        finally:
+            cleanup = asyncio.gather(session.close(), session.client.close())
+            # A second cancellation can unwind the wrapper if close deadlocks.
+            await asyncio.shield(cleanup)
+
+    runner = asyncio.create_task(run_and_close())
+    await asyncio.sleep(0)
+    closing = asyncio.create_task(session.close())
+    try:
+        done, _ = await asyncio.wait((closing,), timeout=2)
+        assert done, "close waited for its own completion through wrapper cleanup"
+        await closing
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(runner, 5)
+        assert session.closed and session.client.disposed
+        assert session._store._lease.fd < 0
+        await open_session(tmp_path).close()
+    finally:
+        if not closing.done():
+            runner.cancel()
+        await asyncio.gather(runner, closing, return_exceptions=True)
+        if cleanup is not None:
+            await cleanup
+        await session.close()
+
+
 async def _assert_foreign_close_rejected(close):
     attempt = asyncio.create_task(close())
     # Close drains through cancellation, so bound the wait without cancelling it.

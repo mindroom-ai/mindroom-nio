@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
@@ -92,9 +91,9 @@ class DurableSync:
         self._closing = False
         self._closed = False
         self._close_task: asyncio.Task[None] | None = None
-        self._closing_runner: asyncio.Task[None] | None = None
         self._poisoned = False
         self._running: asyncio.Task[None] | None = None
+        self._run_done: asyncio.Future[None] | None = None
         self._poll: asyncio.Task[bytes] | None = None
         self._quiescing = False
         self._crypto_lock = asyncio.Lock()
@@ -493,7 +492,9 @@ class DurableSync:
             raise LocalProtocolError("durable sync runner is already active")
         running = asyncio.current_task()
         assert running is not None
+        run_done = running.get_loop().create_future()
         self._running = running
+        self._run_done = run_done
         # Polls use timeout 0 until this run accepts a response, so a started
         # or restarted client is ready without waiting out a quiet long poll.
         accepted = False
@@ -624,6 +625,9 @@ class DurableSync:
                 accepted = True
         finally:
             self._running = None
+            self._run_done = None
+            if not run_done.done():
+                run_done.set_result(None)
             self._changed.set()
 
     async def update_sliding_subscriptions(
@@ -924,11 +928,14 @@ class DurableSync:
         lease are released. Caller cancellation is propagated after teardown
         finishes.
         """
+        running = self._running
+        called_by_runner = running is not None and running is asyncio.current_task()
+        if called_by_runner and self._close_task is not None:
+            return  # A callback in run() cannot wait for run() to exit.
         if self._close_task is None:
             if self._closed:
                 self._store._report_commit_error()
                 return
-            running = self._running
             if (
                 running is not None
                 and not running.done()
@@ -937,14 +944,10 @@ class DurableSync:
                 raise RuntimeError("Durable sync runner belongs to another event loop")
             self._store._assert_closable()
             self._closing = True
-            if running is asyncio.current_task():
-                running = None
-            if running is not None:
+            run_done = None if called_by_runner else self._run_done
+            if running is not None and not called_by_runner:
                 running.cancel()
-            self._closing_runner = running
-            self._close_task = _start_close(self._close(running))
-        elif asyncio.current_task() is self._closing_runner:
-            return  # A runner's cancellation cleanup must not wait for itself.
+            self._close_task = _start_close(self._close(run_done))
         task = self._close_task
         try:
             await _drain_close(task)
@@ -952,16 +955,15 @@ class DurableSync:
             if self._close_task is task and task.done():
                 self._close_task = None
 
-    async def _close(self, running: asyncio.Task[None] | None) -> None:
+    async def _close(self, run_done: asyncio.Future[None] | None) -> None:
         try:
-            if running is not None:
-                with suppress(asyncio.CancelledError):
-                    await _drain_close(running)
+            if run_done is not None:
+                # The caller's task may itself close the session after run().
+                await _drain_close(run_done)
         finally:
             try:
                 await self._store.aclose()
             finally:
-                self._closing_runner = None
                 if self._store._closed:
                     self.client._dispose()
                     self._closed = True

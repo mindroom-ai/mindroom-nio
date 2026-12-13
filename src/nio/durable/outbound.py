@@ -199,7 +199,8 @@ class OutboundCrypto:
             ):
                 self.session._assert_active()
                 device = operation.resolve(self.crypto.olm, query)
-                if self.crypto.olm.session_store.get(device.curve25519) is None:
+                curve25519 = device.curve25519
+                if self.crypto.olm.session_store.get(curve25519) is None:
                     raise LocalProtocolError(
                         "encrypted to-device key claim supplied no valid session"
                     )
@@ -210,6 +211,19 @@ class OutboundCrypto:
                     request_id=tx_id,
                     encrypted_fingerprint=operation.fingerprint,
                 )
+            # As with a group share, authorization can change during retention.
+            # Drain newer commits so the transport need not suspend before HTTP.
+            await self.session._make_durable()
+            try:
+                recipient = operation.resolve(self.crypto.olm, query)
+                if recipient is not device or recipient.curve25519 != curve25519:
+                    raise LocalProtocolError(
+                        "encrypted to-device recipient changed before sending"
+                    )
+            except LocalProtocolError:
+                async with self.async_transaction():
+                    self.crypto.discard_unsent_to_device(request)
+                raise
             response = await self._send(request, http_binding=http_binding)
             assert isinstance(response, ToDeviceResponse)
             return response
@@ -419,7 +433,7 @@ class OutboundCrypto:
                         check_recipients()
                     except RoomRecipientsChangedError:
                         async with self.async_transaction():
-                            self.crypto.discard_unsent_group_share(request)
+                            self.crypto.discard_unsent_to_device(request)
                         raise
                     await self._send(request, http_binding=http_binding)
                     if olm.outbound_group_sessions.get(room_id) is not group:
