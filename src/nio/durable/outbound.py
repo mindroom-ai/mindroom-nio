@@ -117,8 +117,9 @@ class OutboundCrypto:
         return None
 
     async def maintain(self) -> None:
+        http_binding = self.client._http_binding()
         async with self.session._crypto_lock:
-            http_binding = self.client._http_binding()
+            http_binding = self._refresh_http_binding(http_binding)
             await self.session._make_durable()
             self.maintenance_due = False
             completed: set[str] = set()
@@ -136,8 +137,9 @@ class OutboundCrypto:
     async def to_device(
         self, message: ToDeviceMessage, tx_id: str | None = None
     ) -> ToDeviceResponse:
+        http_binding = self.client._http_binding()
         async with self.session._crypto_lock:
-            http_binding = self.client._http_binding()
+            http_binding = self._refresh_http_binding(http_binding)
             await self.session._make_durable()
             pending = self.crypto._pending()
             if pending is not None and (
@@ -162,8 +164,9 @@ class OutboundCrypto:
     async def encrypted_to_device(
         self, operation: EncryptedToDevice, tx_id: str | None
     ) -> ToDeviceResponse:
+        http_binding = self.client._http_binding()
         async with self.session._crypto_lock:
-            http_binding = self.client._http_binding()
+            http_binding = self._refresh_http_binding(http_binding)
             await self.session._make_durable()
             pending = self.crypto._pending()
             if pending is not None:
@@ -212,8 +215,9 @@ class OutboundCrypto:
             return response
 
     async def keys_upload(self) -> KeysUploadResponse:
+        http_binding = self.client._http_binding()
         async with self.session._crypto_lock:
-            http_binding = self.client._http_binding()
+            http_binding = self._refresh_http_binding(http_binding)
             response = await self._finish_pending()
             if isinstance(response, KeysUploadResponse):
                 return response
@@ -265,7 +269,9 @@ class OutboundCrypto:
         return response
 
     async def joined_members(self, room_id: str) -> JoinedMembersResponse:
+        http_binding = self.client._http_binding()
         async with self.session._crypto_lock:
+            self.client._assert_http_binding(http_binding)
             return await self._joined_members(room_id)
 
     async def _joined_members(self, room_id: str) -> JoinedMembersResponse:

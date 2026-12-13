@@ -212,6 +212,55 @@ async def test_close_during_to_device_retention_commit(
 
 
 @pytest.mark.asyncio
+async def test_close_during_queued_to_device_sends(tmp_path, monkeypatch):
+    async def send(_):
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        first = ToDeviceMessage("org.example.notice", USER, "OTHER", {"value": 1})
+        second = ToDeviceMessage("org.example.notice", USER, "OTHER", {"value": 2})
+        nio_client.outgoing_to_device_messages.extend((first, second))
+
+        second_started = asyncio.Event()
+        children = []
+        to_device = nio_client.to_device
+
+        async def track_send(message):
+            children.append(asyncio.current_task())
+            if message is second:
+                second_started.set()
+            return await to_device(message)
+
+        monkeypatch.setattr(nio_client, "to_device", track_send)
+        started, release, _ = held_commit(monkeypatch, session._store)
+        sending = asyncio.create_task(nio_client.send_to_device_messages())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await asyncio.wait_for(second_started.wait(), 5)
+            await nio_client.close()
+            release.set()
+            with pytest.raises(LocalProtocolError, match="closed before the request"):
+                await asyncio.wait_for(sending, 5)
+            # gather() raises for the first failure without waiting for its sibling.
+            await asyncio.wait_for(asyncio.gather(*children, return_exceptions=True), 5)
+            assert not requests
+            assert nio_client.client_session is None
+            pending, _ = session._crypto._load_pending()
+            assert pending and json.loads(pending[0].body) == {
+                "messages": {USER: {"OTHER": {"value": 1}}}
+            }
+        finally:
+            release.set()
+            await asyncio.gather(sending, return_exceptions=True)
+            await asyncio.gather(*children, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
 async def test_unverified_group_share_leaves_session_usable(tmp_path):
     sent = []
 

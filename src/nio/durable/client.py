@@ -534,9 +534,12 @@ class DurableSync:
                     and "sequence" not in local
                     and not self._local_lock.locked()
                 ):
+                    http_binding = self.client._http_binding()
                     async with self._local_lock:
                         try:
-                            await self._apply_local_intent(local)
+                            await self._apply_local_intent(
+                                local, http_binding=http_binding
+                            )
                         except HttpError:
                             pass
                     continue
