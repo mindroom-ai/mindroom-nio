@@ -258,6 +258,7 @@ from .base_client import (
 if TYPE_CHECKING:
     from ..store import MatrixStore
 
+_HttpBinding = tuple[int, ClientSession | None]
 _ShareGroupSessionT = ShareGroupSessionError | ShareGroupSessionResponse
 
 _ProfileGetDisplayNameT = ProfileGetDisplayNameResponse | ProfileGetDisplayNameError
@@ -524,6 +525,7 @@ class AsyncClient(Client):
     ):
         self.homeserver = homeserver
         self.client_session: ClientSession | None = None
+        self._http_close_count = 0
 
         self.ssl = ssl
         self.proxy = proxy
@@ -2354,17 +2356,17 @@ class AsyncClient(Client):
         """
         assert self.olm
         retried = False
-        http_session = None
+        http_binding = self._http_binding()
         while True:
             durable = self._durable_session
             if durable is not None:
-                if http_session is not None and self.client_session is not http_session:
-                    raise LocalProtocolError("client was closed before encryption")
+                self._assert_http_binding(http_binding)
                 # Choose between plaintext and encryption as send() starts a
                 # request: with nothing left to sync and the HTTP session
                 # bound. A plaintext request then starts without waiting, so
                 # neither durable sync nor close() can come in between.
-                http_session = await self._http_session()
+                await self._http_session()
+                http_binding = self._http_binding()
             room = self.rooms.get(room_id)
             if room is None:
                 raise LocalProtocolError(f"No such room with id {room_id} found.")
@@ -2393,12 +2395,16 @@ class AsyncClient(Client):
                     else:
                         await self.joined_members(room_id)
                     if self.should_query_keys:
+                        if durable is not None:
+                            self._assert_http_binding(http_binding)
                         await self.keys_query()
 
                 # A share another caller started may end without sharing, for
                 # example when that caller is cancelled, so check again after it.
                 while self.olm.should_share_group_session(room_id):
                     awaited = True
+                    if durable is not None:
+                        self._assert_http_binding(http_binding)
                     try:
                         event = self.sharing_session[room_id]
                         await event.wait()
@@ -2410,8 +2416,7 @@ class AsyncClient(Client):
 
                 if awaited and durable is not None:
                     # Do not reopen HTTP if it was closed during preparation.
-                    if self.client_session is not http_session:
-                        raise LocalProtocolError("client was closed before encryption")
+                    self._assert_http_binding(http_binding)
                     await self._http_session()
                     if not room.encrypted:
                         raise LocalProtocolError(
@@ -3060,6 +3065,17 @@ class AsyncClient(Client):
             ),
         )
 
+    def _http_binding(self) -> _HttpBinding:
+        return self._http_close_count, self.client_session
+
+    def _assert_http_binding(self, binding: _HttpBinding) -> None:
+        closes, session = binding
+        if self._http_close_count != closes or (
+            session is not None
+            and (session.closed or self.client_session is not session)
+        ):
+            raise LocalProtocolError("client was closed before the request was sent")
+
     @client_session
     async def _http_session(self) -> ClientSession:
         """Return the HTTP session once durable sync's commits survive power loss.
@@ -3068,11 +3084,11 @@ class AsyncClient(Client):
         the wait, so that a close() during it fails the request instead of
         leaving it to open another session.
         """
-        session = self.client_session
+        binding = self._http_binding()
+        _, session = binding
         assert session
         await self._make_durable()
-        if session.closed:
-            raise LocalProtocolError("client was closed before the request was sent")
+        self._assert_http_binding(binding)
         return session
 
     async def _make_durable(self) -> None:
@@ -3086,6 +3102,7 @@ class AsyncClient(Client):
 
     async def close(self):
         """Close the underlying HTTP session."""
+        self._http_close_count += 1
         if self.client_session:
             await self.client_session.close()
             self.client_session = None

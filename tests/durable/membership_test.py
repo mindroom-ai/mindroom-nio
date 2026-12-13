@@ -115,6 +115,44 @@ async def test_stale_local_expectation_cannot_send_or_advance_membership(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_close_during_local_membership_retention_commit(tmp_path, monkeypatch):
+    async def send(_):
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        await baseline(session)
+        started, release, _ = held_commit(monkeypatch, session._store)
+        task = asyncio.create_task(
+            session.change_membership(
+                operation_id=OPERATION,
+                room_id=ROOM,
+                previous_membership="join",
+                previous_epoch=0,
+                current_membership="leave",
+            )
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await nio_client.close()
+            release.set()
+            with pytest.raises(LocalProtocolError, match="closed before the request"):
+                await asyncio.wait_for(task, 5)
+            assert not requests
+            assert nio_client.client_session is None
+            intent = session._read_local_intent()
+            assert intent and intent["operation_id"] == str(OPERATION)
+            assert "sequence" not in intent
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
 async def test_local_membership_refuses_close_after_waiting_for_lock(
     tmp_path, monkeypatch
 ):

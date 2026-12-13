@@ -40,7 +40,7 @@ from .store import DurableStore
 from .transport import HttpError, Transport
 
 if TYPE_CHECKING:
-    from ..client.async_client import AsyncClient
+    from ..client.async_client import AsyncClient, _HttpBinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -751,6 +751,7 @@ class DurableSync:
             "previous_epoch": previous_epoch,
             "current_membership": current_membership,
         }
+        http_binding = self.client._http_binding()
         await self.wait_for_membership_idle()
         async with self._local_lock:
             try:
@@ -772,12 +773,16 @@ class DurableSync:
                     self._changed.clear()
                     await self._changed.wait()
                     self._assert_active()
-                return await self._apply_local_intent(intent)
+                return await self._apply_local_intent(intent, http_binding=http_binding)
             finally:
                 self._source_ready.set()
                 self._changed.set()
 
-    async def _apply_local_intent(self, intent: dict[str, Any]) -> bool:
+    async def _apply_local_intent(
+        self, intent: dict[str, Any], *, http_binding: _HttpBinding | None = None
+    ) -> bool:
+        if http_binding is None:
+            http_binding = self.client._http_binding()
         room_id = intent["room_id"]
         target = intent["current_membership"]
         await self._make_durable()
@@ -804,6 +809,7 @@ class DurableSync:
             Api.join("", room_id) if target == "join" else Api.room_leave("", room_id)
         )
         try:
+            self.client._assert_http_binding(http_binding)
             await self._transport.request(method, path, "{}")
         except HttpError:
             async with self._store.async_transaction(phase="local_membership"):
