@@ -35,7 +35,7 @@ from .outbound import OutboundCrypto
 from .projection import encode_member, encode_room, restore_room
 from .recovery import Recovery
 from .sliding import SlidingSource, SlidingSyncConfig
-from .store import DurableStore, _drain_close
+from .store import DurableStore, _drain_close, _start_close
 from .transport import HttpError, Transport
 
 if TYPE_CHECKING:
@@ -919,6 +919,7 @@ class DurableSync:
         """
         if self._close_task is None:
             if self._closed:
+                self._store._report_commit_error()
                 return
             self._store._assert_closable()
             self._closing = True
@@ -928,7 +929,7 @@ class DurableSync:
             if running is not None:
                 running.cancel()
             self._closing_runner = running
-            self._close_task = asyncio.create_task(self._close(running))
+            self._close_task = _start_close(self._close(running))
         elif asyncio.current_task() is self._closing_runner:
             return  # A runner's cancellation cleanup must not wait for itself.
         task = self._close_task
@@ -942,7 +943,7 @@ class DurableSync:
         try:
             if running is not None:
                 with suppress(asyncio.CancelledError):
-                    await running
+                    await _drain_close(running)
         finally:
             try:
                 await self._store.aclose()

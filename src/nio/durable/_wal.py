@@ -204,6 +204,13 @@ class _WriteJob:
 
 _WriterSQL = Literal["COMMIT", "PRAGMA journal_mode=WAL"] | None
 _Settle = Callable[[_WriteJob], None]
+_WriteRequest = tuple[
+    sqlite3.Connection,
+    _WriterSQL,
+    _WriteJob,
+    asyncio.AbstractEventLoop | None,
+    _Settle | None,
+]
 
 
 class _SqliteWriter:
@@ -212,16 +219,7 @@ class _SqliteWriter:
     def __init__(self) -> None:
         self._pid = os.getpid()
         self._thread: threading.Thread | None = None
-        self._jobs: SimpleQueue[
-            tuple[
-                sqlite3.Connection,
-                _WriterSQL,
-                _WriteJob,
-                asyncio.AbstractEventLoop | None,
-                _Settle | None,
-            ]
-            | None
-        ] = SimpleQueue()
+        self._jobs: SimpleQueue[_WriteRequest | None] = SimpleQueue()
 
     def submit(
         self,
@@ -234,19 +232,27 @@ class _SqliteWriter:
         loop = asyncio.get_running_loop() if settle is not None else None
         job = _WriteJob(loop.create_future() if loop is not None else None)
         if self._thread is None:
-            thread = self._thread = threading.Thread(
-                target=self._run, name="nio-sqlite-writer", daemon=True
+            jobs = self._jobs
+            thread = threading.Thread(
+                target=self._run, args=(jobs,), name="nio-sqlite-writer", daemon=True
             )
             try:
                 thread.start()
-            except Exception:
+                self._thread = thread
+            except BaseException:
+                # A native thread may still enter _run after an interrupted
+                # start. Let it exit without touching any replacement jobs.
+                jobs.put(None)
+                self._jobs = SimpleQueue()
                 self._thread = None
+                with suppress(RuntimeError):
+                    thread.join()
                 raise
         self._jobs.put((conn, sql, job, loop, settle))
         return job
 
-    def _run(self) -> None:
-        while (args := self._jobs.get()) is not None:
+    def _run(self, jobs: SimpleQueue[_WriteRequest | None]) -> None:
+        while (args := jobs.get()) is not None:
             self._execute(*args)
             del args  # Don't retain a finished job (or the loop) while idle.
 

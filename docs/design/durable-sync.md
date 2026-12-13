@@ -403,8 +403,8 @@ close reports an error no waiter received. `DurableSync.close()` uses
 maintenance, flushes any deferred acknowledgement best-effort, and closes
 the connection (including the final checkpoint) on the writer. The file lease
 is released only after both maintenance threads have stopped. Close refuses
-an active transaction body, but not a pending commit. Caller cancellation is
-propagated after teardown, so loop shutdown cannot strand the lease.
+an active transaction body, but not a pending commit. Cancellation is deferred
+until teardown finishes, even if loop shutdown cancels the teardown task itself.
 
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a

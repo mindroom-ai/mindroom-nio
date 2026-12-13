@@ -15,6 +15,7 @@ from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable import store as durable_store
+from nio.durable._wal import _SqliteWriter, _WriteJob
 from nio.durable.model import RecordKind, SyncRecord
 from nio.durable.store import DurableStore, _Database
 from nio.exceptions import LocalProtocolError
@@ -525,6 +526,65 @@ def held_commit(monkeypatch, store, error=None):
 async def publish(store, records=()):
     async with store.async_transaction():
         return store.publish(records)
+
+
+@pytest.mark.parametrize("when", ["unstarted", "late", "started"])
+def test_interrupted_writer_start_does_not_strand_initialization(
+    tmp_path, monkeypatch, when
+):
+    start, wait = threading.Thread.start, _WriteJob.wait
+    interrupted = []
+
+    def interrupt_first_writer(thread):
+        if thread.name == "nio-sqlite-writer" and not interrupted:
+            interrupted.append(thread)
+            if when == "started":
+                start(thread)
+            raise KeyboardInterrupt
+        start(thread)
+
+    def bounded_wait(job):
+        assert job.done.wait(2), "no writer accepted the job"
+        wait(job)
+
+    with monkeypatch.context() as startup:
+        startup.setattr(threading.Thread, "start", interrupt_first_writer)
+        startup.setattr(_WriteJob, "wait", bounded_wait)
+        with pytest.raises(KeyboardInterrupt):
+            open_store(tmp_path)
+
+    (worker,) = interrupted
+    with closing(open_store(tmp_path)):
+        if when == "late":
+            start(worker)
+            worker.join(2)
+        assert not worker.is_alive()
+
+
+@pytest.mark.parametrize("startup", [False, True], ids=["save-account", "schema"])
+def test_standalone_commit_failure_preserves_sqlite_error(
+    tmp_path, monkeypatch, startup
+):
+    error = sqlite3.OperationalError("disk I/O error")
+
+    def fail_commit(conn):
+        assert conn.in_transaction
+        raise error
+
+    with monkeypatch.context() as patch:
+        if startup:
+            patch.setattr(_SqliteWriter, "_commit", staticmethod(fail_commit))
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                open_store(tmp_path)
+        else:
+            with closing(open_store(tmp_path)) as store:
+                patch.setattr(store._writer, "_commit", fail_commit)
+                with pytest.raises(sqlite3.OperationalError) as failure:
+                    store.matrix.save_account(OlmAccount())
+                assert store.database.is_closed() and store._lease.fd < 0
+    assert failure.value is error
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.matrix.load_account() is None
 
 
 @pytest.mark.asyncio

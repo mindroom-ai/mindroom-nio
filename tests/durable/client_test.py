@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+import threading
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -696,7 +697,10 @@ async def test_close_reports_a_failed_commit_after_all_waiters_cancel(
 
 
 @pytest.mark.parametrize("owner", ["store", "session"])
-def test_cancelled_close_drains_before_loop_shutdown(tmp_path, monkeypatch, owner):
+@pytest.mark.parametrize("cancel_caller", [False, True], ids=["loop", "caller"])
+def test_cancelled_close_drains_before_loop_shutdown(
+    tmp_path, monkeypatch, owner, cancel_caller
+):
     session = open_session(tmp_path)
     store = session._store
     worker = store._writer._thread
@@ -708,13 +712,14 @@ def test_cancelled_close_drains_before_loop_shutdown(tmp_path, monkeypatch, owne
         close = store.aclose if owner == "store" else session.close
         closing = asyncio.create_task(close())
         await asyncio.sleep(0)
-        closing.cancel()
         loop = asyncio.get_running_loop()
-        loop.call_soon(closing.cancel)
         loop.call_later(0.02, release.set)
-        with pytest.raises(asyncio.CancelledError):
-            await closing
-        # Return immediately, so asyncio.run() cancels any leftover tasks.
+        if cancel_caller:
+            closing.cancel()
+            loop.call_soon(closing.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+        # Otherwise asyncio.run() cancels both the caller and teardown tasks.
 
     try:
         asyncio.run(shutdown())
@@ -726,6 +731,41 @@ def test_cancelled_close_drains_before_loop_shutdown(tmp_path, monkeypatch, owne
     asyncio.run(session.close())
     reopened = open_session(tmp_path)
     asyncio.run(reopened.close())
+
+
+@pytest.mark.parametrize("worker", ["checkpointer", "writer"])
+def test_loop_shutdown_waits_for_worker_and_releases_lease(
+    tmp_path, monkeypatch, worker
+):
+    session = open_session(tmp_path)
+    store = session._store
+    owner, method = (
+        (store._checkpointer, "close")
+        if worker == "checkpointer"
+        else (store._writer, "stop")
+    )
+    stop = getattr(owner, method)
+    stopping, release = threading.Event(), threading.Event()
+
+    def held_stop():
+        stopping.set()
+        assert release.wait(5), "test did not release teardown"
+        stop()
+
+    monkeypatch.setattr(owner, method, held_stop)
+
+    async def shutdown():
+        asyncio.create_task(session.close())
+        assert await asyncio.to_thread(stopping.wait, 5)
+        assert store._lease.fd >= 0
+        asyncio.get_running_loop().call_later(0.02, release.set)
+
+    try:
+        asyncio.run(shutdown())
+    finally:
+        release.set()
+    assert session.closed and store.database.is_closed() and store._lease.fd < 0
+    asyncio.run(open_session(tmp_path).close())
 
 
 @pytest.mark.asyncio

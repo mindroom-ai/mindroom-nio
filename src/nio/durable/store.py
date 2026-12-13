@@ -9,7 +9,7 @@ import os
 import sqlite3
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -44,6 +44,12 @@ from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_re
 logger = logging.getLogger(__name__)
 
 _SLOW_COMMIT_SECONDS = 0.1
+
+
+def _start_close(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    # Start eagerly (also on 3.12–3.13) so asyncio.run() shutdown cannot
+    # cancel a close task before it has entered its cancellation-safe code.
+    return asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True)
 
 
 async def _drain_close(work: asyncio.Future[None]) -> None:
@@ -135,6 +141,10 @@ class _Database(SqliteDatabase):
         return wrote
 
     def rollback(self) -> Any:
+        if self.revoked and self._store._commit_error is not None:
+            # Peewee 4 can pop before commit and ask for rollback after the
+            # writer already rolled back and the failed store was closed.
+            return
         conn = self.connection()
         try:
             return super().rollback()
@@ -973,29 +983,45 @@ class DurableStore:
             self._commit_error_reported = False
 
     async def _aclose(self) -> None:
-        if (job := self._committing) is not None:
-            assert job.future is not None
-            # Leave reporting to the explicit close caller, not this task.
-            with suppress(Exception):
-                await _drain_close(job.future)
-        if self._closed:
-            return
-        loop = asyncio.get_running_loop()
-        await _drain_close(loop.run_in_executor(None, self._checkpointer.close))
-        try:
-            if self._deferred_ack is not None:
-                try:
-                    async with self.async_transaction(phase="close"):
-                        pass
-                except Exception as error:
-                    self._deferred_ack_flush_failed(error)
-        finally:
-            if not self._closed:
-                try:
-                    await self.database._aclose()
-                finally:
-                    await _drain_close(loop.run_in_executor(None, self._writer.stop))
-                    self._finish_close()
+        cancelled: asyncio.CancelledError | None = None
+
+        async def drain(work: asyncio.Future[None]) -> None:
+            nonlocal cancelled
+            try:
+                await _drain_close(work)
+            except asyncio.CancelledError as error:
+                cancelled = error
+
+        async def settle_commit() -> None:
+            if (job := self._committing) is not None:
+                assert job.future is not None
+                # Leave reporting to the explicit close caller, not this task.
+                with suppress(Exception):
+                    await drain(job.future)
+
+        await settle_commit()
+        if not self._closed:
+            loop = asyncio.get_running_loop()
+            await drain(loop.run_in_executor(None, self._checkpointer.close))
+            try:
+                if self._deferred_ack is not None:
+                    try:
+                        async with self.async_transaction(phase="close"):
+                            pass
+                    except asyncio.CancelledError as error:
+                        cancelled = error
+                        await settle_commit()
+                    except Exception as error:
+                        self._deferred_ack_flush_failed(error)
+            finally:
+                if not self._closed:
+                    try:
+                        await self.database._aclose()
+                    finally:
+                        await drain(loop.run_in_executor(None, self._writer.stop))
+                        self._finish_close()
+        if cancelled is not None:
+            raise cancelled
 
     async def aclose(self) -> None:
         """Stop both workers off-loop and release the lease, even if cancelled.
@@ -1010,7 +1036,7 @@ class DurableStore:
             return
         if not self._closed:
             if self._close_task is None:
-                self._close_task = asyncio.create_task(self._aclose())
+                self._close_task = _start_close(self._aclose())
             task = self._close_task
             try:
                 await _drain_close(task)
