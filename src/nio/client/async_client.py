@@ -257,7 +257,6 @@ from .base_client import (
 )
 
 if TYPE_CHECKING:
-    from ..crypto.sessions import OutboundGroupSession
     from ..store import MatrixStore
 
 _ShareGroupSessionT = ShareGroupSessionError | ShareGroupSessionResponse
@@ -2342,26 +2341,14 @@ class AsyncClient(Client):
             # Reactions do not support encryption yet.
             # https://github.com/matrix-org/matrix-doc/pull/1849
             if room.encrypted and message_type != "m.reaction":
-                async with self._room_encryption_transaction(room) as group:
+                async with self._room_encryption_transaction(room):
                     message_type, content = self.encrypt(room_id, message_type, content)
-                if group is not None:
-                    # Another commit may have started before encryption resumed.
-                    # Drain it before checking the exact group used: the first
-                    # send then reaches the HTTP session without suspending.
-                    await self._make_durable()
-                    assert http_session is not None
-                    if http_session.closed or self.client_session is not http_session:
-                        raise LocalProtocolError(
-                            "client was closed before the request was sent"
-                        )
-                    if (
-                        self.rooms.get(room_id) is not room
-                        or not room.encrypted
-                        or self.olm.outbound_group_sessions.get(room_id) is not group
-                    ):
-                        raise RoomRecipientsChangedError(
-                            "room recipients changed before sending"
-                        )
+                if http_session is not None and (
+                    http_session.closed or self.client_session is not http_session
+                ):
+                    raise LocalProtocolError(
+                        "client was closed before the request was sent"
+                    )
 
         return Api.room_send(self.access_token, room_id, message_type, content, tx_id)
 
@@ -2436,10 +2423,10 @@ class AsyncClient(Client):
     @asynccontextmanager
     async def _room_encryption_transaction(
         self, room: MatrixRoom
-    ) -> AsyncGenerator[OutboundGroupSession | None, None]:
+    ) -> AsyncGenerator[None, None]:
         durable = self._durable_session
         if durable is None:
-            yield None
+            yield
             return
         durable._assert_active()
         assert self.olm
@@ -2476,7 +2463,18 @@ class AsyncClient(Client):
                 )
             group = groups[room_id]
             before = (group.message_index, group.message_count)
-            yield group
+            yield
+
+        # Another commit could have started before encryption resumed. Settle
+        # it before checking the exact group used, so neither returning nor
+        # starting the first send needs another wait after this check.
+        await durable._make_durable()
+        if (
+            self.rooms.get(room_id) is not room
+            or not room.encrypted
+            or groups.get(room_id) is not group
+        ):
+            raise RoomRecipientsChangedError("room recipients changed during commit")
 
     @logged_in_async
     @store_loaded
@@ -2509,6 +2507,10 @@ class AsyncClient(Client):
                 and the session still rotates by age and membership changes.
 
         Returns the ``m.megolm.v1.aes-sha2`` content of the encrypted event.
+
+        With durable sync, raises `RoomRecipientsChangedError` instead of
+        returning ciphertext if the room or outbound group changed while
+        encryption committed.
 
         Raises `LocalProtocolError` if the client isn't logged in, encryption
         isn't enabled, the room is unknown or the room isn't encrypted.

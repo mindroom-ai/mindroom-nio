@@ -877,9 +877,19 @@ async def test_room_encryption_runs_on_loop_but_commit_does_not(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["blacklist", "room", "close", "replace"])
-async def test_room_send_rechecks_room_group_and_http_session_after_encrypt_commit(
-    tmp_path, monkeypatch, change
+@pytest.mark.parametrize(
+    ("operation", "change"),
+    [
+        ("room_send", "blacklist"),
+        ("room_send", "room"),
+        ("room_send", "close"),
+        ("room_send", "replace"),
+        ("room_encrypt", "blacklist"),
+        ("room_encrypt", "room"),
+    ],
+)
+async def test_room_encryption_rechecks_room_group_and_send_session_after_commit(
+    tmp_path, monkeypatch, operation, change
 ):
     nio_client = client()
     session = open_session(tmp_path, nio_client)
@@ -904,8 +914,8 @@ async def test_room_send_rechecks_room_group_and_http_session_after_encrypt_comm
 
     monkeypatch.setattr(ClientSession, "request", request)
     started, release, _ = held_commit(monkeypatch, store)
-    sending = asyncio.create_task(
-        nio_client.room_send(ROOM, "m.room.message", {"body": "hello"})
+    encrypting = asyncio.create_task(
+        getattr(nio_client, operation)(ROOM, "m.room.message", {"body": "hello"})
     )
     original = None
     try:
@@ -915,7 +925,7 @@ async def test_room_send_rechecks_room_group_and_http_session_after_encrypt_comm
         if change == "blacklist":
             release.set()
             # The synchronous trust change settles the commit without giving
-            # the send coroutine a chance to resume before invalidation.
+            # encryption a chance to resume before invalidation.
             assert nio_client.blacklist_device(device)
             assert ROOM not in nio_client.olm.outbound_group_sessions
         elif change == "room":
@@ -932,12 +942,12 @@ async def test_room_send_rechecks_room_group_and_http_session_after_encrypt_comm
             else LocalProtocolError
         )
         with pytest.raises(error):
-            await sending
+            await encrypting
         assert nio_client.client_session is current
         assert not attempts and not session.poisoned
     finally:
         release.set()
-        await asyncio.gather(sending, return_exceptions=True)
+        await asyncio.gather(encrypting, return_exceptions=True)
         await session.close()
         await nio_client.close()
         if original is not None:

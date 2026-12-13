@@ -387,12 +387,13 @@ transient callbacks, batch delivery, `dispatch()`, `wait_for_work()`, and
 `wait_for_room_ready()`. The client binds the HTTP session before waiting so
 close cannot cause a pending request to open another session. `room_send()`
 and `room_encrypt()` wait for that barrier before reading the room and use an
-async transaction for encryption. Before sending, `room_send()` checks that the
-original HTTP session is still open and that the room still uses the exact
-outbound group that encrypted the event. Acknowledgements, membership, and crypto
-commits are durable when the call returns. An acknowledgement of the only
-queued batch can still defer its deletion to the next transaction or close
-when the batch is empty and no transaction is open.
+async transaction for encryption. After commit, both check that the room still
+uses the exact outbound group that encrypted the event before sending or
+returning the ciphertext. `room_send()` also checks that the original HTTP
+session is still open. Acknowledgements, membership, and crypto commits are
+durable when the call returns. An acknowledgement of the only queued batch can
+still defer its deletion to the next transaction or close when the batch is
+empty and no transaction is open.
 
 A failed disk sync is reported as SQLite's native `sqlite3.OperationalError`
 by the commit. The writer rolls back if needed, the store closes without
