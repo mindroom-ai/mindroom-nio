@@ -173,6 +173,7 @@ class OutboundCrypto:
             async with self.store.async_transaction(
                 phase="crypto", on_body_error=on_error
             ):
+                self.session._assert_active()
                 device = operation.resolve(self.crypto.olm, query)
                 if self.crypto.olm.session_store.get(device.curve25519) is None:
                     raise LocalProtocolError(

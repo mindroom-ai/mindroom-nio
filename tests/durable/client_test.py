@@ -23,6 +23,7 @@ from nio.durable import DurableSyncConfig, open_durable_sync
 from nio.durable.codec import restore_event
 from nio.durable.model import RecordKind, SyncRecord
 from nio.exceptions import LocalProtocolError
+from nio.rooms import MatrixRoom
 
 from .store_test import held_commit, publish
 
@@ -277,6 +278,86 @@ async def test_preparation_failure_discards_mutated_client_and_keeps_cursor(
     finally:
         await reopened.close()
         await session.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_commit_submission_failure_discards_mutated_client(
+    tmp_path, monkeypatch, asynchronous
+):
+    session = open_session(tmp_path)
+    store = session._store
+    submit = store._writer.submit
+    error = RuntimeError("cannot start writer for commit")
+
+    def fail_submit(conn, sql, settle=None):
+        if sql == "COMMIT":
+            assert conn.in_transaction
+            raise error
+        return submit(conn, sql, settle)
+
+    def mutate():
+        session.client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
+        store.save_room_metadata(ROOM, "{}")
+        store.set_cursor("uncommitted")
+
+    try:
+        monkeypatch.setattr(store._writer, "submit", fail_submit)
+        with pytest.raises(RuntimeError) as failure:
+            if asynchronous:
+                async with store.async_transaction(on_body_error=session._poison):
+                    mutate()
+            else:
+                with store.transaction(on_body_error=session._poison):
+                    mutate()
+        assert failure.value is error
+        assert session.poisoned and session.client.disposed
+        assert not store.database.in_transaction()
+        assert store.database.is_closed() and store._lease.fd < 0
+    finally:
+        await session.close()
+    reopened = open_session(tmp_path)
+    try:
+        assert reopened.cursor is None
+        assert not reopened.client.rooms
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_poison_does_not_flush_deferred_ack_after_body_failure(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    store = session._store
+    batch = await publish(store)
+    await session.ack(batch)
+    assert store._deferred_ack == batch.sequence
+    commits = []
+
+    def fail_commit(conn):
+        commits.append(conn)
+        raise sqlite3.OperationalError("disk I/O error")
+
+    error = ValueError("body failed")
+    try:
+        monkeypatch.setattr(store._writer, "_commit", fail_commit)
+        with pytest.raises(ValueError) as failure:
+            async with store.async_transaction(on_body_error=session._poison):
+                store.set_cursor("uncommitted")
+                raise error
+        assert failure.value is error
+        assert not commits
+        assert session.poisoned and session.client.disposed
+        assert store.database.is_closed() and store._lease.fd < 0
+    finally:
+        await session.close()
+    reopened = open_session(tmp_path)
+    try:
+        assert reopened.cursor is None
+        assert await reopened.next_batch() == batch
+    finally:
+        await reopened.close()
 
 
 @pytest.mark.asyncio

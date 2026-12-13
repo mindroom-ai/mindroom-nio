@@ -24,7 +24,6 @@ import sys
 import warnings
 from asyncio import Event as AsyncioEvent
 from collections.abc import (
-    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -33,7 +32,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
@@ -2305,10 +2304,10 @@ class AsyncClient(Client):
         This method determines the recipients and queries keys as needed
         before sending messages to an encrypted room.
 
-        With durable sync, recipient preparation retries once if invalidated
-        while looking up recipients or sharing keys. If the room or outbound
-        session changes while encryption commits, `RoomRecipientsChangedError`
-        is raised without sending the stale ciphertext.
+        With durable sync, encryption preparation retries once if the room's
+        recipient snapshot or outbound session is invalidated mid-preparation.
+        If invalidated again, it raises `RoomRecipientsChangedError`. The retry
+        does not resend the room event.
 
         Raises `LocalProtocolError` if the client isn't logged in.
         """
@@ -2334,27 +2333,20 @@ class AsyncClient(Client):
         ignore_unverified_devices: bool,
     ) -> tuple[str, str, str]:
         if self.olm:
-            room, http_session = await self._prepare_room_encryption(
+            room = await self._prepare_room_encryption(
                 room_id, ignore_unverified_devices
             )
 
             # Reactions do not support encryption yet.
             # https://github.com/matrix-org/matrix-doc/pull/1849
             if room.encrypted and message_type != "m.reaction":
-                async with self._room_encryption_transaction(room):
-                    message_type, content = self.encrypt(room_id, message_type, content)
-                if http_session is not None and (
-                    http_session.closed or self.client_session is not http_session
-                ):
-                    raise LocalProtocolError(
-                        "client was closed before the request was sent"
-                    )
+                message_type, content = self.encrypt(room_id, message_type, content)
 
         return Api.room_send(self.access_token, room_id, message_type, content, tx_id)
 
     async def _prepare_room_encryption(
         self, room_id: str, ignore_unverified_devices: bool
-    ) -> tuple[MatrixRoom, ClientSession | None]:
+    ) -> MatrixRoom:
         """Make the room's group session ready for encrypting a room event.
 
         In an encrypted room, sync the members, query their keys and share
@@ -2362,15 +2354,16 @@ class AsyncClient(Client):
         """
         assert self.olm
         retried = False
+        http_session = None
         while True:
             durable = self._durable_session
-            http_session = None
             if durable is not None:
+                if http_session is not None and self.client_session is not http_session:
+                    raise LocalProtocolError("client was closed before encryption")
                 # Choose between plaintext and encryption as send() starts a
                 # request: with nothing left to sync and the HTTP session
                 # bound. A plaintext request then starts without waiting, so
-                # neither durable sync nor close() can come in between. An
-                # encrypted send checks this binding again after its commit.
+                # neither durable sync nor close() can come in between.
                 http_session = await self._http_session()
             room = self.rooms.get(room_id)
             if room is None:
@@ -2389,10 +2382,12 @@ class AsyncClient(Client):
             if not room.encrypted:
                 if retried:
                     raise LocalProtocolError(f"Room {room_id} is no longer encrypted")
-                return room, http_session
+                return room
 
             try:
+                awaited = False
                 if not room.members_synced:
+                    awaited = True
                     if durable is not None:
                         await durable._outbound.ensure_members(room_id)
                     else:
@@ -2403,6 +2398,7 @@ class AsyncClient(Client):
                 # A share another caller started may end without sharing, for
                 # example when that caller is cancelled, so check again after it.
                 while self.olm.should_share_group_session(room_id):
+                    awaited = True
                     try:
                         event = self.sharing_session[room_id]
                         await event.wait()
@@ -2412,69 +2408,33 @@ class AsyncClient(Client):
                             ignore_unverified_devices=ignore_unverified_devices,
                         )
 
-                return room, http_session
+                if awaited and durable is not None:
+                    # Do not reopen HTTP if it was closed during preparation.
+                    if self.client_session is not http_session:
+                        raise LocalProtocolError("client was closed before encryption")
+                    await self._http_session()
+                    if not room.encrypted:
+                        raise LocalProtocolError(
+                            f"Room {room_id} is no longer encrypted"
+                        )
+                    if (
+                        self.rooms.get(room_id) is not room
+                        or self.olm.should_share_group_session(room_id)
+                        or (
+                            not room.members_synced
+                            and durable._outbound.member_cache.get(room_id) is None
+                        )
+                    ):
+                        raise RoomRecipientsChangedError(
+                            "room recipients changed before encryption"
+                        )
+                return room
             except RoomRecipientsChangedError:
                 # A single retry handles an intervening sync without spinning
                 # if the room's recipients keep changing.
                 if retried:
                     raise
                 retried = True
-
-    @asynccontextmanager
-    async def _room_encryption_transaction(
-        self, room: MatrixRoom
-    ) -> AsyncGenerator[None, None]:
-        durable = self._durable_session
-        if durable is None:
-            yield
-            return
-        durable._assert_active()
-        assert self.olm
-        groups = self.olm.outbound_group_sessions
-        room_id = room.room_id
-        group = None
-        before = None
-
-        def on_error() -> None:
-            # JSON serialization and other validation can fail before Olm
-            # mutates anything. Rollback only requires disposal if memory
-            # changed (including an uncounted Megolm ratchet advance).
-            if group is not None and (
-                groups.get(room_id) is not group
-                or (group.message_index, group.message_count) != before
-            ):
-                durable._poison()
-
-        async with durable._store.async_transaction(
-            phase="encrypt", on_body_error=on_error
-        ):
-            if not room.encrypted:
-                raise LocalProtocolError(f"Room {room_id} is not encrypted")
-            if (
-                self.rooms.get(room_id) is not room
-                or self.olm.should_share_group_session(room_id)
-                or (
-                    not room.members_synced
-                    and durable._outbound.member_cache.get(room_id) is None
-                )
-            ):
-                raise RoomRecipientsChangedError(
-                    "room recipients changed before encryption"
-                )
-            group = groups[room_id]
-            before = (group.message_index, group.message_count)
-            yield
-
-        # Another commit could have started before encryption resumed. Settle
-        # it before checking the exact group used, so neither returning nor
-        # starting the first send needs another wait after this check.
-        await durable._make_durable()
-        if (
-            self.rooms.get(room_id) is not room
-            or not room.encrypted
-            or groups.get(room_id) is not group
-        ):
-            raise RoomRecipientsChangedError("room recipients changed during commit")
 
     @logged_in_async
     @store_loaded
@@ -2508,20 +2468,13 @@ class AsyncClient(Client):
 
         Returns the ``m.megolm.v1.aes-sha2`` content of the encrypted event.
 
-        With durable sync, raises `RoomRecipientsChangedError` instead of
-        returning ciphertext if the room or outbound group changed while
-        encryption committed.
-
         Raises `LocalProtocolError` if the client isn't logged in, encryption
         isn't enabled, the room is unknown or the room isn't encrypted.
         """
-        room, _ = await self._prepare_room_encryption(
-            room_id, ignore_unverified_devices
+        await self._prepare_room_encryption(room_id, ignore_unverified_devices)
+        return self._group_encrypt(
+            room_id, event_type, content, count=count_toward_rotation
         )
-        async with self._room_encryption_transaction(room):
-            return self._group_encrypt(
-                room_id, event_type, content, count=count_toward_rotation
-            )
 
     @logged_in_async
     @client_session
@@ -3197,7 +3150,7 @@ class AsyncClient(Client):
 
         durable = self._durable_session
         if durable is not None:
-            durable._assert_active()
+            await durable._make_durable()
         async with (
             nullcontext()
             if durable is None

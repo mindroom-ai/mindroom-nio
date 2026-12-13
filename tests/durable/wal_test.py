@@ -4,6 +4,7 @@ import asyncio
 import sqlite3
 import threading
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,10 +16,11 @@ from nio.durable._wal import (
     WalCheckpointer,
     sqlite_supports_offloop_checkpoint,
 )
-from nio.exceptions import LocalProtocolError
+from nio.exceptions import GroupEncryptionError, LocalProtocolError
+from nio.rooms import MatrixRoom
 
-from .client_test import ROOM, open_session
-from .store_test import open_store
+from .client_test import ROOM, USER, open_session
+from .store_test import held_commit, open_store, publish
 
 requires_offloop_checkpoint = pytest.mark.skipif(
     not sqlite_supports_offloop_checkpoint(sqlite3.sqlite_version_info),
@@ -512,6 +514,90 @@ async def test_import_keys_share_one_off_loop_commit(tmp_path):
         assert sum(1 for _ in store.matrix.load_inbound_group_sessions()) == count
     finally:
         await session.close()
+
+
+@pytest.mark.asyncio
+async def test_import_keys_refuses_close_after_waiting_for_durability(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    store = session._store
+    started, release, _ = held_commit(monkeypatch, store)
+    waiting = asyncio.Event()
+    make_durable = store.make_durable
+
+    async def observe_wait():
+        if store._committing is not None:
+            waiting.set()
+        await make_durable()
+
+    monkeypatch.setattr(store, "make_durable", observe_wait)
+    monkeypatch.setattr(session.client.olm, "import_keys_static", lambda *_: [])
+    writing = asyncio.create_task(publish(store))
+    importing = None
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        importing = asyncio.create_task(
+            session.client.import_keys("unused", "passphrase")
+        )
+        await asyncio.wait_for(waiting.wait(), 5)
+        # Model close draining its runner before closing the store.
+        session._closing = True
+        release.set()
+        with pytest.raises(LocalProtocolError, match="durable sync session is closed"):
+            await asyncio.wait_for(importing, 5)
+        assert not session.poisoned
+    finally:
+        release.set()
+        if importing is not None:
+            await asyncio.gather(importing, return_exceptions=True)
+        await writing
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_megolm_expiry_after_preparation_commits_the_inbound_key_off_loop(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    client = session.client
+    store = session._store
+    try:
+        room = MatrixRoom(ROOM, USER, encrypted=True)
+        room.members_synced = True
+        client.rooms[ROOM] = room
+        client.olm.create_outbound_group_session(ROOM)
+        group = client.olm.outbound_group_sessions[ROOM]
+        group.shared = True
+        prepare = client._prepare_room_encryption
+
+        async def expire_after_preparation(*args, **kwargs):
+            prepared = await prepare(*args, **kwargs)
+            group.max_age = timedelta(0)
+            return prepared
+
+        commits = []
+
+        def trace(sql):
+            if sql == "COMMIT":
+                commits.append(threading.current_thread())
+
+        store.database.connection().set_trace_callback(trace)
+        monkeypatch.setattr(
+            client, "_prepare_room_encryption", expire_after_preparation
+        )
+        with pytest.raises(GroupEncryptionError, match="not shared"):
+            await client.room_encrypt(ROOM, "m.room.message", {"body": "hello"})
+        rotated = client.olm.outbound_group_sessions[ROOM]
+        assert rotated is not group and not rotated.shared
+        assert group.message_index == rotated.message_index == 0
+        assert commits == [store._writer._thread]
+        assert any(
+            key.id == rotated.id for key in store.matrix.load_inbound_group_sessions()
+        )
+    finally:
+        await session.close()
+        await client.close()
 
 
 @requires_offloop_checkpoint

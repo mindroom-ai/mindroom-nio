@@ -9,7 +9,7 @@ import os
 import sqlite3
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Coroutine, Generator
+from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -35,7 +35,9 @@ from ._wal import (
     WAL_AUTOCHECKPOINT_FALLBACK_PAGES,
     WAL_CHECKPOINT_THRESHOLD_BYTES,
     WalCheckpointer,
+    _drain_close,
     _SqliteWriter,
+    _start_close,
     _WriteJob,
     sqlite_supports_offloop_checkpoint,
 )
@@ -44,25 +46,6 @@ from .model import SyncBatch, SyncRecord, decode_records, encode_json, encode_re
 logger = logging.getLogger(__name__)
 
 _SLOW_COMMIT_SECONDS = 0.1
-
-
-def _start_close(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
-    # Start eagerly (also on 3.12–3.13) so asyncio.run() shutdown cannot
-    # cancel a close task before it has entered its cancellation-safe code.
-    return asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True)
-
-
-async def _drain_close(work: asyncio.Future[Any]) -> None:
-    """Keep waiting through cancellation so loop shutdown cannot strand a lease."""
-    cancelled = None
-    while not work.done():
-        try:
-            await asyncio.shield(work)
-        except asyncio.CancelledError as error:
-            cancelled = error
-    work.result()
-    if cancelled is not None:
-        raise cancelled
 
 
 class _Database(SqliteDatabase):
@@ -127,7 +110,7 @@ class _Database(SqliteDatabase):
             if not self.in_transaction():
                 self._store._close_failed_commit()
             raise
-        self._store._schedule_checkpoint(self._record_changes(job.changes))
+        self._store._record_commit_changes(job.changes)
 
     def pop_transaction(self):
         tx = super().pop_transaction()
@@ -458,12 +441,14 @@ class DurableStore:
         if not self._transaction_depth:
             raise LocalProtocolError("durable mutation requires a transaction")
 
-    def _schedule_checkpoint(self, wrote: bool) -> None:
+    def _record_commit_changes(self, changes: int) -> bool:
+        wrote = self.database._record_changes(changes)
         try:
             self._checkpointer.schedule(wrote)
         except Exception:
             # The write already committed; maintenance must not invalidate it.
             logger.warning("Could not schedule durable WAL checkpoint")
+        return wrote
 
     def _warm_caches(self) -> None:
         # No polling accessor should have to wait synchronously for the writer,
@@ -484,6 +469,12 @@ class DurableStore:
         self._local_intent = None
         if self.on_rollback is not None:
             self.on_rollback()
+
+    def _rollback_outer(self) -> None:
+        try:
+            self.database.rollback()
+        finally:
+            self.database.pop_transaction()
 
     @contextmanager
     def _transaction_body(
@@ -516,10 +507,7 @@ class DurableStore:
         except BaseException:
             try:
                 if not nested:
-                    try:
-                        self.database.rollback()
-                    finally:
-                        self.database.pop_transaction()
+                    self._rollback_outer()
             finally:
                 self._invalidate_caches()
                 self._transaction_depth -= 1
@@ -533,7 +521,12 @@ class DurableStore:
                 self._body_task = None
 
     def _submit_commit(
-        self, phase: str, start: float, *, asynchronous: bool
+        self,
+        phase: str,
+        start: float,
+        on_body_error: Callable[[], None] | None,
+        *,
+        asynchronous: bool,
     ) -> _WriteJob:
         self._commit_timing = (phase, start, time.monotonic())
         try:
@@ -544,10 +537,17 @@ class DurableStore:
             )
         except BaseException:
             try:
-                self.database.rollback()
-            finally:
-                self.database.pop_transaction()
-                self._invalidate_caches()
+                try:
+                    self._rollback_outer()
+                finally:
+                    self._invalidate_caches()
+                    if on_body_error is not None:
+                        on_body_error()
+            except BaseException:
+                # A failed rollback or disposal must not hide the submission error.
+                logger.warning(
+                    "Could not discard durable transaction after submission failed"
+                )
             raise
         self._committing = job
         return job
@@ -563,8 +563,7 @@ class DurableStore:
         else:
             self._deferred_ack = None
             # The worker has handed back ownership of the connection.
-            wrote = self.database._record_changes(job.changes)
-            self._schedule_checkpoint(wrote)
+            wrote = self._record_commit_changes(job.changes)
             phase, start, commit_start = self._commit_timing
             end = time.monotonic()
             if end - start >= _SLOW_COMMIT_SECONDS:
@@ -602,14 +601,18 @@ class DurableStore:
             except Exception:
                 logger.warning("Could not notify durable commit failure observer")
 
-    def _wait_commit_sync(self) -> None:
-        self._assert_open()
+    def _settle_pending_commit_sync(self) -> _WriteJob | None:
         if (job := self._committing) is not None:
             job.done.wait()
             self._settle_commit(job)
-            if job.error is not None:
-                self._commit_error_reported = True
-                raise job.error
+        return job
+
+    def _wait_commit_sync(self) -> None:
+        self._assert_open()
+        job = self._settle_pending_commit_sync()
+        if job is not None and job.error is not None:
+            self._commit_error_reported = True
+            raise job.error
         if self._transaction_depth and self._body_task is not self._current_task():
             raise LocalProtocolError("another durable transaction body is active")
 
@@ -622,12 +625,11 @@ class DurableStore:
     ) -> Generator[None, None, None]:
         """Run a synchronous transaction (or nested savepoint), committing off-thread."""
         self._wait_commit_sync()
-        nested = self._transaction_depth > 0
         start = time.monotonic()
         with self._transaction_body(on_body_error):
             yield
-        if not nested:
-            self._submit_commit(phase, start, asynchronous=False)
+        if not self._transaction_depth:
+            self._submit_commit(phase, start, on_body_error, asynchronous=False)
             self._wait_commit_sync()
 
     @asynccontextmanager
@@ -643,18 +645,22 @@ class DurableStore:
         submitted, commit and settlement continue even if the caller cancels.
         """
         await self.make_durable()
-        nested = self._transaction_depth > 0
         start = time.monotonic()
         with self._transaction_body(on_body_error):
             yield
-        if not nested:
+        if not self._transaction_depth:
             await self._await_commit(
-                self._submit_commit(phase, start, asynchronous=True)
+                self._submit_commit(phase, start, on_body_error, asynchronous=True)
             )
 
     async def _await_commit(self, job: _WriteJob) -> None:
         try:
-            await asyncio.shield(job.completion())
+            completion = job.completion()
+            if not completion.done():
+                # Unlike shield(), wait() does not log a later error when the
+                # waiter cancels. Settlement owns reporting abandoned commits.
+                await asyncio.wait((completion,))
+            completion.result()
             self._settle_commit(job)  # Needed when the submitting loop is stopped.
             if job.error is not None:
                 raise job.error
@@ -895,11 +901,6 @@ class DurableStore:
         except (ValueError, TypeError, KeyError) as error:
             raise LocalProtocolError("invalid stored durable batch") from error
 
-    def can_defer_ack(self, batch: SyncBatch) -> bool:
-        return not (
-            batch.records or self._transaction_depth or self._committing
-        ) and self.is_only_pending(batch)
-
     def _ack_state(self, batch: SyncBatch) -> _LoopState | None:
         if batch.stream_id != self.stream_id:
             raise LocalProtocolError("batch belongs to another durable stream")
@@ -910,18 +911,25 @@ class DurableStore:
             raise LocalProtocolError("acknowledgement must name the oldest batch")
         return state
 
-    def ack(self, batch: SyncBatch) -> None:
-        self._wait_commit_sync()
+    def _try_fast_ack(self, batch: SyncBatch) -> bool:
         if (state := self._ack_state(batch)) is None:
-            return
-        if self.can_defer_ack(batch):
+            return True
+        if (
+            not (batch.records or self._transaction_depth or self._committing)
+            and len(state.pending) == 1
+        ):
             # The only pending batch is empty. Deferring its deletion to the
             # next commit or close cannot redeliver any records after a crash.
             state.pending.popleft()
             state.acked_sequence = self._deferred_ack = batch.sequence
-            return
-        with self.transaction(phase="ack"):
-            self._write_ack(batch.sequence, state)
+            return True
+        return False
+
+    def ack(self, batch: SyncBatch) -> None:
+        self._wait_commit_sync()
+        if not self._try_fast_ack(batch):
+            with self.transaction(phase="ack"):
+                self._ack_in_transaction(batch)
 
     def _ack_in_transaction(self, batch: SyncBatch) -> None:
         self._require_transaction()
@@ -983,9 +991,7 @@ class DurableStore:
                 raise OperationalError(
                     "Asynchronous durable store close is in progress."
                 )
-            if (job := self._committing) is not None:
-                job.done.wait()
-                self._settle_commit(job)
+            self._settle_pending_commit_sync()
             if not self._closed:
                 self._checkpointer.close()
                 try:

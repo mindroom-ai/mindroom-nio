@@ -711,6 +711,78 @@ def test_aclose_settles_commit_after_submitting_loop_stops(
         assert (reopened.next_batch() is None) is failed
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_sync_settlement_completes_a_waiter_on_a_paused_loop(
+    tmp_path, monkeypatch, failed
+):
+    error = sqlite3.OperationalError("disk I/O error") if failed else None
+    with closing(open_store(tmp_path)) as store, asyncio.Runner(debug=True) as runner:
+        started, release, _ = held_commit(monkeypatch, store, error)
+        loop_errors = []
+        runner.get_loop().set_exception_handler(
+            lambda _, context: loop_errors.append(context)
+        )
+
+        async def submit():
+            writing = asyncio.create_task(publish(store, (message(),)))
+            assert await asyncio.to_thread(started.wait, 5)
+            return writing
+
+        try:
+            writing = runner.run(submit())
+        finally:
+            release.set()
+        assert not writing.done()
+        if failed:
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                store.database.connection()
+            assert failure.value is error
+        else:
+            store.database.connection()
+        assert store._committing is None
+
+        async def resume():
+            return await asyncio.wait_for(writing, 5)
+
+        if failed:
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                runner.run(resume())
+            assert failure.value is error
+        else:
+            assert runner.run(resume()) == store.next_batch()
+        assert not loop_errors
+
+
+@pytest.mark.asyncio
+async def test_aclose_settles_an_interrupted_sync_commit(tmp_path, monkeypatch):
+    with closing(open_store(tmp_path)) as store:
+        _, release, _ = held_commit(monkeypatch, store)
+        submit = store._writer.submit
+
+        def interrupt_wait():
+            raise KeyboardInterrupt
+
+        def submit_with_interrupted_wait(conn, sql, settle=None):
+            job = submit(conn, sql, settle)
+            if sql == "COMMIT":
+                assert job.future is None
+                patch.setattr(job.done, "wait", interrupt_wait)
+            return job
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(store._writer, "submit", submit_with_interrupted_wait)
+                with pytest.raises(KeyboardInterrupt), store.transaction():
+                    store.set_cursor("kept")
+            assert store._committing is not None and store._lease.fd >= 0
+        finally:
+            release.set()
+        await store.aclose()
+        assert store._lease.fd < 0 and store.database.is_closed()
+    with closing(open_store(tmp_path)) as reopened:
+        assert reopened.cursor == "kept"
+
+
 @pytest.mark.asyncio
 async def test_aclose_keeps_lease_when_waiting_for_commit_fails(tmp_path, monkeypatch):
     store = open_store(tmp_path)

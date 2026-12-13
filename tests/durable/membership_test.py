@@ -7,6 +7,7 @@ import pytest
 from aiohttp import web
 
 from nio.durable.transport import HttpError
+from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, client, open_session, response
 from .recovery_test import baseline
@@ -96,6 +97,8 @@ async def test_local_leave_retries_after_restart_and_emits_ordered_tenure_change
 async def test_stale_local_expectation_cannot_send_or_advance_membership(tmp_path):
     session = open_session(tmp_path)
     await session._accept_response(response())
+    sql = []
+    session._store.database.connection().set_trace_callback(sql.append)
     try:
         result = await session.change_membership(
             operation_id=OPERATION,
@@ -105,8 +108,47 @@ async def test_stale_local_expectation_cannot_send_or_advance_membership(tmp_pat
             current_membership="leave",
         )
         assert result is False
+        assert not any(stmt.startswith(("BEGIN", "COMMIT")) for stmt in sql)
         assert session.client.rooms[ROOM].users
     finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_local_membership_refuses_close_after_waiting_for_lock(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    waited = asyncio.Event()
+    wait_for_idle = session.wait_for_membership_idle
+
+    async def observe_wait():
+        await wait_for_idle()
+        waited.set()
+
+    monkeypatch.setattr(session, "wait_for_membership_idle", observe_wait)
+    task = None
+    try:
+        async with session._local_lock:
+            task = asyncio.create_task(
+                session.change_membership(
+                    operation_id=OPERATION,
+                    room_id=ROOM,
+                    previous_membership=None,
+                    previous_epoch=0,
+                    current_membership="join",
+                )
+            )
+            await asyncio.wait_for(waited.wait(), 5)
+            # Model close draining its runner before closing the store.
+            session._closing = True
+        with pytest.raises(LocalProtocolError, match="durable sync session is closed"):
+            await asyncio.wait_for(task, 5)
+        assert session._read_local_intent() is None
+        assert not session.poisoned
+    finally:
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         await session.close()
 
 

@@ -56,9 +56,9 @@ class CryptoMaintenance:
             raise LocalProtocolError("durable crypto requires an Olm account")
         self.olm = client.olm
         self._messages: list[tuple[str, ToDeviceMessage]] = []
-        self._pending_loaded = False
-        self._pending_request: tuple[CryptoRequest, str | None] | None = None
-        self._fingerprint: str | None = None
+        self._pending_cache: (
+            tuple[tuple[CryptoRequest, str | None] | None, str | None] | None
+        ) = None
         self.store.on_rollback = self._invalidate_pending
         self.store._warm_crypto_cache = self._pending
 
@@ -243,20 +243,19 @@ class CryptoMaintenance:
         olm.save_account()
 
     def _invalidate_pending(self) -> None:
-        self._pending_loaded = False
-        self._pending_request = None
-        self._fingerprint = None
+        self._pending_cache = None
 
     def _pending(self) -> tuple[CryptoRequest, str | None] | None:
-        if not self._pending_loaded:
-            self._pending_request = self._load_pending()
-            self._pending_loaded = True
-        return self._pending_request
+        if self._pending_cache is None:
+            self._pending_cache = self._load_pending()
+        return self._pending_cache[0]
 
-    def _load_pending(self) -> tuple[CryptoRequest, str | None] | None:
+    def _load_pending(
+        self,
+    ) -> tuple[tuple[CryptoRequest, str | None] | None, str | None]:
         data = self._read("request")
         if data is None:
-            return None
+            return None, None
         request = CryptoRequest(**data["request"])
         fingerprint = self._decode_fingerprint(data.get("encrypted_fingerprint"))
         if (
@@ -276,12 +275,12 @@ class CryptoMaintenance:
             or not any(key == message_id for key, _ in self._messages)
         ):
             raise LocalProtocolError("invalid stored crypto message reference")
-        self._fingerprint = fingerprint
-        return request, message_id
+        return (request, message_id), fingerprint
 
     def encrypted_fingerprint(self) -> str | None:
-        self._pending()
-        return self._fingerprint
+        if self._pending_cache is None:
+            self._pending_cache = self._load_pending()
+        return self._pending_cache[1]
 
     @staticmethod
     def _decode_fingerprint(value: Any) -> str | None:
@@ -313,9 +312,7 @@ class CryptoMaintenance:
                 "encrypted_fingerprint": encrypted_fingerprint,
             },
         )
-        self._pending_request = (request, message_id)
-        self._fingerprint = encrypted_fingerprint
-        self._pending_loaded = True
+        self._pending_cache = (request, message_id), encrypted_fingerprint
         self.capture()
         return request
 
@@ -428,8 +425,7 @@ class CryptoMaintenance:
         self.store.database.execute_sql(
             "DELETE FROM NioDurableCrypto WHERE kind='request'"
         )
-        self._pending_request = self._fingerprint = None
-        self._pending_loaded = True
+        self._pending_cache = (None, None)
 
     def apply(
         self, request: CryptoRequest, body: dict[str, Any]

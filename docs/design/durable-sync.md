@@ -338,8 +338,9 @@ unmerged prototype formats are unsupported. Normal schema version, identity,
 foreign-key, and decoded-data validation remain. Import without `fcntl` works;
 using ownership without supported locking fails clearly.
 
-Durable SQLite uses WAL with `synchronous=FULL` by default; the sync loop's
-hot-path commits defer their WAL fsync off the event loop as described below.
+Durable SQLite uses WAL with `synchronous=FULL` by default. The store's persistent
+`nio-sqlite-writer` thread runs SQLite's native FULL commit off the event loop,
+as described below.
 Measured batch preparation, delivery and acknowledgement for 200 encrypted
 events took 52.9 ms with NORMAL and 61.5 ms with FULL; 1,000 took 270.4 ms and
 280.9 ms. According to
@@ -388,12 +389,13 @@ observe another task's commit. This includes HTTP requests, `export_keys()`,
 transient callbacks, batch delivery, `dispatch()`, `wait_for_work()`, and
 `wait_for_room_ready()`. The client binds the HTTP session before waiting so
 close cannot cause a pending request to open another session. `room_send()`
-and `room_encrypt()` wait for that barrier before reading the room and use an
-async transaction for encryption. After commit, both check that the room still
-uses the exact outbound group that encrypted the event before sending or
-returning the ciphertext. `room_send()` also checks that the original HTTP
-session is still open. Acknowledgements, membership, and crypto commits are
-durable when the call returns. An acknowledgement of the only queued batch can
+and `room_encrypt()` wait for that barrier before reading the room. If
+recipient preparation awaits anything, both recheck the HTTP session and
+recipient state before encryption, retrying once if recipients changed.
+Encrypting with a shared, unexpired Megolm session only advances its in-memory
+ratchet; it does not open a SQLite transaction or yield before sending or
+returning the ciphertext. Acknowledgements, membership, and crypto commits
+are durable when the call returns. An acknowledgement of the only queued batch can
 still defer its deletion to the next transaction or close when the batch is
 empty and no transaction is open.
 

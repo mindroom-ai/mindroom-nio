@@ -20,6 +20,7 @@ from ..exceptions import LocalProtocolError
 from ..responses import SlidingSyncResponse, SyncResponse
 from ..rooms import MatrixInvitedRoom, MatrixRoom
 from ..store import MatrixStore, SqliteStore
+from ._wal import _drain_close, _start_close
 from .codec import restore_event
 from .crypto import CryptoMaintenance
 from .model import (
@@ -35,7 +36,7 @@ from .outbound import OutboundCrypto
 from .projection import encode_member, encode_room, restore_room
 from .recovery import Recovery
 from .sliding import SlidingSource, SlidingSyncConfig
-from .store import DurableStore, _drain_close, _start_close
+from .store import DurableStore
 from .transport import HttpError, Transport
 
 if TYPE_CHECKING:
@@ -154,6 +155,7 @@ class DurableSync:
         try:
             # The commit failure callback runs after the store has closed.
             if not self._store._closed and not self._store._transaction_depth:
+                self._store._deferred_ack = None
                 self._store.close()
         finally:
             if self._poll is not None:
@@ -497,6 +499,7 @@ class DurableSync:
         accepted = False
         try:
             while not self._closing:
+                # Wait here rather than in the poll, which _poison() cancels.
                 await self._make_durable()
                 if self._store.has_batches():
                     self._changed.clear()
@@ -537,8 +540,6 @@ class DurableSync:
                         except HttpError:
                             pass
                     continue
-                # Wait here rather than in the poll, which _poison() cancels.
-                await self._make_durable()
                 await self._source_ready.wait()
                 if self._store.has_batches():
                     continue
@@ -753,9 +754,10 @@ class DurableSync:
         await self.wait_for_membership_idle()
         async with self._local_lock:
             try:
+                await self._make_durable()
+                if not self._local_position_matches(intent):
+                    return False
                 async with self._store.async_transaction(phase="local_membership"):
-                    if not self._local_position_matches(intent):
-                        return False
                     if self._read_local_intent() is not None:
                         raise LocalProtocolError(
                             "another local membership command is pending"
@@ -884,11 +886,7 @@ class DurableSync:
     async def ack(self, batch: SyncBatch) -> None:
         await self._make_durable()
         store = self._store
-        if batch.stream_id == self.stream_id and (
-            batch.sequence <= store.acked_sequence or store.can_defer_ack(batch)
-        ):
-            store.ack(batch)
-        else:
+        if not store._try_fast_ack(batch):
             phase = "ack_complete" if self._should_complete_with_ack(batch) else "ack"
             async with store.async_transaction(phase=phase):
                 complete = self._should_complete_with_ack(batch)

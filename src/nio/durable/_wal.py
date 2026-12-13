@@ -8,7 +8,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +33,25 @@ def sqlite_supports_offloop_checkpoint(version: tuple[int, ...]) -> bool:
     )
 
 
+def _start_close(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    # Start eagerly (also on 3.12–3.13) so asyncio.run() shutdown cannot
+    # cancel a close task before it has entered its cancellation-safe code.
+    return asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True)
+
+
+async def _drain_close(work: asyncio.Future[Any]) -> None:
+    """Keep waiting through cancellation so loop shutdown cannot strand a lease."""
+    cancelled = None
+    while not work.done():
+        try:
+            await asyncio.wait((work,))
+        except asyncio.CancelledError as error:
+            cancelled = error
+    work.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 class WalCheckpointer:
     """Own at most one checkpoint worker for the store's writer thread."""
 
@@ -46,7 +65,6 @@ class WalCheckpointer:
         self._conn: sqlite3.Connection | None = None
         self._writes_since_checkpoint = 0
         self._last_incomplete = False
-        self._after_checkpoint = False
         self._last_checkpoint_wal_size = 0
 
     def schedule(self, wrote: bool) -> None:
@@ -68,19 +86,18 @@ class WalCheckpointer:
         except FileNotFoundError:
             size = 0
         if size <= WAL_CHECKPOINT_THRESHOLD_BYTES:
-            self._after_checkpoint = self._last_incomplete = False
+            self._last_incomplete = False
             self._writes_since_checkpoint = self._last_checkpoint_wal_size = 0
             return
 
         self._writes_since_checkpoint += 1
         grew = size - self._last_checkpoint_wal_size >= WAL_CHECKPOINT_THRESHOLD_BYTES
-        if self._after_checkpoint and not (
+        if self._last_checkpoint_wal_size and not (
             self._writes_since_checkpoint >= _WAL_RETRY_COMMITS
             or (grew and not self._last_incomplete)
         ):
             return
         self._writes_since_checkpoint = 0
-        self._after_checkpoint = True
         self._last_checkpoint_wal_size = size
         thread = threading.Thread(
             target=self._run, name="nio-wal-checkpoint", daemon=True
@@ -192,33 +209,43 @@ class _WriteJob:
             raise self.error
 
     def completion(self) -> asyncio.Future[Any]:
-        assert self.future is not None
         loop = asyncio.get_running_loop()
-        owner = self.future.get_loop()
-        if owner is loop:
-            return self.future
-        if owner.is_running():
-            raise RuntimeError("SQLite commit belongs to another running event loop")
-        # Settle from the writer event if the submitting loop is not running.
+        if self.future is not None:
+            owner = self.future.get_loop()
+            if owner is loop:
+                return self.future
+            if owner.is_running():
+                raise RuntimeError(
+                    "SQLite commit belongs to another running event loop"
+                )
+        # Without a running owner, wait for the writer directly.
         return loop.run_in_executor(None, self.done.wait)
 
-    def resolve(self) -> None:
-        if (
-            self.future is None
-            or self.future.done()
-            or self.future.get_loop().is_closed()
-        ):
+    def _finish_future(self) -> None:
+        if self.future is None or self.future.done():
             return
-        if not self.future.get_loop().is_running():
-            # Settlement and error reporting now belong to the new owner.
-            # Don't strand old waiters or deliver a second error on resumption.
-            self.future.cancel()
-        elif self.error is None:
+        if self.error is None:
             self.future.set_result(None)
         else:
             self.future.set_exception(self.error)
             # The request that submitted this job may have been cancelled.
             self.future.exception()
+
+    def resolve(self) -> None:
+        if self.future is None or self.future.done():
+            return
+        owner = self.future.get_loop()
+        if owner.is_closed():
+            return
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is owner:
+            self._finish_future()
+        else:
+            with suppress(RuntimeError):
+                owner.call_soon_threadsafe(self._finish_future)
 
 
 _WriterSQL = Literal["COMMIT", "PRAGMA journal_mode=WAL"] | None
@@ -227,7 +254,6 @@ _WriteRequest = tuple[
     sqlite3.Connection,
     _WriterSQL,
     _WriteJob,
-    asyncio.AbstractEventLoop | None,
     _Settle | None,
 ]
 
@@ -267,7 +293,7 @@ class _SqliteWriter:
                 with suppress(RuntimeError):
                     thread.join()
                 raise
-        self._jobs.put((conn, sql, job, loop, settle))
+        self._jobs.put((conn, sql, job, settle))
         return job
 
     def _run(self, jobs: SimpleQueue[_WriteRequest | None]) -> None:
@@ -280,7 +306,6 @@ class _SqliteWriter:
         conn: sqlite3.Connection,
         sql: _WriterSQL,
         job: _WriteJob,
-        loop: asyncio.AbstractEventLoop | None,
         settle: _Settle | None,
     ) -> None:
         try:
@@ -299,9 +324,10 @@ class _SqliteWriter:
         finally:
             # The synchronous waiter must not depend on the loop running.
             job.done.set()
-            if loop is not None and settle is not None:
+            if settle is not None:
+                assert job.future is not None
                 with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(settle, job)
+                    job.future.get_loop().call_soon_threadsafe(settle, job)
 
     @staticmethod
     def _commit(conn: sqlite3.Connection) -> None:
