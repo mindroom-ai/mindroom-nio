@@ -387,7 +387,9 @@ transient callbacks, batch delivery, `dispatch()`, `wait_for_work()`, and
 `wait_for_room_ready()`. The client binds the HTTP session before waiting so
 close cannot cause a pending request to open another session. `room_send()`
 and `room_encrypt()` wait for that barrier before reading the room and use an
-async transaction for encryption. Acknowledgements, membership, and crypto
+async transaction for encryption. Before sending, `room_send()` checks that the
+original HTTP session is still open and that the room still uses the exact
+outbound group that encrypted the event. Acknowledgements, membership, and crypto
 commits are durable when the call returns. An acknowledgement of the only
 queued batch can still defer its deletion to the next transaction or close
 when the batch is empty and no transaction is open.
@@ -400,7 +402,8 @@ close reports an error no waiter received. `DurableSync.close()` uses
 maintenance, flushes any deferred acknowledgement best-effort, and closes
 the connection (including the final checkpoint) on the writer. The file lease
 is released only after both maintenance threads have stopped. Close refuses
-an active transaction body, but not a pending commit.
+an active transaction body, but not a pending commit. Caller cancellation is
+propagated after teardown, so loop shutdown cannot strand the lease.
 
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a

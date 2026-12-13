@@ -35,7 +35,7 @@ from .outbound import OutboundCrypto
 from .projection import encode_member, encode_room, restore_room
 from .recovery import Recovery
 from .sliding import SlidingSource, SlidingSyncConfig
-from .store import DurableStore
+from .store import DurableStore, _drain_close
 from .transport import HttpError, Transport
 
 if TYPE_CHECKING:
@@ -914,7 +914,8 @@ class DurableSync:
         """Stop the runner and release the store and the client off-loop.
 
         Report an unobserved SQLite commit failure after the workers and the
-        lease are released. Cancelling this wait does not interrupt teardown.
+        lease are released. Caller cancellation is propagated after teardown
+        finishes.
         """
         if self._close_task is None:
             if self._closed:
@@ -928,20 +929,14 @@ class DurableSync:
                 running.cancel()
             self._closing_runner = running
             self._close_task = asyncio.create_task(self._close(running))
-            self._close_task.add_done_callback(
-                lambda task: None if task.cancelled() else task.exception()
-            )
         elif asyncio.current_task() is self._closing_runner:
             return  # A runner's cancellation cleanup must not wait for itself.
+        task = self._close_task
         try:
-            await asyncio.shield(self._close_task)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self._close_task = None
-            raise
-        else:
-            self._close_task = None
+            await _drain_close(task)
+        finally:
+            if self._close_task is task:
+                self._close_task = None
 
     async def _close(self, running: asyncio.Task[None] | None) -> None:
         try:
@@ -953,9 +948,10 @@ class DurableSync:
                 await self._store.aclose()
             finally:
                 self._closing_runner = None
-                self.client._dispose()
-                self._closed = True
-                self._changed.set()
+                if self._store._closed:
+                    self.client._dispose()
+                    self._closed = True
+                    self._changed.set()
 
 
 def open_durable_sync(

@@ -46,6 +46,19 @@ logger = logging.getLogger(__name__)
 _SLOW_COMMIT_SECONDS = 0.1
 
 
+async def _drain_close(work: asyncio.Future[None]) -> None:
+    """Keep waiting through cancellation so loop shutdown cannot strand a lease."""
+    cancelled = None
+    while not work.done():
+        try:
+            await asyncio.shield(work)
+        except asyncio.CancelledError as error:
+            cancelled = error
+    work.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 class _Database(SqliteDatabase):
     revoked = False
     server_version = sqlite3.sqlite_version_info
@@ -137,7 +150,7 @@ class _Database(SqliteDatabase):
             job = self._store._writer.submit(self.connection(), None, _WriteJob.resolve)
             assert job.future is not None
             try:
-                await job.future
+                await _drain_close(job.future)
             finally:
                 # Only the native connection is shared with the writer.
                 self._state.reset()  # type: ignore[attr-defined]  # Peewee connection state
@@ -907,9 +920,9 @@ class DurableStore:
 
     def _finish_close(self) -> None:
         self.database.revoked = True
+        self._lease.close()
         self._closed = True
         self._invalidate_caches()
-        self._lease.close()
 
     def _close_connection_sync(self) -> None:
         try:
@@ -964,10 +977,11 @@ class DurableStore:
             assert job.future is not None
             # Leave reporting to the explicit close caller, not this task.
             with suppress(Exception):
-                await asyncio.shield(job.future)
+                await _drain_close(job.future)
         if self._closed:
             return
-        await asyncio.to_thread(self._checkpointer.close)
+        loop = asyncio.get_running_loop()
+        await _drain_close(loop.run_in_executor(None, self._checkpointer.close))
         try:
             if self._deferred_ack is not None:
                 try:
@@ -980,7 +994,7 @@ class DurableStore:
                 try:
                     await self.database._aclose()
                 finally:
-                    await asyncio.to_thread(self._writer.stop)
+                    await _drain_close(loop.run_in_executor(None, self._writer.stop))
                     self._finish_close()
 
     async def aclose(self) -> None:
@@ -988,6 +1002,7 @@ class DurableStore:
 
         An active transaction body prevents close; a pending commit doesn't.
         The first explicit close reports any commit error no caller received.
+        Caller cancellation is propagated after teardown finishes.
         """
         self._assert_closable()
         if self._pid != os.getpid():
@@ -996,8 +1011,10 @@ class DurableStore:
         if not self._closed:
             if self._close_task is None:
                 self._close_task = asyncio.create_task(self._aclose())
-                self._close_task.add_done_callback(
-                    lambda task: None if task.cancelled() else task.exception()
-                )
-            await asyncio.shield(self._close_task)
+            task = self._close_task
+            try:
+                await _drain_close(task)
+            finally:
+                if self._close_task is task:
+                    self._close_task = None
         self._report_commit_error()

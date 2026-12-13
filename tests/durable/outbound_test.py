@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 import vodozemac
-from aiohttp import web
+from aiohttp import ClientSession, web
 from unpaddedbase64 import decode_base64
 
 from nio.crypto import Olm, TrustState
@@ -21,6 +21,7 @@ from nio.exceptions import (
     LocalProtocolError,
     MembersSyncError,
     OlmUnverifiedDeviceError,
+    RoomRecipientsChangedError,
 )
 from nio.responses import JoinedMembersError
 from nio.rooms import MatrixRoom
@@ -821,7 +822,8 @@ async def test_room_encryption_runs_on_loop_but_commit_does_not(
         nio_client.rooms[ROOM] = room
         with store.transaction():
             nio_client.olm.create_outbound_group_session(ROOM)
-            nio_client.olm.outbound_group_sessions[ROOM].shared = True
+            group = nio_client.olm.outbound_group_sessions[ROOM]
+            group.shared = True
         encrypt = nio_client.olm.group_encrypt
         loop_tid = threading.get_native_id()
         body_threads = []
@@ -840,6 +842,9 @@ async def test_room_encryption_runs_on_loop_but_commit_does_not(
             validation.setattr(nio_client.olm, "group_encrypt", reject)
             with pytest.raises(EncryptionError, match="pre-mutation"):
                 await operation(ROOM, "m.room.message", {"body": "hello"})
+        with pytest.raises(TypeError, match="not JSON serializable"):
+            await operation(ROOM, "m.room.message", {"body": object()})
+        assert group.message_index == 0
         assert not session.poisoned and not store.database.in_transaction() and not sent
 
         monkeypatch.setattr(nio_client.olm, "group_encrypt", observe)
@@ -855,7 +860,85 @@ async def test_room_encryption_runs_on_loop_but_commit_does_not(
             result = await task
             content = sent[0] if send else result
             assert content["algorithm"] == "m.megolm.v1.aes-sha2"
+
+            def fail_after_encrypt(*args, **kwargs):
+                encrypt(*args, **kwargs)
+                raise TypeError("after encryption")
+
+            monkeypatch.setattr(nio_client.olm, "group_encrypt", fail_after_encrypt)
+            options = {} if send else {"count_toward_rotation": False}
+            with pytest.raises(TypeError, match="after encryption"):
+                await operation(ROOM, "m.room.message", {"body": "hello"}, **options)
+            assert group.message_index == 2 and session.poisoned
         finally:
             release.set()
             await session.close()
             await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["blacklist", "room", "close", "replace"])
+async def test_room_send_rechecks_room_group_and_http_session_after_encrypt_commit(
+    tmp_path, monkeypatch, change
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    store = session._store
+    peer = "@peer:example.org"
+    room = MatrixRoom(ROOM, USER, encrypted=True)
+    room.members_synced = True
+    room.add_member(peer, None, None)
+    nio_client.rooms[ROOM] = room
+    with store.transaction():
+        _, device = queue_dummy(nio_client.olm, user_id=peer)
+        nio_client.olm.create_outbound_group_session(ROOM)
+        group = nio_client.olm.outbound_group_sessions[ROOM]
+        group.shared = True
+        group.users_shared_with.add((peer, device.id))
+
+    attempts = []
+
+    async def request(*args, **kwargs):
+        attempts.append(args)
+        pytest.fail("the invalidated send reached HTTP")
+
+    monkeypatch.setattr(ClientSession, "request", request)
+    started, release, _ = held_commit(monkeypatch, store)
+    sending = asyncio.create_task(
+        nio_client.room_send(ROOM, "m.room.message", {"body": "hello"})
+    )
+    original = None
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        assert group.message_index == 1
+        original = nio_client.client_session
+        if change == "blacklist":
+            release.set()
+            # The synchronous trust change settles the commit without giving
+            # the send coroutine a chance to resume before invalidation.
+            assert nio_client.blacklist_device(device)
+            assert ROOM not in nio_client.olm.outbound_group_sessions
+        elif change == "room":
+            nio_client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
+        elif change == "close":
+            await nio_client.close()
+        else:
+            nio_client.client_session = ClientSession()
+        current = nio_client.client_session
+        release.set()
+        error = (
+            RoomRecipientsChangedError
+            if change in ("blacklist", "room")
+            else LocalProtocolError
+        )
+        with pytest.raises(error):
+            await sending
+        assert nio_client.client_session is current
+        assert not attempts and not session.poisoned
+    finally:
+        release.set()
+        await asyncio.gather(sending, return_exceptions=True)
+        await session.close()
+        await nio_client.close()
+        if original is not None:
+            await original.close()

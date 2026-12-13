@@ -695,6 +695,59 @@ async def test_close_reports_a_failed_commit_after_all_waiters_cancel(
         await session.close()
 
 
+@pytest.mark.parametrize("owner", ["store", "session"])
+def test_cancelled_close_drains_before_loop_shutdown(tmp_path, monkeypatch, owner):
+    session = open_session(tmp_path)
+    store = session._store
+    worker = store._writer._thread
+    started, release, _ = held_commit(monkeypatch, store)
+
+    async def shutdown():
+        asyncio.create_task(publish(store))
+        assert await asyncio.to_thread(started.wait, 5)
+        close = store.aclose if owner == "store" else session.close
+        closing = asyncio.create_task(close())
+        await asyncio.sleep(0)
+        closing.cancel()
+        loop = asyncio.get_running_loop()
+        loop.call_soon(closing.cancel)
+        loop.call_later(0.02, release.set)
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+        # Return immediately, so asyncio.run() cancels any leftover tasks.
+
+    try:
+        asyncio.run(shutdown())
+    finally:
+        release.set()
+    assert store._lease.fd < 0 and not worker.is_alive()
+    if owner == "session":
+        assert session.closed and session.client.disposed
+    asyncio.run(session.close())
+    reopened = open_session(tmp_path)
+    asyncio.run(reopened.close())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_sync", [False, True])
+async def test_incomplete_teardown_can_be_retried(tmp_path, monkeypatch, retry_sync):
+    session = open_session(tmp_path)
+    store = session._store
+
+    async def interrupted():
+        raise asyncio.CancelledError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_aclose", interrupted)
+        with pytest.raises(asyncio.CancelledError):
+            await session.close()
+    assert not session.closed and store._lease.fd >= 0
+    if retry_sync:
+        store.close()
+    await session.close()
+    assert session.closed and store._lease.fd < 0
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("call", "end", "raises"),

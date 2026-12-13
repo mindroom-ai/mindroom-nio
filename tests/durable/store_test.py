@@ -679,8 +679,12 @@ async def test_close_refuses_active_body_but_waits_for_commit_and_connection_clo
             open_store(tmp_path)
         assert worker.is_alive()
         closing_task.cancel()
+        await asyncio.sleep(0)
+        assert not closing_task.done() and store._lease.fd >= 0
+        release_conn.set()
         with pytest.raises(asyncio.CancelledError):
             await closing_task
+        assert store._lease.fd < 0
     finally:
         release.set()
         release_conn.set()
