@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-import errno
 import logging
 import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
+from queue import SimpleQueue
+from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,27 @@ def sqlite_supports_offloop_checkpoint(version: tuple[int, ...]) -> bool:
     )
 
 
+def _start_close(coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+    # Start eagerly (also on 3.12–3.13) so asyncio.run() shutdown cannot
+    # cancel a close task before it has entered its cancellation-safe code.
+    return asyncio.Task(coro, loop=asyncio.get_running_loop(), eager_start=True)
+
+
+async def _drain_close(work: asyncio.Future[Any]) -> None:
+    """Keep waiting through cancellation so loop shutdown cannot strand a lease."""
+    if not work.done() and work.get_loop() is not asyncio.get_running_loop():
+        raise RuntimeError("Close work belongs to another event loop")
+    cancelled = None
+    while not work.done():
+        try:
+            await asyncio.wait((work,))
+        except asyncio.CancelledError as error:
+            cancelled = error
+    work.result()
+    if cancelled is not None:
+        raise cancelled
+
+
 class WalCheckpointer:
     """Own at most one checkpoint worker for the store's writer thread."""
 
@@ -44,7 +67,6 @@ class WalCheckpointer:
         self._conn: sqlite3.Connection | None = None
         self._writes_since_checkpoint = 0
         self._last_incomplete = False
-        self._after_checkpoint = False
         self._last_checkpoint_wal_size = 0
 
     def schedule(self, wrote: bool) -> None:
@@ -66,19 +88,18 @@ class WalCheckpointer:
         except FileNotFoundError:
             size = 0
         if size <= WAL_CHECKPOINT_THRESHOLD_BYTES:
-            self._after_checkpoint = self._last_incomplete = False
+            self._last_incomplete = False
             self._writes_since_checkpoint = self._last_checkpoint_wal_size = 0
             return
 
         self._writes_since_checkpoint += 1
         grew = size - self._last_checkpoint_wal_size >= WAL_CHECKPOINT_THRESHOLD_BYTES
-        if self._after_checkpoint and not (
+        if self._last_checkpoint_wal_size and not (
             self._writes_since_checkpoint >= _WAL_RETRY_COMMITS
             or (grew and not self._last_incomplete)
         ):
             return
         self._writes_since_checkpoint = 0
-        self._after_checkpoint = True
         self._last_checkpoint_wal_size = size
         thread = threading.Thread(
             target=self._run, name="nio-wal-checkpoint", daemon=True
@@ -177,154 +198,151 @@ class WalCheckpointer:
             self._conn = None
 
 
-class WalSyncer:
-    """Own the WAL descriptor and at most one fsync worker for the store.
+@dataclass(slots=True)
+class _WriteJob:
+    future: asyncio.Future[None] | None
+    done: threading.Event = field(default_factory=threading.Event)
+    error: BaseException | None = None
+    changes: int = 0
+    durable_tx: bool = False
 
-    The descriptor stays open from before the first commit that skips its
-    fsync until close(). The kernel reports a failed writeback once to each
-    descriptor that was open by then, so one opened only to fsync could miss
-    the failure it has to report.
-    """
-
-    def __init__(self, path: Path, on_failure: Callable[[], None]) -> None:
-        self._path = f"{path}-wal"
-        self._on_failure = on_failure
-        self._pid = os.getpid()
-        self._lock = threading.Lock()
-        self._closing = False
-        self._thread: threading.Thread | None = None
-        self._flush: asyncio.Future[None] | None = None
-        self._fd: int | None = None
-        self._entry_synced = False
-        # The kernel may report a lost write only once, so after a failed
-        # fsync, of the worker or of close(), no later one may certify these
-        # commits.
-        self.error: OSError | None = None
-        self.error_reported: bool = False
-        # Commits that skipped their fsync, and how many a finished fsync
-        # covers. A crashed process may have left some in its WAL, which is
-        # synced once before the first effect.
-        self.commits = int(os.path.exists(self._path))
-        self.synced = 0
-
-    @property
-    def ready(self) -> bool:
-        """Whether the WAL is held open, so that a commit may skip its fsync."""
-        return self._fd is not None
-
-    def open(self) -> None:
-        """Hold the WAL open once SQLite, which creates it lazily, has."""
-        if self._fd is None and not self._closing:
-            try:
-                self._fd = os.open(self._path, os.O_RDONLY)
-            except FileNotFoundError:
-                # SQLite has yet to create it, having discarded any it found.
-                self.commits = 0
-            except OSError:
-                # Commits keep their own fsync meanwhile, but only an fsync
-                # here covers an inherited WAL.
-                if self.synced < self.commits:
-                    raise
-
-    def flush(self) -> asyncio.Future[None]:
-        """Return the fsync in flight, starting one for every commit so far."""
-        if self._flush is None:
-            loop = asyncio.get_running_loop()
-            flush = self._flush = loop.create_future()
-            thread = self._thread = threading.Thread(
-                target=self._run,
-                args=(loop, flush, self.commits),
-                name="nio-wal-fsync",
-                daemon=True,
-            )
-            try:
-                thread.start()
-            except BaseException:
-                # Keep the thread: on KeyboardInterrupt it may have started, and
-                # close() joins it. The next caller starts another.
-                self._flush = None
-                raise
-        return self._flush
-
-    def _run(
-        self, loop: asyncio.AbstractEventLoop, flush: asyncio.Future[None], commits: int
-    ) -> None:
-        with self._lock:
-            if not self._closing and self._thread is threading.current_thread():
-                self._fsync(commits)
-        # Without a running loop nothing waits, and close() reports a failure.
-        with suppress(RuntimeError):
-            loop.call_soon_threadsafe(self._settle, flush)
-
-    def _fsync(self, commits: int) -> None:
-        assert self._fd is not None
-        try:
-            if not self._entry_synced:
-                # SQLite syncs the WAL's directory entry only with its own first
-                # fsync of the WAL. Like SQLite, carry on if that fails.
-                with suppress(OSError):
-                    directory = os.open(os.path.dirname(self._path), os.O_RDONLY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
-                self._entry_synced = True
-            held, wal = os.fstat(self._fd), os.stat(self._path)
-            if (held.st_dev, held.st_ino) != (wal.st_dev, wal.st_ino):
-                raise OSError(errno.ESTALE, "durable WAL was replaced")
-            os.fsync(self._fd)
-        except OSError as error:
-            self.error = error
-        else:
-            self.synced = commits
-
-    def _settle(self, flush: asyncio.Future[None]) -> None:
-        if self._flush is flush:
-            self._flush = None
-        if self.error is None:
-            # Waiters check again: a commit may have followed, or close().
-            flush.set_result(None)
-            return
-        # A close() that came first raised this to its own caller as well.
-        flush.set_exception(self.error)
-        # Mark the future's exception retrieved even if all waiters cancelled.
-        # That does not count as reporting the error to a caller.
-        flush.exception()
-        self.close(sync=False)
-        self._on_failure()
-
-    def close(self, *, sync: bool = True) -> None:
-        """Join the worker and close the descriptor.
-
-        With ``sync``, fsync what the worker left unsynced, and raise the
-        OSError of that fsync or of the worker's.
-        """
-        forked = self._pid != os.getpid()
-        if not forked:
-            with self._lock:
-                self._closing = True
-            if self._thread is not None:
-                try:
-                    self._thread.join()
-                except RuntimeError:
-                    # Not yet joinable: a late start sees _closing under the lock.
-                    pass
-        self._closing = True
-        self._thread = None
-        if self._fd is None:
-            return
-        try:
-            if (
-                sync
-                and not forked
-                and self.error is None
-                and self.synced < self.commits
-            ):
-                # A reader can keep SQLite's final checkpoint from syncing the WAL.
-                self._fsync(self.commits)
-        finally:
-            os.close(self._fd)
-            self._fd = None
-        if sync and self.error is not None:
-            self.error_reported = True
+    def wait(self) -> None:
+        self.done.wait()
+        if self.error is not None:
             raise self.error
+
+    def completion(self) -> asyncio.Future[Any]:
+        loop = asyncio.get_running_loop()
+        if self.future is not None:
+            owner = self.future.get_loop()
+            if owner is loop:
+                return self.future
+            if owner.is_running():
+                raise RuntimeError(
+                    "SQLite commit belongs to another running event loop"
+                )
+        # Without a running owner, wait for the writer directly.
+        return loop.run_in_executor(None, self.done.wait)
+
+    def _finish_future(self) -> None:
+        if self.future is None or self.future.done():
+            return
+        if self.error is None:
+            self.future.set_result(None)
+        else:
+            self.future.set_exception(self.error)
+            # The request that submitted this job may have been cancelled.
+            self.future.exception()
+
+    def resolve(self) -> None:
+        if self.future is None or self.future.done():
+            return
+        owner = self.future.get_loop()
+        if owner.is_closed():
+            return
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if current is owner:
+            self._finish_future()
+        else:
+            with suppress(RuntimeError):
+                owner.call_soon_threadsafe(self._finish_future)
+
+
+_WriterSQL = Literal["COMMIT", "PRAGMA journal_mode=WAL"] | None
+_Settle = Callable[[_WriteJob], None]
+_WriteRequest = tuple[
+    sqlite3.Connection,
+    _WriterSQL,
+    _WriteJob,
+    _Settle | None,
+]
+
+
+class _SqliteWriter:
+    """Borrow the store's connection for SQLite operations that can sync disk."""
+
+    def __init__(self) -> None:
+        self._pid = os.getpid()
+        self._thread: threading.Thread | None = None
+        self._jobs: SimpleQueue[_WriteRequest | None] = SimpleQueue()
+
+    def start(self) -> None:
+        if self._pid != os.getpid():
+            raise RuntimeError("SQLite writer belongs to another process")
+        if self._thread is not None:
+            return
+        jobs = self._jobs
+        thread = threading.Thread(
+            target=self._run, args=(jobs,), name="nio-sqlite-writer", daemon=True
+        )
+        try:
+            thread.start()
+            self._thread = thread
+        except BaseException:
+            # A native thread may still enter _run after an interrupted
+            # start. Let it exit without touching any replacement jobs.
+            jobs.put(None)
+            self._jobs = SimpleQueue()
+            self._thread = None
+            with suppress(RuntimeError):
+                thread.join()
+            raise
+
+    def submit(
+        self,
+        conn: sqlite3.Connection,
+        sql: _WriterSQL,
+        settle: _Settle | None = None,
+    ) -> _WriteJob:
+        self.start()
+        loop = asyncio.get_running_loop() if settle is not None else None
+        job = _WriteJob(loop.create_future() if loop is not None else None)
+        self._jobs.put((conn, sql, job, settle))
+        return job
+
+    def _run(self, jobs: SimpleQueue[_WriteRequest | None]) -> None:
+        while (args := jobs.get()) is not None:
+            self._execute(*args)
+            del args  # Don't retain a finished job (or the loop) while idle.
+
+    def _execute(
+        self,
+        conn: sqlite3.Connection,
+        sql: _WriterSQL,
+        job: _WriteJob,
+        settle: _Settle | None,
+    ) -> None:
+        try:
+            if sql is None:
+                conn.close()
+            elif sql == "COMMIT":
+                self._commit(conn)
+                job.changes = conn.total_changes
+            else:
+                conn.execute(sql).close()
+        except BaseException as error:
+            if sql == "COMMIT":
+                with suppress(Exception):
+                    conn.rollback()
+            job.error = error
+        finally:
+            # The synchronous waiter must not depend on the loop running.
+            job.done.set()
+            if settle is not None:
+                assert job.future is not None
+                with suppress(RuntimeError):
+                    job.future.get_loop().call_soon_threadsafe(settle, job)
+
+    @staticmethod
+    def _commit(conn: sqlite3.Connection) -> None:
+        if conn.in_transaction:
+            conn.execute("COMMIT").close()
+
+    def stop(self) -> None:
+        if self._pid == os.getpid() and self._thread is not None:
+            self._jobs.put(None)
+            self._thread.join()
+        self._thread = None

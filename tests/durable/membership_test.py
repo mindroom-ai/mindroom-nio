@@ -1,17 +1,31 @@
 """Local membership intent survives an uncertain HTTP response."""
 
 import asyncio
+import json
 from uuid import UUID
 
 import pytest
 from aiohttp import web
 
 from nio.durable.transport import HttpError
+from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, client, open_session, response
-from .runner_test import drain_sync, homeserver
+from .recovery_test import baseline, limited, member, message
+from .runner_test import drain_sync, empty_json_response, homeserver
+from .store_test import held_commit, trace
 
 OPERATION = UUID("78b8f003-ce2a-4f57-8e2f-9f85673343a4")
+
+
+async def leave_room(session):
+    return await session.change_membership(
+        operation_id=OPERATION,
+        room_id=ROOM,
+        previous_membership="join",
+        previous_epoch=0,
+        current_membership="leave",
+    )
 
 
 @pytest.mark.asyncio
@@ -42,15 +56,7 @@ async def test_local_leave_retries_after_restart_and_emits_ordered_tenure_change
         runner = asyncio.create_task(session.run())
         try:
             await drain_sync(session)
-            operation = asyncio.create_task(
-                session.change_membership(
-                    operation_id=OPERATION,
-                    room_id=ROOM,
-                    previous_membership="join",
-                    previous_epoch=0,
-                    current_membership="leave",
-                )
-            )
+            operation = asyncio.create_task(leave_room(session))
             async with asyncio.timeout(5):
                 await accepted.wait()
             operation.cancel()
@@ -94,6 +100,7 @@ async def test_local_leave_retries_after_restart_and_emits_ordered_tenure_change
 async def test_stale_local_expectation_cannot_send_or_advance_membership(tmp_path):
     session = open_session(tmp_path)
     await session._accept_response(response())
+    sql = trace(session._store)
     try:
         result = await session.change_membership(
             operation_id=OPERATION,
@@ -103,8 +110,80 @@ async def test_stale_local_expectation_cannot_send_or_advance_membership(tmp_pat
             current_membership="leave",
         )
         assert result is False
+        assert not any(stmt.startswith(("BEGIN", "COMMIT")) for stmt in sql)
         assert session.client.rooms[ROOM].users
     finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_close_during_local_membership_retention_commit(tmp_path, monkeypatch):
+    async with homeserver(None, membership=empty_json_response) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        await baseline(session)
+        started, release, _ = held_commit(monkeypatch, session._store)
+        task = asyncio.create_task(leave_room(session))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await nio_client.close()
+            release.set()
+            with pytest.raises(LocalProtocolError, match="closed before the request"):
+                await asyncio.wait_for(task, 5)
+            assert not requests
+            assert nio_client.client_session is None
+            intent = session._read_local_intent()
+            assert intent and intent["operation_id"] == str(OPERATION)
+            assert "sequence" not in intent
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", ["durable", "http"])
+async def test_local_membership_refuses_close_after_waiting_for_lock(
+    tmp_path, monkeypatch, close
+):
+    session = open_session(tmp_path)
+    waited = asyncio.Event()
+    wait_for_idle = session.wait_for_membership_idle
+
+    async def observe_wait():
+        await wait_for_idle()
+        waited.set()
+
+    monkeypatch.setattr(session, "wait_for_membership_idle", observe_wait)
+    task = None
+    try:
+        async with session._local_lock:
+            task = asyncio.create_task(
+                session.change_membership(
+                    operation_id=OPERATION,
+                    room_id=ROOM,
+                    previous_membership=None,
+                    previous_epoch=0,
+                    current_membership="join",
+                )
+            )
+            await asyncio.wait_for(waited.wait(), 5)
+            if close == "http":
+                await session.client.close()
+                error = "closed before the request"
+            else:
+                # Model close draining its runner before closing the store.
+                session._closing = True
+                error = "durable sync session is closed"
+        with pytest.raises(LocalProtocolError, match=error):
+            await asyncio.wait_for(task, 5)
+        assert session._read_local_intent() is None
+        assert not session.poisoned
+    finally:
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
         await session.close()
 
 
@@ -113,11 +192,7 @@ async def test_stale_local_expectation_cannot_send_or_advance_membership(tmp_pat
 async def test_acknowledged_local_intent_gates_next_command_until_boundary(
     tmp_path, restart
 ):
-    import json
-
     from nio import TimelineEventProvenance
-
-    from .recovery_test import baseline, member, message
 
     queue = asyncio.Queue()
     calls = []
@@ -146,13 +221,7 @@ async def test_acknowledged_local_intent_gates_next_command_until_boundary(
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
-        assert await session.change_membership(
-            operation_id=OPERATION,
-            room_id=ROOM,
-            previous_membership="join",
-            previous_epoch=0,
-            current_membership="leave",
-        )
+        assert await leave_room(session)
         await session.ack(await session.next_batch())
         if restart:
             await session.close()
@@ -260,10 +329,6 @@ async def test_acknowledged_local_intent_gates_next_command_until_boundary(
 async def test_local_leave_accepts_authoritative_leave_boundary(
     tmp_path, explicit_membership
 ):
-    import json
-
-    from .recovery_test import baseline, member
-
     async def membership(request):
         return web.json_response({})
 
@@ -273,13 +338,7 @@ async def test_local_leave_accepts_authoritative_leave_boundary(
         session = open_session(tmp_path, nio_client)
         await baseline(session)
         try:
-            assert await session.change_membership(
-                operation_id=OPERATION,
-                room_id=ROOM,
-                previous_membership="join",
-                previous_epoch=0,
-                current_membership="leave",
-            )
+            assert await leave_room(session)
             await session.ack(await session.next_batch())
             body = {
                 "next_batch": "boundary",
@@ -311,10 +370,6 @@ async def test_local_leave_accepts_authoritative_leave_boundary(
 
 @pytest.mark.asyncio
 async def test_local_leave_ignores_membership_cycle_before_final_boundary(tmp_path):
-    import json
-
-    from .recovery_test import baseline, limited, member
-
     async def sync(request):
         raise AssertionError("unexpected sync")
 
@@ -328,13 +383,7 @@ async def test_local_leave_ignores_membership_cycle_before_final_boundary(tmp_pa
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
-        assert await session.change_membership(
-            operation_id=OPERATION,
-            room_id=ROOM,
-            previous_membership="join",
-            previous_epoch=0,
-            current_membership="leave",
-        )
+        assert await leave_room(session)
         await session.ack(await session.next_batch())
         body = json.loads(limited(section="leave"))
         body["rooms"]["leave"][ROOM]["timeline"]["events"] = [
@@ -359,12 +408,8 @@ async def test_local_leave_ignores_membership_cycle_before_final_boundary(tmp_pa
 
 @pytest.mark.asyncio
 async def test_local_leave_reconciles_authoritative_rejoin_once(tmp_path):
-    import json
-
     from nio import TimelineEventProvenance
     from nio.durable.model import RecordKind
-
-    from .recovery_test import baseline, member
 
     queue = asyncio.Queue()
 
@@ -379,13 +424,7 @@ async def test_local_leave_reconciles_authoritative_rejoin_once(tmp_path):
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
-        assert await session.change_membership(
-            operation_id=OPERATION,
-            room_id=ROOM,
-            previous_membership="join",
-            previous_epoch=0,
-            current_membership="leave",
-        )
+        assert await leave_room(session)
         await session.ack(await session.next_batch())
         runner = asyncio.create_task(session.run())
         body = json.loads(response(token="after-rejoin"))
@@ -426,10 +465,7 @@ async def test_local_leave_reconciles_authoritative_rejoin_once(tmp_path):
 
 @pytest.mark.asyncio
 async def test_local_leave_reconciles_reinvite_before_next_local_join(tmp_path):
-    import json
     from types import SimpleNamespace
-
-    from .recovery_test import baseline, member
 
     async def membership(request):
         return web.json_response({})
@@ -440,13 +476,7 @@ async def test_local_leave_reconciles_reinvite_before_next_local_join(tmp_path):
         session = open_session(tmp_path, nio_client)
         await baseline(session)
         try:
-            assert await session.change_membership(
-                operation_id=OPERATION,
-                room_id=ROOM,
-                previous_membership="join",
-                previous_epoch=0,
-                current_membership="leave",
-            )
+            assert await leave_room(session)
             await session.ack(await session.next_batch())
             invite = {
                 "next_batch": "after-invite",
@@ -516,10 +546,6 @@ async def test_local_leave_reconciles_reinvite_before_next_local_join(tmp_path):
 async def test_local_command_discards_completed_poll_before_acceptance(
     tmp_path, delay_http
 ):
-    import json
-
-    from .recovery_test import baseline, member
-
     session = open_session(tmp_path)
     await baseline(session)
     poll_finished = asyncio.Event()
@@ -551,13 +577,7 @@ async def test_local_command_discards_completed_poll_before_acceptance(
     async def local():
         # Woken by the poll task before its awaiting runner gets CPU again.
         await poll_finished.wait()
-        return await session.change_membership(
-            operation_id=OPERATION,
-            room_id=ROOM,
-            previous_membership="join",
-            previous_epoch=0,
-            current_membership="leave",
-        )
+        return await leave_room(session)
 
     command = asyncio.create_task(local())
     runner = asyncio.create_task(session.run())
@@ -713,3 +733,43 @@ async def test_recovery_replay_of_refused_local_intent_does_not_crash_runner(tmp
             await reopened.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_local_membership_commit_can_still_be_delivered(
+    tmp_path, monkeypatch
+):
+    commit_gate = []
+
+    async def leave(request):
+        assert request.path.endswith("/leave")
+        commit_gate.extend(held_commit(monkeypatch, session._store))
+        return web.json_response({})
+
+    async with homeserver(None, membership=leave) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        await baseline(session)
+        task = asyncio.create_task(leave_room(session))
+        try:
+            async with asyncio.timeout(5):
+                while not commit_gate:
+                    await asyncio.sleep(0.001)
+            started, release, _ = commit_gate
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not session.poisoned
+            release.set()
+            async with asyncio.timeout(5):
+                await session.wait_for_work()
+            local = await session.next_batch()
+            assert local.records[0].membership.current == "leave"
+            assert session._read_local_intent()["sequence"] == local.sequence
+        finally:
+            if commit_gate:
+                commit_gate[1].set()
+            await session.close()
+            await nio_client.close()

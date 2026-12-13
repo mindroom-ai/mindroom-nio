@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import threading
 
 import pytest
@@ -97,18 +96,17 @@ async def test_idle_sync_cycle_commits_once(tmp_path, first, body, config):
 
 
 @pytest.mark.asyncio
-async def test_effects_wait_for_an_off_loop_wal_fsync(tmp_path, monkeypatch):
+async def test_effects_wait_for_an_off_loop_full_commit(tmp_path, monkeypatch):
     loop = asyncio.get_running_loop()
-    fsync = os.fsync
     events = []
 
-    def slow_disk(fd):
-        # This fsync cannot finish until the event loop runs a callback.
+    def slow_disk(conn):
+        # A timer on the loop must run before the worker can finish committing.
         ran = threading.Event()
-        loop.call_soon_threadsafe(ran.set)
-        waited = ran.wait(5)
-        fsync(fd)
-        loop.call_soon_threadsafe(events.append, ("durable", waited))
+        loop.call_soon_threadsafe(loop.call_later, 0.01, ran.set)
+        assert ran.wait(5)
+        commit(conn)
+        loop.call_soon_threadsafe(events.append, ("committed",))
 
     sync, next_poll, answers = held_polls()
 
@@ -125,33 +123,33 @@ async def test_effects_wait_for_an_off_loop_wal_fsync(tmp_path, monkeypatch):
             (await next_poll()).set_result(web.Response(body=response()))
             await drain_sync(session)
             answer = await next_poll()
-            monkeypatch.setattr(os, "fsync", slow_disk)
+            writer = session._store._writer
+            commit = writer._commit
+            monkeypatch.setattr(writer, "_commit", slow_disk)
             events.clear()
-            wal = session._store._wal
-            commits = wal.commits
             answer.set_result(web.Response(body=classic(1, "$new")))
             async with asyncio.timeout(5):
                 while True:
                     await session.wait_for_work()
                     batch = await session.next_batch()
                     events.append(
-                        ("delivered", batch.completes_sync, wal.synced == wal.commits)
+                        (
+                            "delivered",
+                            batch.completes_sync,
+                            session._store._committing is None,
+                        )
                     )
                     await session.ack(batch)
                     if batch.completes_sync:
                         break
             await next_poll()
-            # A WAL fsync off the loop covers the capture before its batch
-            # reaches the consumer. The acknowledgement then completes the
-            # sync in its own FULL commit, so the completing batch is durable
-            # without another fsync, and the next poll has nothing to sync.
             assert events == [
-                ("durable", True),
+                ("committed",),
                 ("delivered", False, True),
+                ("committed",),
                 ("delivered", True, True),
                 ("poll",),
             ]
-            assert wal.commits - commits == 1
         finally:
             monkeypatch.undo()
             await session.close()

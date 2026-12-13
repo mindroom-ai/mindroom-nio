@@ -13,7 +13,7 @@ from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session, response
 from .runner_test import drain_sync, homeserver
-from .store_test import held_fsync
+from .store_test import held_commit, trace
 
 
 def message(event_id):
@@ -90,7 +90,7 @@ async def test_recovery_orders_tenures_and_resets_rejoin_projection(tmp_path):
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
-        commits = session._store._wal.commits
+        statements = trace(session._store)
         await session._capture_response(limited())
         session._quiescing = True
         runner = asyncio.create_task(session.run())
@@ -119,9 +119,8 @@ async def test_recovery_orders_tenures_and_resets_rejoin_projection(tmp_path):
             assert set(nio_client.rooms[ROOM].users) == {USER}
             assert session.cursor == "s2"
             assert len([p for p, _ in requests if p.endswith("/messages")]) == 1
-            # Capture, the history page, the tail and completion left their
-            # fsync to make_durable().
-            assert session._store._wal.commits - commits == 4
+            # Capture, history, tail and ordered ack/completion commits.
+            assert statements.count("COMMIT") == 12
         finally:
             await session.close()
             await nio_client.close()
@@ -149,13 +148,20 @@ async def test_closing_http_during_recovery_preserves_the_continuation(
             await baseline(session)
             await session._capture_response(limited())
             continuation = session._store.continuation
-            started, release, _ = held_fsync(monkeypatch)
+            started, release, _ = held_commit(monkeypatch, session._store)
+
+            async def write():
+                async with session._store.async_transaction():
+                    session._store.set_cursor(session.cursor)
+
+            writing = asyncio.create_task(write())
             advancing = asyncio.create_task(session._recovery.advance())
             try:
                 assert await asyncio.to_thread(started.wait, 5)
                 await nio_client.close()
             finally:
                 release.set()
+            await writing
             with pytest.raises(LocalProtocolError, match="closed"):
                 await advancing
             assert not requests

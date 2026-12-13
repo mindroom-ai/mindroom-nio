@@ -32,6 +32,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
@@ -256,6 +257,22 @@ from .base_client import (
 
 if TYPE_CHECKING:
     from ..store import MatrixStore
+
+
+@dataclass(slots=True)
+class _HttpBinding:
+    closes: int
+    session: ClientSession | None
+
+    def check(self, client: AsyncClient) -> None:
+        if client._http_close_count != self.closes or (
+            self.session is not None
+            and (self.session.closed or client.client_session is not self.session)
+        ):
+            raise LocalProtocolError("client was closed before the request was sent")
+        if self.session is None:
+            self.session = client.client_session
+
 
 _ShareGroupSessionT = ShareGroupSessionError | ShareGroupSessionResponse
 
@@ -523,6 +540,7 @@ class AsyncClient(Client):
     ):
         self.homeserver = homeserver
         self.client_session: ClientSession | None = None
+        self._http_close_count = 0
 
         self.ssl = ssl
         self.proxy = proxy
@@ -1768,9 +1786,11 @@ class AsyncClient(Client):
         key when needed. A pin authorizes this send without changing global
         device trust. Invalid/unavailable identities raise LocalProtocolError.
 
-        With DurableSync, encryption and retained HTTP work commit atomically;
-        cancellation/restart retries the exact ciphertext. Ordinary clients
-        retain pending ciphertext only in memory, without crash durability.
+        With DurableSync, encryption and retained HTTP work commit atomically.
+        If the recipient becomes invalid while the request is known to be unsent,
+        it is discarded. Once HTTP has started (or the attempt status is unknown
+        after restart), retries resend the exact retained ciphertext. Ordinary
+        clients retain pending ciphertext only in memory, without crash durability.
         Durable transport failures raise the durable transport exception;
         ordinary send failures return ToDeviceError or raise a transport error.
 
@@ -2353,14 +2373,16 @@ class AsyncClient(Client):
         """
         assert self.olm
         retried = False
+        http_binding = self._http_binding()
         while True:
             durable = self._durable_session
             if durable is not None:
+                http_binding.check(self)
                 # Choose between plaintext and encryption as send() starts a
                 # request: with nothing left to sync and the HTTP session
                 # bound. A plaintext request then starts without waiting, so
                 # neither durable sync nor close() can come in between.
-                await self._http_session()
+                http_binding.session = await self._http_session()
             room = self.rooms.get(room_id)
             if room is None:
                 raise LocalProtocolError(f"No such room with id {room_id} found.")
@@ -2381,17 +2403,24 @@ class AsyncClient(Client):
                 return room
 
             try:
+                awaited = False
                 if not room.members_synced:
+                    awaited = True
                     if durable is not None:
                         await durable._outbound.ensure_members(room_id)
                     else:
                         await self.joined_members(room_id)
                     if self.should_query_keys:
+                        if durable is not None:
+                            http_binding.check(self)
                         await self.keys_query()
 
                 # A share another caller started may end without sharing, for
                 # example when that caller is cancelled, so check again after it.
                 while self.olm.should_share_group_session(room_id):
+                    awaited = True
+                    if durable is not None:
+                        http_binding.check(self)
                     try:
                         event = self.sharing_session[room_id]
                         await event.wait()
@@ -2401,6 +2430,25 @@ class AsyncClient(Client):
                             ignore_unverified_devices=ignore_unverified_devices,
                         )
 
+                if awaited and durable is not None:
+                    # Do not reopen HTTP if it was closed during preparation.
+                    http_binding.check(self)
+                    await self._http_session()
+                    if not room.encrypted:
+                        raise LocalProtocolError(
+                            f"Room {room_id} is no longer encrypted"
+                        )
+                    if (
+                        self.rooms.get(room_id) is not room
+                        or self.olm.should_share_group_session(room_id)
+                        or (
+                            not room.members_synced
+                            and durable._outbound.member_cache.get(room_id) is None
+                        )
+                    ):
+                        raise RoomRecipientsChangedError(
+                            "room recipients changed before encryption"
+                        )
                 return room
             except RoomRecipientsChangedError:
                 # A single retry handles an intervening sync without spinning
@@ -3033,6 +3081,9 @@ class AsyncClient(Client):
             ),
         )
 
+    def _http_binding(self) -> _HttpBinding:
+        return _HttpBinding(self._http_close_count, self.client_session)
+
     @client_session
     async def _http_session(self) -> ClientSession:
         """Return the HTTP session once durable sync's commits survive power loss.
@@ -3041,12 +3092,11 @@ class AsyncClient(Client):
         the wait, so that a close() during it fails the request instead of
         leaving it to open another session.
         """
-        session = self.client_session
-        assert session
+        binding = self._http_binding()
+        assert binding.session
         await self._make_durable()
-        if session.closed:
-            raise LocalProtocolError("client was closed before the request was sent")
-        return session
+        binding.check(self)
+        return binding.session
 
     async def _make_durable(self) -> None:
         """Wait until durable sync's commits survive power loss.
@@ -3059,6 +3109,7 @@ class AsyncClient(Client):
 
     async def close(self):
         """Close the underlying HTTP session."""
+        self._http_close_count += 1
         if self.client_session:
             await self.client_session.close()
             self.client_session = None
@@ -3121,11 +3172,19 @@ class AsyncClient(Client):
         import_keys = partial(self.olm.import_keys_static, infile, passphrase)
         sessions = await loop.run_in_executor(None, import_keys)
 
-        for session in sessions:
-            # This could be improved by writing everything to db at once at
-            # the end
-            if self.olm.inbound_group_store.add(session):
-                self.store.save_inbound_group_session(session)
+        durable = self._durable_session
+        if durable is not None:
+            await durable._make_durable()
+        async with (
+            nullcontext()
+            if durable is None
+            else durable._store.async_transaction(
+                phase="import_keys", on_body_error=durable._poison
+            )
+        ):
+            for session in sessions:
+                if self.olm.inbound_group_store.add(session):
+                    self.store.save_inbound_group_session(session)
 
     @logged_in_async
     async def room_create(

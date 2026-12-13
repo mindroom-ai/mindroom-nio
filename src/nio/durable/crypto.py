@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import weakref
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
@@ -56,6 +57,12 @@ class CryptoMaintenance:
             raise LocalProtocolError("durable crypto requires an Olm account")
         self.olm = client.olm
         self._messages: list[tuple[str, ToDeviceMessage]] = []
+        self._discarded_messages: dict[int, weakref.ref[ToDeviceMessage]] = {}
+        self._pending_cache: (
+            tuple[tuple[CryptoRequest, str | None] | None, str | None] | None
+        ) = None
+        self.store.on_rollback = self._invalidate_pending
+        self.store._warm_crypto_cache = self._pending
 
     def _read(self, kind: str) -> Any:
         row = self.store.database.execute_sql(
@@ -72,9 +79,11 @@ class CryptoMaintenance:
 
     def restore(self) -> None:
         """Restore bounded facts; signed device and trust stores stay authoritative."""
+        self._invalidate_pending()
         try:
             facts = self._read("facts")
             if facts is None:
+                self._pending()
                 return
             olm = self.olm
             users = facts["users_for_key_query"]
@@ -235,12 +244,27 @@ class CryptoMaintenance:
         )
         olm.save_account()
 
+    def _invalidate_pending(self) -> None:
+        self._pending_cache = None
+
     def _pending(self) -> tuple[CryptoRequest, str | None] | None:
+        return self._pending_state()[0]
+
+    def _pending_state(
+        self,
+    ) -> tuple[tuple[CryptoRequest, str | None] | None, str | None]:
+        if self._pending_cache is None:
+            self._pending_cache = self._load_pending()
+        return self._pending_cache
+
+    def _load_pending(
+        self,
+    ) -> tuple[tuple[CryptoRequest, str | None] | None, str | None]:
         data = self._read("request")
         if data is None:
-            return None
+            return None, None
         request = CryptoRequest(**data["request"])
-        fingerprint = self.encrypted_fingerprint()
+        fingerprint = self._decode_fingerprint(data.get("encrypted_fingerprint"))
         if (
             not all(isinstance(value, str) for value in asdict(request).values())
             or request.kind not in ("upload", "query", "claim", "to_device")
@@ -258,11 +282,10 @@ class CryptoMaintenance:
             or not any(key == message_id for key, _ in self._messages)
         ):
             raise LocalProtocolError("invalid stored crypto message reference")
-        return request, message_id
+        return (request, message_id), fingerprint
 
-    def encrypted_fingerprint(self) -> str | None:
-        data = self._read("request")
-        value = data.get("encrypted_fingerprint") if data else None
+    @staticmethod
+    def _decode_fingerprint(value: Any) -> str | None:
         if value is not None and (
             not isinstance(value, str)
             or len(value) != 64
@@ -291,6 +314,7 @@ class CryptoMaintenance:
                 "encrypted_fingerprint": encrypted_fingerprint,
             },
         )
+        self._pending_cache = (request, message_id), encrypted_fingerprint
         self.capture()
         return request
 
@@ -305,10 +329,7 @@ class CryptoMaintenance:
             or self.client.outgoing_to_device_messages
             or ("upload" not in completed and olm.should_upload_keys)
             or ("query" not in completed and olm.users_for_key_query)
-            or (
-                "claim" not in completed
-                and (olm.wedged_devices or olm.key_request_devices_no_session)
-            )
+            or ("claim" not in completed and self.client.should_claim_keys)
         )
 
     def next_request(
@@ -325,9 +346,7 @@ class CryptoMaintenance:
             return self.enqueue_upload()
         if "query" not in completed and olm.users_for_key_query:
             return self.enqueue_query()
-        if "claim" not in completed and (
-            olm.wedged_devices or olm.key_request_devices_no_session
-        ):
+        if "claim" not in completed and self.client.should_claim_keys:
             return self.enqueue_claim(dict(olm.get_users_for_key_claiming()))
         return None
 
@@ -350,6 +369,10 @@ class CryptoMaintenance:
         self.store._require_transaction()
         return self._retain_request("claim", Api.keys_claim("", users))
 
+    def is_discarded_message(self, message: ToDeviceMessage) -> bool:
+        ref = self._discarded_messages.get(id(message))
+        return ref is not None and ref() is message
+
     def enqueue_message(
         self,
         message: ToDeviceMessage,
@@ -358,6 +381,8 @@ class CryptoMaintenance:
         encrypted_fingerprint: str | None = None,
     ) -> CryptoRequest:
         self.store._require_transaction()
+        if self.is_discarded_message(message):
+            raise LocalProtocolError("to-device message was discarded before sending")
         retained = next(
             (key for key, previous in self._messages if previous is message), None
         )
@@ -391,6 +416,40 @@ class CryptoMaintenance:
             "to_device", Api.to_device("", event_type, content, request_id), request_id
         )
 
+    def discard_unsent_to_device(self, request: CryptoRequest) -> None:
+        self.store._require_transaction()
+        pending = self._pending()
+        if request.kind != "to_device" or pending is None or pending[0] != request:
+            raise LocalProtocolError(
+                "discarded to-device request does not match pending crypto request"
+            )
+        self._clear_pending()
+        if (message_id := pending[1]) is not None:
+            message = next(
+                (message for key, message in self._messages if key == message_id),
+                None,
+            )
+            if message is not None:
+                # A caller may already have snapshotted this queued message.
+                msg_id = id(message)
+
+                def forget(_: weakref.ref[ToDeviceMessage]) -> None:
+                    self._discarded_messages.pop(msg_id, None)
+
+                self._discarded_messages[msg_id] = weakref.ref(message, forget)
+            self.olm.outgoing_to_device_messages[:] = [
+                queued
+                for queued in self.olm.outgoing_to_device_messages
+                if queued is not message
+            ]
+            self.capture()
+
+    def _clear_pending(self) -> None:
+        self.store.database.execute_sql(
+            "DELETE FROM NioDurableCrypto WHERE kind='request'"
+        )
+        self._pending_cache = (None, None)
+
     def apply(
         self, request: CryptoRequest, body: dict[str, Any]
     ) -> tuple[Response, list[ToDeviceEvent]]:
@@ -417,18 +476,14 @@ class CryptoMaintenance:
             response = KeysClaimResponse.from_dict(body)
         if isinstance(response, ErrorResponse):
             return response, []
+        # An older query response must not consume newer sync invalidations.
         dirty = set(self.olm.users_for_key_query)
         self.client._handle_olm_response(response)
         if isinstance(response, KeysQueryResponse):
-            missing = (
-                set(json.loads(request.body)["device_keys"])
-                - response.device_keys.keys()
-            )
+            missing = (response.queried_users or set()) - response.device_keys.keys()
             self.olm.users_for_key_query.update(dirty | missing)
         observations = self.olm.collect_key_requests()
-        self.store.database.execute_sql(
-            "DELETE FROM NioDurableCrypto WHERE kind='request'"
-        )
+        self._clear_pending()
         self.capture()
         return response, observations
 

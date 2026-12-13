@@ -16,6 +16,7 @@ from nio.exceptions import LocalProtocolError
 from .client_test import ROOM, USER, client, open_session, response
 from .crypto_test import missing_event, publish_account, queue_dummy
 from .recovery_test import baseline, member, message
+from .store_test import fail_commit
 from .runner_test import drain_sync, held_polls, homeserver
 from .sliding_test import settings, settle, window
 
@@ -122,11 +123,8 @@ async def test_close_releases_store_before_reporting_closed(tmp_path):
 async def test_sync_commit_failure_stays_poisoned_after_close(tmp_path, monkeypatch):
     session = open_session(tmp_path)
 
-    def fail_commit():
-        raise RuntimeError("sync commit failed")
-
     try:
-        monkeypatch.setattr(session._store.database, "commit", fail_commit)
+        fail_commit(monkeypatch, session._store, RuntimeError("sync commit failed"))
         with pytest.raises(RuntimeError, match="sync commit failed"):
             await session._accept_response(response())
         assert session.client.disposed is True
@@ -180,9 +178,6 @@ async def test_local_intent_write_failure_poisons_session(tmp_path, monkeypatch)
 async def test_external_poisoning_interrupts_sync_long_poll(tmp_path, monkeypatch):
     sync, next_poll, answers = held_polls("timeout")
 
-    def fail_commit():
-        raise RuntimeError("outbound commit failed")
-
     async with homeserver(sync) as (url, _):
         nio_client = client()
         nio_client.homeserver = url
@@ -195,7 +190,9 @@ async def test_external_poisoning_interrupts_sync_long_poll(tmp_path, monkeypatc
             await drain_sync(session)
             await next_poll("30000")
 
-            monkeypatch.setattr(session._store.database, "commit", fail_commit)
+            fail_commit(
+                monkeypatch, session._store, RuntimeError("outbound commit failed")
+            )
             with pytest.raises(RuntimeError, match="outbound commit failed"):
                 with session._outbound.transaction():
                     pass
@@ -239,12 +236,8 @@ async def test_disposed_client_cannot_encrypt_or_send(
             if end == "close":
                 await session.close()
             else:
-
-                def fail_commit():
-                    raise RuntimeError("commit failed")
-
                 with monkeypatch.context() as failing:
-                    failing.setattr(session._store.database, "commit", fail_commit)
+                    fail_commit(failing, session._store, RuntimeError("commit failed"))
                     with pytest.raises(RuntimeError, match="commit failed"):
                         with session._outbound.transaction():
                             room.users[USER].display_name = "uncommitted"

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
@@ -20,6 +19,7 @@ from ..exceptions import LocalProtocolError
 from ..responses import SlidingSyncResponse, SyncResponse
 from ..rooms import MatrixInvitedRoom, MatrixRoom
 from ..store import MatrixStore, SqliteStore
+from ._wal import _drain_close, _start_close
 from .codec import restore_event
 from .crypto import CryptoMaintenance
 from .model import (
@@ -39,7 +39,7 @@ from .store import DurableStore
 from .transport import HttpError, Transport
 
 if TYPE_CHECKING:
-    from ..client.async_client import AsyncClient
+    from ..client.async_client import AsyncClient, _HttpBinding
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +90,10 @@ class DurableSync:
         self._changed = asyncio.Event()
         self._closing = False
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._poisoned = False
         self._running: asyncio.Task[None] | None = None
+        self._run_done: asyncio.Future[None] | None = None
         self._poll: asyncio.Task[bytes] | None = None
         self._quiescing = False
         self._crypto_lock = asyncio.Lock()
@@ -123,20 +125,24 @@ class DurableSync:
         )
         self._sliding = SlidingSource(self, config.sliding) if config.sliding else None
         self._recovery = Recovery(self)
-        # A failed WAL fsync disposes the client and wakes every waiter.
         store.on_failure = self._poison
+        # A cancelled submitter need not be around to notify the runner.
+        store.on_commit = self._changed.set
+
+    def _restore_room(
+        self, room_id: str, metadata: dict[str, Any] | None = None
+    ) -> MatrixRoom:
+        sql = "SELECT user_id,member FROM NioDurableMember WHERE room_id=?"
+        rows = self._store.database.execute_sql(sql, (room_id,))
+        members = {user_id: json.loads(member) for user_id, member in rows}
+        return restore_room(
+            room_id, self._metadata[room_id] if metadata is None else metadata, members
+        )
 
     def _restore_rooms(self) -> None:
         for room_id, encoded in self._store.load_room_metadata().items():
             metadata = json.loads(encoded)
-            members = {
-                user_id: json.loads(member)
-                for user_id, member in self._store.database.execute_sql(
-                    "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
-                    (room_id,),
-                )
-            }
-            room = restore_room(room_id, metadata, members)
+            room = self._restore_room(room_id, metadata)
             self._metadata[room_id] = metadata
             if metadata.get("membership") in ("leave", "ban"):
                 continue
@@ -148,10 +154,15 @@ class DurableSync:
     def _poison(self) -> None:
         self._poisoned = True
         self.client._dispose()
+        self._outbound.clear_unsent_check()
         try:
-            # The fsync failure callback runs after the store has closed.
-            # Leave any unreported WAL error for an explicit close().
-            if not self._store._closed:
+            # Commit failures own their cleanup and error reporting.
+            if (
+                not self._store._closed
+                and not self._store._transaction_depth
+                and self._store._commit_error is None
+            ):
+                self._store._deferred_ack = None
                 self._store.close()
         finally:
             if self._poll is not None:
@@ -271,13 +282,7 @@ class DurableSync:
     def _change_membership(self, room_id: str, membership: str) -> OwnMembership | None:
         # The single successful local operation already owns its tenure change.
         # Until an authoritative response boundary, reported state is history.
-        intent = self._read_local_intent()
-        if (
-            intent is not None
-            and "sequence" in intent
-            and intent["room_id"] == room_id
-            and not intent.get("observed")
-        ):
+        if self._unobserved_local_intent(room_id) is not None:
             return None
         metadata = self._metadata.setdefault(room_id, {})
         previous = metadata.get("membership")
@@ -333,13 +338,7 @@ class DurableSync:
             and event.membership == "join"
             and self._metadata.get(room_id, {}).get("membership") not in (None, "join")
         ):
-            intent = self._read_local_intent()
-            if (
-                intent is not None
-                and "sequence" in intent
-                and intent["room_id"] == room_id
-                and not intent.get("observed")
-            ):
+            if self._unobserved_local_intent(room_id) is not None:
                 return room
             room = self._reset_joined_room(room_id)
             self._recovery.resets.add(room_id)
@@ -376,8 +375,8 @@ class DurableSync:
     def _complete_input(self) -> None:
         """Retire prepared input and publish its sync completion marker."""
         self._store.finish_input()
-        self._recovery.response = None
         self._store.publish((), completes_sync=True)
+        self._recovery.response = None
 
     def _save_rooms(
         self, rooms: dict[str, MatrixRoom], members: set[tuple[str, str]]
@@ -459,16 +458,7 @@ class DurableSync:
                 record.room_id
             ) or self.client.invited_rooms.get(record.room_id)
             if room is None:
-                members = {
-                    user_id: json.loads(member)
-                    for user_id, member in self._store.database.execute_sql(
-                        "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
-                        (record.room_id,),
-                    )
-                }
-                room = restore_room(
-                    record.room_id, self._metadata[record.room_id], members
-                )
+                room = self._restore_room(record.room_id)
         value = self.client._dispatch_sync_item(
             _SyncItem(
                 record.route,
@@ -489,13 +479,16 @@ class DurableSync:
             raise LocalProtocolError("durable sync runner is already active")
         running = asyncio.current_task()
         assert running is not None
+        run_done = running.get_loop().create_future()
         self._running = running
+        self._run_done = run_done
         # Polls use timeout 0 until this run accepts a response, so a started
         # or restarted client is ready without waiting out a quiet long poll.
         accepted = False
         try:
             while not self._closing:
-                self._assert_active()
+                # Wait here rather than in the poll, which _poison() cancels.
+                await self._make_durable()
                 if self._store.has_batches():
                     self._changed.clear()
                     await self._changed.wait()
@@ -509,8 +502,11 @@ class DurableSync:
                     # unless an ack already completed the input during handoff.
                     if not self._input_prepared():
                         continue
-                    with self._store.transaction(phase="completion", sync_later=True):
-                        self._complete_input()
+                    async with self._store.async_transaction(
+                        phase="completion", on_body_error=self._poison
+                    ):
+                        if self._input_prepared():
+                            self._complete_input()
                     self._changed.set()
                     continue
                 if (
@@ -526,15 +522,15 @@ class DurableSync:
                     and "sequence" not in local
                     and not self._local_lock.locked()
                 ):
+                    http_binding = self.client._http_binding()
                     async with self._local_lock:
                         try:
-                            await self._apply_local_intent(local)
+                            await self._apply_local_intent(
+                                local, http_binding=http_binding
+                            )
                         except HttpError:
                             pass
                     continue
-                # Wait here rather than in the poll, which _poison() cancels
-                # before it would see a failed fsync.
-                await self._make_durable()
                 await self._source_ready.wait()
                 if self._store.has_batches():
                     continue
@@ -616,6 +612,9 @@ class DurableSync:
                 accepted = True
         finally:
             self._running = None
+            self._run_done = None
+            if not run_done.done():
+                run_done.set_result(None)
             self._changed.set()
 
     async def update_sliding_subscriptions(
@@ -642,6 +641,17 @@ class DurableSync:
     def _read_local_intent(self) -> dict[str, Any] | None:
         return self._store.read_local_intent()
 
+    def _unobserved_local_intent(self, room_id: str) -> dict[str, Any] | None:
+        intent = self._read_local_intent()
+        if (
+            intent is not None
+            and "sequence" in intent
+            and intent["room_id"] == room_id
+            and not intent.get("observed")
+        ):
+            return intent
+        return None
+
     def _local_position_matches(self, intent: dict[str, Any]) -> bool:
         metadata = self._metadata.get(intent["room_id"], {})
         return (
@@ -651,18 +661,28 @@ class DurableSync:
 
     async def wait_for_membership_idle(self) -> None:
         """Wait for local acknowledgement and committed authoritative observation."""
-        self._assert_active()
-        while intent := self._read_local_intent():
-            if "sequence" in intent:
-                if intent["sequence"] <= self._store.acked_sequence and intent.get(
-                    "observed"
-                ):
-                    with self._store.transaction(phase="local_membership"):
+
+        def acknowledged(intent: dict[str, Any]) -> bool:
+            return (
+                "sequence" in intent
+                and bool(intent.get("observed"))
+                and intent["sequence"] <= self._store.acked_sequence
+            )
+
+        while True:
+            await self._make_durable()
+            intent = self._read_local_intent()
+            if intent is None:
+                return
+            if acknowledged(intent):
+                async with self._store.async_transaction(phase="local_membership"):
+                    current = self._read_local_intent()
+                    if current == intent and acknowledged(current):
                         self._store.delete_local_intent()
-                    return
+                        return
+                continue
             self._changed.clear()
             await self._changed.wait()
-            self._assert_active()
 
     def _room_ready(self, room_id: str) -> bool:
         # Without complete room state the client cannot know whether a room is
@@ -685,14 +705,15 @@ class DurableSync:
         room can already accept sends.
 
         Both answers come from state that survives power loss, so either may
-        first wait for one fsync of the store. Return True once the client can
+        first wait for an off-loop SQLite commit. Return True once the client can
         send to the room, at once if it already can. Return False as soon as
         the client's own membership in the room, as this session has recorded
         it from sync or ``change_membership()``, is not join, including at the
         call: a room sync has not reported yet, such as one just made with
         ``room_create()``, returns False at once.
         Raise ``LocalProtocolError`` if the session closes while waiting, and
-        ``OSError`` if that fsync fails, which also poisons the session.
+        ``sqlite3.OperationalError`` if that commit fails to sync, which also
+        poisons the session.
         """
         while True:
             await self._make_durable()
@@ -735,112 +756,122 @@ class DurableSync:
             "previous_epoch": previous_epoch,
             "current_membership": current_membership,
         }
+        http_binding = self.client._http_binding()
         await self.wait_for_membership_idle()
         async with self._local_lock:
-            # Compare against durable membership, not one still being synced.
-            await self._make_durable()
-            if not self._local_position_matches(intent):
-                return False
-            if self._read_local_intent() is not None:
-                raise LocalProtocolError("another local membership command is pending")
-            with self._store.transaction(phase="local_membership"):
-                self._store.save_local_intent(intent, create=True)
-            self._source_ready.clear()
-            if self._poll is not None:
-                self._poll.cancel()
-                self._poll = None
             try:
+                await self._make_durable()
+                if not self._local_position_matches(intent):
+                    return False
+                http_binding.check(self.client)
+                async with self._store.async_transaction(phase="local_membership"):
+                    if self._read_local_intent() is not None:
+                        raise LocalProtocolError(
+                            "another local membership command is pending"
+                        )
+                    self._store.save_local_intent(intent, create=True)
+                    # Freeze polling before awaiting this commit, not after it.
+                    self._source_ready.clear()
+                    if self._poll is not None:
+                        self._poll.cancel()
+                        self._poll = None
                 while self._store.has_input():
                     self._changed.clear()
                     await self._changed.wait()
                     self._assert_active()
-                return await self._apply_local_intent(intent)
+                return await self._apply_local_intent(intent, http_binding=http_binding)
             finally:
                 self._source_ready.set()
                 self._changed.set()
 
-    async def _apply_local_intent(self, intent: dict[str, Any]) -> bool:
-        if not self._local_position_matches(intent):
-            with self._store.transaction(phase="local_membership"):
-                self._store.delete_local_intent()
-            self._changed.set()
-            return False
+    async def _apply_local_intent(
+        self, intent: dict[str, Any], *, http_binding: _HttpBinding
+    ) -> bool:
         room_id = intent["room_id"]
         target = intent["current_membership"]
-        if target == "join" and "join_baseline_cursor" not in intent:
-            # A filtered sync can advance cursor without updating membership.
-            # Only a nonjoined observation at this exact boundary proves a join.
-            # Save the proof before HTTP; an uncertain retry must not refresh it.
-            metadata = self._metadata.get(room_id, {})
-            intent["join_baseline_cursor"] = (
-                self.cursor
-                if metadata.get("membership") in ("invite", "leave", "ban")
-                and metadata.get("nonjoined_cursor") == self.cursor
-                else None
-            )
-            with self._store.transaction(phase="local_membership"):
+        await self._make_durable()
+        if not self._local_position_matches(intent) or (
+            target == "join" and "join_baseline_cursor" not in intent
+        ):
+            async with self._store.async_transaction(phase="local_membership"):
+                if self._read_local_intent() != intent:
+                    return False
+                if not self._local_position_matches(intent):
+                    self._store.delete_local_intent()
+                    return False
+                # Only a nonjoined observation at this exact boundary proves
+                # a join. Save it before HTTP; a retry must not refresh it.
+                metadata = self._metadata.get(room_id, {})
+                intent["join_baseline_cursor"] = (
+                    self.cursor
+                    if metadata.get("membership") in ("invite", "leave", "ban")
+                    and metadata.get("nonjoined_cursor") == self.cursor
+                    else None
+                )
                 self._store.save_local_intent(intent)
         method, path = (
             Api.join("", room_id) if target == "join" else Api.room_leave("", room_id)
         )
         try:
+            http_binding.check(self.client)
             await self._transport.request(method, path, "{}")
         except HttpError:
-            with self._store.transaction(phase="local_membership"):
-                self._store.delete_local_intent()
+            async with self._store.async_transaction(phase="local_membership"):
+                if self._read_local_intent() == intent:
+                    self._store.delete_local_intent()
             self._changed.set()
             raise
         self._assert_active()
-        try:
-            with self._store.transaction(phase="local_membership"):
-                previous, epoch = (
-                    intent["previous_membership"],
-                    intent["previous_epoch"],
+        async with self._store.async_transaction(
+            phase="local_membership", on_body_error=self._poison
+        ):
+            if self._read_local_intent() != intent:
+                return False
+            previous, epoch = (
+                intent["previous_membership"],
+                intent["previous_epoch"],
+            )
+            change = OwnMembership(
+                previous,
+                target,
+                epoch,
+                epoch + (previous == "join" and target == "leave"),
+                "local",
+            )
+            room = self.client.rooms.get(room_id) or MatrixRoom(
+                room_id, self.client.user_id
+            )
+            self._metadata.setdefault(room_id, {}).update(
+                membership=target,
+                membership_epoch=change.current_epoch,
+                baseline=False,
+            )
+            self._outbound.member_cache.pop(room_id, None)
+            if target == "join":
+                room = self._reset_joined_room(room_id)
+                if self._sliding is not None:
+                    self._sliding.forget_room(room_id)
+            else:
+                self.client.rooms.pop(room_id, None)
+                if self.client.olm:
+                    self.client.olm.outbound_group_sessions.pop(room_id, None)
+            self.client.invited_rooms.pop(room_id, None)
+            self._save_rooms({room_id: room}, set())
+            batch = self._store.publish(
+                (
+                    SyncRecord(
+                        RecordKind.ROOM_LIFECYCLE,
+                        room_id,
+                        {"membership": target},
+                        membership=change,
+                        membership_epoch=change.current_epoch,
+                    ),
                 )
-                change = OwnMembership(
-                    previous,
-                    target,
-                    epoch,
-                    epoch + (previous == "join" and target == "leave"),
-                    "local",
-                )
-                room = self.client.rooms.get(room_id) or MatrixRoom(
-                    room_id, self.client.user_id
-                )
-                self._metadata.setdefault(room_id, {}).update(
-                    membership=target,
-                    membership_epoch=change.current_epoch,
-                    baseline=False,
-                )
-                self._outbound.member_cache.pop(room_id, None)
-                if target == "join":
-                    room = self._reset_joined_room(room_id)
-                    if self._sliding is not None:
-                        self._sliding.forget_room(room_id)
-                else:
-                    self.client.rooms.pop(room_id, None)
-                    if self.client.olm:
-                        self.client.olm.outbound_group_sessions.pop(room_id, None)
-                self.client.invited_rooms.pop(room_id, None)
-                self._save_rooms({room_id: room}, set())
-                batch = self._store.publish(
-                    (
-                        SyncRecord(
-                            RecordKind.ROOM_LIFECYCLE,
-                            room_id,
-                            {"membership": target},
-                            membership=change,
-                            membership_epoch=change.current_epoch,
-                        ),
-                    )
-                )
-                intent["sequence"] = batch.sequence
-                self._store.save_local_intent(intent)
-            self._changed.set()
-            return True
-        except BaseException:
-            self._poison()
-            raise
+            )
+            intent["sequence"] = batch.sequence
+            self._store.save_local_intent(intent)
+        self._changed.set()
+        return True
 
     async def quiesce(self) -> None:
         """Stop polling; finish captured input while the consumer keeps draining."""
@@ -863,19 +894,22 @@ class DurableSync:
         )
 
     async def ack(self, batch: SyncBatch) -> None:
-        self._assert_active()
-        if self._should_complete_with_ack(batch):
-            with self._store.transaction(phase="ack_complete"):
-                self._store.ack(batch)
-                self._complete_input()
-        else:
-            self._store.ack(batch)
+        await self._make_durable()
+        store = self._store
+        if not store._try_fast_ack(batch):
+            phase = "ack_complete" if self._should_complete_with_ack(batch) else "ack"
+            async with store.async_transaction(phase=phase):
+                complete = self._should_complete_with_ack(batch)
+                store._ack_in_transaction(batch)
+                if complete:
+                    self._complete_input()
         self._changed.set()
 
     async def wait_for_work(self) -> None:
         """Wait for a batch that survives power loss.
 
-        Raise ``OSError`` if its fsync fails, which also poisons the session.
+        Raise ``sqlite3.OperationalError`` if the off-loop commit fails to sync,
+        which also poisons the session.
         """
         while True:
             await self._make_durable()
@@ -885,43 +919,70 @@ class DurableSync:
             await self._changed.wait()
 
     async def close(self) -> None:
-        """Stop the runner and release the store and the client.
+        """Stop the runner and release the store and the client off-loop.
 
-        Raise the ``OSError`` of a final WAL fsync that failed, once everything
-        is released.
+        Report an unobserved SQLite commit failure after the workers and the
+        lease are released. Caller cancellation is propagated after teardown
+        finishes.
         """
-        if self._closing:
-            return
-        self._store._assert_closable()
-        self._closing = True
         running = self._running
-        if running is asyncio.current_task():
-            running = None
-        if running is not None:
-            running.cancel()
+        called_by_runner = running is not None and running is asyncio.current_task()
+        if called_by_runner and self._close_task is not None:
+            return  # A callback in run() cannot wait for run() to exit.
+        if self._close_task is None:
+            if self._closed:
+                self._store._report_commit_error()
+                return
+            if (
+                running is not None
+                and not running.done()
+                and running.get_loop() is not asyncio.get_running_loop()
+            ):
+                raise RuntimeError("Durable sync runner belongs to another event loop")
+            self._store._assert_closable()
+            self._closing = True
+            self._changed.set()
+            run_done = None if called_by_runner else self._run_done
+            if running is not None and not called_by_runner:
+                running.cancel()
+            self._close_task = _start_close(self._close(run_done))
+        task = self._close_task
         try:
-            # Wait for the fsync off the loop before joining the runner. A
-            # poisoned session may have closed its store already; close()
-            # below still reports an fsync failure no waiter received.
-            with suppress(LocalProtocolError):
-                await self._store.make_durable()
+            await _drain_close(task)
         finally:
+            if self._close_task is task and task.done():
+                self._close_task = None
+
+    async def _close(self, run_done: asyncio.Future[None] | None) -> None:
+        try:
+            if run_done is not None:
+                # The caller's task may itself close the session after run().
+                await _drain_close(run_done)
+        finally:
+            cancelled = None
             try:
-                if running is not None:
+                outbound = self._outbound
+                while (
+                    not (self._store._closed or self.poisoned)
+                    and outbound.has_unsent_check()
+                ):
                     try:
-                        await running
-                    except asyncio.CancelledError:
-                        pass
+                        await outbound.revalidate_unsent_on_close()
+                        break
+                    except asyncio.CancelledError as error:
+                        # Loop shutdown can cancel the teardown task itself.
+                        cancelled = error
             finally:
                 try:
-                    self._store.close()
+                    await self._store.aclose()
                 finally:
                     if self._store._closed:
+                        self._outbound.clear_unsent_check()
                         self.client._dispose()
                         self._closed = True
                         self._changed.set()
-                    else:
-                        self._closing = False
+            if cancelled is not None:
+                raise cancelled
 
 
 def open_durable_sync(

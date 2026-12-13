@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 import vodozemac
-from aiohttp import web
+from aiohttp import ClientSession, web
 from unpaddedbase64 import decode_base64
 
 from nio.crypto import Olm, TrustState
@@ -19,13 +19,39 @@ from nio.exceptions import (
     LocalProtocolError,
     MembersSyncError,
     OlmUnverifiedDeviceError,
+    RoomRecipientsChangedError,
 )
-from nio.responses import JoinedMembersError
+from nio.responses import JoinedMembersError, KeysQueryResponse
 from nio.rooms import MatrixRoom
 
 from .client_test import ROOM, USER, client, open_session
 from .crypto_test import missing_event, publish_account, queue_dummy, room_key_request
-from .runner_test import drain_sync, homeserver
+from .pinned_transport_test import (
+    PEER,
+    notice,
+    query_body,
+    saved_session,
+    seed_session,
+    transport_client,
+)
+from .pinned_transport_test import peer as peer
+from .runner_test import drain_sync, empty_json_response, homeserver
+from .store_test import fail_commit, held_commit, trace
+
+
+def seed_shareable_room(session, *, display_name=None):
+    nio_client = session.client
+    with session._store.transaction():
+        publish_account(nio_client.olm)
+        peer, device = queue_dummy(nio_client.olm)
+        nio_client.olm.outgoing_to_device_messages.clear()
+        nio_client.verify_device(device)
+        session._crypto.capture()
+    room = MatrixRoom(ROOM, USER, encrypted=True)
+    room.add_member(USER, display_name, None)
+    room.members_synced = True
+    nio_client.rooms[ROOM] = room
+    return peer, device
 
 
 @pytest.mark.asyncio
@@ -156,6 +182,111 @@ async def test_public_to_device_retries_exact_request_after_cancel(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("http_state", ["unbound", "bound", "closing"])
+async def test_close_during_to_device_retention_commit(
+    tmp_path, monkeypatch, http_state
+):
+    async with homeserver(None, membership=empty_json_response) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        if http_state != "unbound":
+            nio_client.client_session = ClientSession()
+        original_http = nio_client.client_session
+        closing = None
+        close_entered, close_release = asyncio.Event(), asyncio.Event()
+        close_http = ClientSession.close
+
+        async def pause_close(http):
+            close_entered.set()
+            await close_release.wait()
+            await close_http(http)
+
+        message = ToDeviceMessage("org.example.notice", USER, "OTHER", {"value": 1})
+        started, release, _ = held_commit(monkeypatch, session._store)
+        sending = asyncio.create_task(nio_client.to_device(message, "retained-send"))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            if http_state == "closing":
+                monkeypatch.setattr(ClientSession, "close", pause_close)
+                closing = asyncio.create_task(nio_client.close())
+                await asyncio.wait_for(close_entered.wait(), 5)
+            else:
+                await nio_client.close()
+            release.set()
+            with pytest.raises(LocalProtocolError, match="closed before the request"):
+                await asyncio.wait_for(sending, 5)
+            assert not requests
+            assert nio_client.client_session is (
+                original_http if http_state == "closing" else None
+            )
+            pending, _ = session._crypto._load_pending()
+            assert pending and pending[0].request_id == "retained-send"
+        finally:
+            release.set()
+            close_release.set()
+            if closing is not None:
+                await closing
+            await asyncio.gather(sending, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_close_during_queued_to_device_sends(tmp_path, monkeypatch):
+    async with homeserver(None, membership=empty_json_response) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        first = ToDeviceMessage("org.example.notice", USER, "OTHER", {"value": 1})
+        second = ToDeviceMessage("org.example.notice", USER, "OTHER", {"value": 2})
+        nio_client.outgoing_to_device_messages.extend((first, second))
+
+        second_started = asyncio.Event()
+        children = []
+        to_device = nio_client.to_device
+
+        async def track_send(message):
+            children.append(asyncio.current_task())
+            if message is second:
+                second_started.set()
+            return await to_device(message)
+
+        monkeypatch.setattr(nio_client, "to_device", track_send)
+        started, release, _ = held_commit(monkeypatch, session._store)
+        sending = asyncio.create_task(nio_client.send_to_device_messages())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await asyncio.wait_for(second_started.wait(), 5)
+            await nio_client.close()
+            release.set()
+            with pytest.raises(LocalProtocolError, match="closed before the request"):
+                await asyncio.wait_for(sending, 5)
+            # gather() raises for the first failure without waiting for its sibling.
+            results = await asyncio.wait_for(
+                asyncio.gather(*children, return_exceptions=True), 5
+            )
+            assert len(results) == 2
+            assert all(
+                isinstance(result, LocalProtocolError)
+                and "closed before the request" in str(result)
+                for result in results
+            )
+            assert not requests
+            assert nio_client.client_session is None
+            pending, _ = session._crypto._load_pending()
+            assert pending and json.loads(pending[0].body) == {
+                "messages": {USER: {"OTHER": {"value": 1}}}
+            }
+        finally:
+            release.set()
+            await asyncio.gather(sending, return_exceptions=True)
+            await asyncio.gather(*children, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
 async def test_unverified_group_share_leaves_session_usable(tmp_path):
     sent = []
 
@@ -212,12 +343,13 @@ async def test_failed_verification_commit_prevents_later_key_forward(
             group.shared = True
             session._crypto.capture()
 
-        def fail_commit():
-            raise RuntimeError("injected commit failure")
-
         try:
             with monkeypatch.context() as commit_failure:
-                commit_failure.setattr(session._store.database, "commit", fail_commit)
+                fail_commit(
+                    commit_failure,
+                    session._store,
+                    RuntimeError("injected commit failure"),
+                )
                 with pytest.raises(RuntimeError, match="injected commit failure"):
                     nio_client.verify_device(device)
             error = None
@@ -263,11 +395,10 @@ async def test_failed_public_trust_commit_discards_client_and_restores_from_sqli
     if initial_change is not None:
         assert getattr(nio_client, initial_change)(device)
 
-    def fail_commit():
-        raise RuntimeError("injected commit failure")
-
     with monkeypatch.context() as commit_failure:
-        commit_failure.setattr(session._store.database, "commit", fail_commit)
+        fail_commit(
+            commit_failure, session._store, RuntimeError("injected commit failure")
+        )
         with pytest.raises(RuntimeError, match="injected commit failure"):
             getattr(nio_client, failed_change)(device)
     assert nio_client.disposed is True
@@ -380,16 +511,7 @@ async def test_group_ciphertext_survives_cancel_and_restart(tmp_path):
         nio_client = client()
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
-        with session._store.transaction():
-            publish_account(nio_client.olm)
-            peer, device = queue_dummy(nio_client.olm)
-            nio_client.olm.outgoing_to_device_messages.clear()
-            nio_client.verify_device(device)
-            session._crypto.capture()
-        room = MatrixRoom(ROOM, USER, encrypted=True)
-        room.add_member(USER, "Alice", None)
-        room.members_synced = True
-        nio_client.rooms[ROOM] = room
+        peer, device = seed_shareable_room(session, display_name="Alice")
         sharing = asyncio.create_task(nio_client.share_group_session(ROOM))
         try:
             async with asyncio.timeout(3):
@@ -420,6 +542,180 @@ async def test_group_ciphertext_survives_cancel_and_restart(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_close_during_room_send_group_share_retention_commit(
+    tmp_path, monkeypatch
+):
+    async with homeserver(None, membership=empty_json_response) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        _, device = seed_shareable_room(session)
+        started, release, _ = held_commit(monkeypatch, session._store)
+        sending = asyncio.create_task(
+            nio_client.room_send(ROOM, "m.room.message", {"body": "hello"})
+        )
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await nio_client.close()
+            release.set()
+            with pytest.raises(LocalProtocolError):
+                await asyncio.wait_for(sending, 5)
+            assert not requests
+            assert nio_client.client_session is None
+            pending, _ = session._crypto._load_pending()
+            assert pending and "/sendToDevice/m.room.encrypted/" in pending[0].path
+            assert device.id in json.loads(pending[0].body)["messages"][USER]
+        finally:
+            release.set()
+            await asyncio.gather(sending, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+async def cancel_before_http(task):
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume", [None, "maintain", "_finish_pending", "close"])
+async def test_blacklist_during_group_chunk_commit_discards_the_unsent_request(
+    tmp_path, monkeypatch, resume
+):
+    nio_client = client()
+    session = open_session(tmp_path, nio_client)
+    store = session._store
+    _, device = seed_shareable_room(session)
+    requests = []
+
+    async def request(method, path, body=None):
+        requests.append(path)
+        return b"{}"
+
+    monkeypatch.setattr(session._transport, "request", request)
+    started, release, _ = held_commit(monkeypatch, store)
+    sharing = asyncio.create_task(nio_client.share_group_session(ROOM))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        pending = session._crypto._pending()
+        assert pending and device.id in json.loads(pending[0].body)["messages"][USER]
+        # Blacklist waits for the writer, but doesn't yield to the share task.
+        release.set()
+        assert nio_client.blacklist_device(device)
+        assert ROOM not in nio_client.olm.outbound_group_sessions
+        if resume is None:
+            with pytest.raises(RoomRecipientsChangedError):
+                await sharing
+            assert not requests and session._crypto._pending() is None
+            await session._outbound._finish_pending()
+        else:
+            await cancel_before_http(sharing)
+            if resume != "close":
+                await getattr(session._outbound, resume)()
+        if resume != "close":
+            assert session._crypto._pending() is None
+        assert not requests and not session.poisoned
+    finally:
+        release.set()
+        await asyncio.gather(sharing, return_exceptions=True)
+        await session.close()
+        await nio_client.close()
+    reopened = open_session(tmp_path)
+    try:
+        monkeypatch.setattr(reopened._transport, "request", request)
+        assert reopened._crypto._pending() is None
+        await reopened._outbound.maintain()
+        assert not requests
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resume", [None, "maintain", "_finish_pending", "close", "public_send", "snapshot"]
+)
+async def test_blacklist_during_pinned_send_commit_discards_the_unsent_request(
+    tmp_path, monkeypatch, peer, resume
+):
+    peer_olm, keys = peer
+
+    async def query(_):
+        return KeysQueryResponse.from_dict(query_body(keys))
+
+    async with homeserver(None, membership=empty_json_response) as (url, requests):
+        async with transport_client(tmp_path, url, True) as (nio_client, session):
+            await seed_session(nio_client, session, keys)
+            with session._store.transaction():
+                publish_account(nio_client.olm)
+            device = nio_client.olm.device_store[PEER]["OTHER"]
+            before = saved_session(session)
+            monkeypatch.setattr(session._outbound, "_keys_query", query)
+            started, release, _ = held_commit(monkeypatch, session._store)
+            sending = asyncio.create_task(
+                nio_client.encrypted_to_device(
+                    notice(),
+                    recipient_ed25519=peer_olm.account.identity_keys["ed25519"],
+                )
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 5)
+                # Blacklist waits for the writer, but doesn't yield to the send task.
+                release.set()
+                assert nio_client.blacklist_device(device)
+                if resume is None:
+                    with pytest.raises(
+                        LocalProtocolError, match="unavailable or blocked"
+                    ):
+                        await asyncio.wait_for(sending, 5)
+                else:
+                    await cancel_before_http(sending)
+                    if resume == "public_send":
+                        with pytest.raises(
+                            LocalProtocolError, match="unavailable or blocked"
+                        ):
+                            await nio_client.send_to_device_messages()
+                    elif resume == "snapshot":
+                        # Queue maintenance first, then a send holding its own
+                        # reference to the still-queued ciphertext.
+                        async with session._crypto_lock:
+                            maintaining = asyncio.create_task(
+                                session._outbound.maintain()
+                            )
+                            await asyncio.sleep(0)
+                            (message,) = nio_client.outgoing_to_device_messages
+                            stale_send = asyncio.create_task(
+                                nio_client.to_device(message)
+                            )
+                            await asyncio.sleep(0)
+                        await maintaining
+                        with pytest.raises(
+                            LocalProtocolError, match="discarded before sending"
+                        ):
+                            await stale_send
+                    elif resume != "close":
+                        await getattr(session._outbound, resume)()
+                assert not requests and not session.poisoned
+                if resume != "close":
+                    assert session._crypto._pending() is None
+                    assert not nio_client.outgoing_to_device_messages
+                committed = saved_session(session)
+                assert committed != before
+            finally:
+                release.set()
+                await asyncio.gather(sending, return_exceptions=True)
+
+        async with transport_client(tmp_path, url, True) as (nio_client, reopened):
+            assert reopened._crypto._pending() is None
+            assert not nio_client.outgoing_to_device_messages
+            assert saved_session(reopened) == committed
+            await reopened._outbound._finish_pending()
+            await reopened._outbound.maintain()
+            assert not requests and not reopened.poisoned
+
+
+@pytest.mark.asyncio
 async def test_invalidation_during_group_http_prevents_completion(tmp_path):
     nio_client = client()
     replacement = None
@@ -433,16 +729,7 @@ async def test_invalidation_during_group_http_prevents_completion(tmp_path):
     async with homeserver(None, membership=send) as (url, _):
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
-        with session._store.transaction():
-            publish_account(nio_client.olm)
-            _, device = queue_dummy(nio_client.olm)
-            nio_client.olm.outgoing_to_device_messages.clear()
-            nio_client.verify_device(device)
-            session._crypto.capture()
-        room = MatrixRoom(ROOM, USER, encrypted=True)
-        room.add_member(USER, "Alice", None)
-        room.members_synced = True
-        nio_client.rooms[ROOM] = room
+        seed_shareable_room(session, display_name="Alice")
         try:
             with pytest.raises(LocalProtocolError, match="changed while sharing"):
                 await nio_client.share_group_session(ROOM)
@@ -681,6 +968,53 @@ async def test_cached_only_recipient_revocation_invalidates_group(tmp_path, revo
 
 
 @pytest.mark.asyncio
+async def test_sync_device_change_during_query_stays_dirty_after_reopen(
+    tmp_path, monkeypatch, peer
+):
+    _, keys = peer
+
+    async def query(request):
+        assert (await request.json())["device_keys"] == {PEER: []}
+        assert PEER not in nio_client.olm.users_for_key_query
+        await session._accept_response(
+            json.dumps(
+                {
+                    "next_batch": "changed",
+                    "device_lists": {"changed": [PEER], "left": []},
+                }
+            ).encode()
+        )
+        assert PEER in nio_client.olm.users_for_key_query
+        return web.json_response(query_body(keys))
+
+    async with homeserver(None, query=query) as (url, _):
+        async with transport_client(tmp_path, url, True) as (nio_client, session):
+            olm = nio_client.olm
+            with session._store.transaction():
+                nio_client._handle_olm_response(
+                    KeysQueryResponse.from_dict(query_body(keys))
+                )
+                olm.users_for_key_query.add(PEER)
+                session._crypto.capture()
+
+            handle_query = olm._handle_key_query
+
+            def consume_queried_users(response):
+                handle_query(response)
+                # Olm currently leaves dirty users alone for scoped queries.
+                # Exercise the durable owner's guarantee even if Olm clears them.
+                olm.users_for_key_query.difference_update(response.device_keys)
+
+            monkeypatch.setattr(olm, "_handle_key_query", consume_queried_users)
+            response = await nio_client.keys_query()
+            assert PEER in response.device_keys
+            assert olm.users_for_key_query == {PEER}
+
+        async with transport_client(tmp_path, url, True) as (nio_client, _):
+            assert nio_client.olm.users_for_key_query == {PEER}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("restart", [False, True])
 async def test_sync_device_change_queries_cached_recipient_after_successful_query(
     tmp_path, restart
@@ -794,3 +1128,125 @@ async def test_sync_device_change_queries_cached_recipient_after_successful_quer
             await session.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", [False, True], ids=["room_encrypt", "room_send"])
+async def test_shared_room_encryption_needs_no_sqlite_commit(tmp_path, send):
+    sent = []
+
+    async def http(request):
+        assert "/send/m.room.encrypted/" in request.path
+        sent.append(await request.json())
+        return web.json_response({"event_id": "$sent"})
+
+    async with homeserver(None, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        try:
+            room = MatrixRoom(ROOM, USER, encrypted=True)
+            room.members_synced = True
+            nio_client.rooms[ROOM] = room
+            nio_client.olm.create_outbound_group_session(ROOM)
+            group = nio_client.olm.outbound_group_sessions[ROOM]
+            group.shared = True
+
+            sql = trace(session._store)
+            operation = nio_client.room_send if send else nio_client.room_encrypt
+            with pytest.raises(TypeError, match="not JSON serializable"):
+                await operation(ROOM, "m.room.message", {"body": object()})
+            assert group.message_index == 0 and not sent and not session.poisoned
+
+            result = await operation(ROOM, "m.room.message", {"body": "hello"})
+            assert not any(stmt.startswith(("BEGIN", "COMMIT")) for stmt in sql)
+            assert len(sent) == int(send)
+            content = sent[0] if send else result
+            assert content["algorithm"] == "m.megolm.v1.aes-sha2"
+            assert content["session_id"] == group.id and group.message_index == 1
+        finally:
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
+@pytest.mark.parametrize("change", ["room", "cache", "unencrypted", "close", "replace"])
+async def test_room_encryption_revalidates_after_recipient_lookup(
+    tmp_path, monkeypatch, operation, change
+):
+    sent = []
+
+    async def http(request):
+        assert "/send/m.room.encrypted/" in request.path
+        sent.append(await request.json())
+        return web.json_response({"event_id": "$sent"})
+
+    async with homeserver(None, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        room = MatrixRoom(ROOM, USER, encrypted=True)
+        nio_client.rooms[ROOM] = room
+        session._metadata[ROOM] = {"membership": "join", "baseline": True}
+        nio_client.olm.create_outbound_group_session(ROOM)
+        original_group = nio_client.olm.outbound_group_sessions[ROOM]
+        original_group.shared = True
+        session._outbound.member_cache[ROOM] = []
+        entered, release = asyncio.Event(), asyncio.Event()
+        lookups = []
+
+        async def ensure_members(room_id):
+            assert room_id == ROOM
+            lookups.append(nio_client.rooms[ROOM])
+            entered.set()
+            await release.wait()
+
+        monkeypatch.setattr(session._outbound, "ensure_members", ensure_members)
+        encrypting = asyncio.create_task(
+            getattr(nio_client, operation)(ROOM, "m.room.message", {"body": "hello"})
+        )
+        original_http = None
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            original_http = nio_client.client_session
+            if change == "room":
+                replacement_room = MatrixRoom(ROOM, USER, encrypted=True)
+                nio_client.rooms[ROOM] = replacement_room
+                nio_client.olm.create_outbound_group_session(ROOM)
+                replacement_group = nio_client.olm.outbound_group_sessions[ROOM]
+                replacement_group.shared = True
+            elif change == "cache":
+                session._outbound.member_cache.pop(ROOM)
+            elif change == "unencrypted":
+                room.encrypted = False
+            elif change == "close":
+                await nio_client.close()
+            else:
+                nio_client.client_session = ClientSession()
+            current_http = nio_client.client_session
+            release.set()
+            if change == "room":
+                result = await asyncio.wait_for(encrypting, 5)
+                content = sent[0] if operation == "room_send" else result
+                assert content["session_id"] == replacement_group.id
+                assert lookups == [room, replacement_room]
+            else:
+                error = (
+                    RoomRecipientsChangedError
+                    if change == "cache"
+                    else LocalProtocolError
+                )
+                with pytest.raises(error):
+                    await asyncio.wait_for(encrypting, 5)
+                assert not sent
+                assert len(lookups) == (2 if change == "cache" else 1)
+            assert nio_client.client_session is current_http
+            assert original_group.message_index == 0 and not session.poisoned
+        finally:
+            release.set()
+            await asyncio.gather(encrypting, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+            if original_http is not None:
+                await original_http.close()

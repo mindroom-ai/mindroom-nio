@@ -26,7 +26,11 @@ from .client_test import (
     response,
 )
 from .crypto_test import publish_account, room_key_request
-from .store_test import durable_ack, message, trace
+from .store_test import durable_ack, fail_commit, message, trace
+
+
+async def empty_json_response(_):
+    return web.json_response({})
 
 
 @asynccontextmanager
@@ -502,9 +506,9 @@ async def test_only_final_batch_ack_commits_completion(tmp_path):
             assert statements.count("COMMIT") == 1
             following = await session.next_batch()
             assert following.sequence == batch.sequence + 1
-            # Only the acknowledgement that also completes input is nested.
-            assert sum(sql.startswith("SAVEPOINT") for sql in statements) == int(
-                following.completes_sync
+            assert (
+                any(sql.startswith("DELETE FROM NioDurableInput") for sql in statements)
+                == following.completes_sync
             )
             if following.completes_sync:
                 assert not store.has_input()
@@ -570,28 +574,28 @@ async def test_ack_leaves_prepared_input_when_crypto_needs_the_runner(tmp_path, 
 
 
 @pytest.mark.asyncio
-async def test_failed_ack_completion_rolls_back_without_poisoning(
-    tmp_path, monkeypatch
-):
+async def test_failed_ack_completion_replays_after_poisoning(tmp_path, monkeypatch):
     session = open_session(tmp_path)
     try:
         batch = prepared_batch(session)
 
-        def fail_commit():
-            raise RuntimeError("ack commit failed")
-
         with monkeypatch.context() as failure:
-            failure.setattr(session._store.database, "commit", fail_commit)
+            fail_commit(failure, session._store, RuntimeError("ack commit failed"))
             with pytest.raises(RuntimeError, match="ack commit failed"):
                 await session.ack(batch)
-        assert not session.poisoned
-        assert await session.next_batch() == batch
-        assert session._store.continuation["phase"] == "prepared"
-        await session.ack(batch)
-        assert (await session.next_batch()).completes_sync
-        assert not session._store.has_input()
+        assert session.poisoned
     finally:
         await session.close()
+    reopened = open_session(tmp_path)
+    try:
+        assert await reopened.next_batch() == batch
+        assert reopened._store.continuation["phase"] == "prepared"
+        reopened.client.olm.account.shared = True
+        await reopened.ack(batch)
+        assert (await reopened.next_batch()).completes_sync
+        assert not reopened._store.has_input()
+    finally:
+        await reopened.close()
 
 
 @pytest.mark.asyncio

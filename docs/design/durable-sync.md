@@ -251,10 +251,16 @@ and group-share methods use this same pending-request owner. They never bypass
 the durable crypto transaction. Group sharing still uses nio's normal recipient
 selection and encryption generator; each generated chunk is retained before its
 HTTP send. A concurrent room departure or device change may invalidate an
-outbound group session, so an earlier response cannot mark a replacement session
-shared. A process restart may create a new outbound group session; already
-retained ciphertext is retried unchanged. Public interactive approval or
-cancellation commits its decision and generated sends before returning.
+outbound group session. If invalidation is detected after the retention commit
+but before the first HTTP attempt, the unsent chunk is discarded. An earlier
+response cannot mark a replacement session shared. A process restart may create
+a new outbound group session; retained ciphertext is retried unchanged. Public
+interactive approval or cancellation commits its decision and generated sends
+before returning.
+
+For a pinned `encrypted_to_device()` send, discard a retained request known to
+be unsent if its recipient becomes invalid. Once HTTP has started (or the
+attempt status is unknown after restart), retry the exact retained ciphertext.
 
 An attached client's `joined_members()` returns the current server response
 without replacing the historical room projection used for recovery. Outgoing
@@ -336,8 +342,9 @@ unmerged prototype formats are unsupported. Normal schema version, identity,
 foreign-key, and decoded-data validation remain. Import without `fcntl` works;
 using ownership without supported locking fails clearly.
 
-Durable SQLite uses WAL with `synchronous=FULL` by default; the sync loop's
-hot-path commits defer their WAL fsync off the event loop as described below.
+Durable SQLite uses WAL with `synchronous=FULL` by default. The store's persistent
+`nio-sqlite-writer` thread runs SQLite's native FULL commit off the event loop,
+as described below.
 Measured batch preparation, delivery and acknowledgement for 200 encrypted
 events took 52.9 ms with NORMAL and 61.5 ms with FULL; 1,000 took 270.4 ms and
 280.9 ms. According to
@@ -347,7 +354,7 @@ and storage honor synchronization. Process-kill tests verify crash atomicity;
 they do not simulate hardware failure. Application handoff requires its journal
 to synchronize admission before acknowledging nio; MindRoom already uses FULL
 for its SQLite writer. No claim covers lying storage, disk loss, or unsynchronized
-consumer databases. Application writes still run on the event loop. After a
+consumer databases. Application transaction bodies still run on the event loop. After a
 writing commit takes the WAL above 4 MiB, one coalesced, short-lived daemon thread
 can run a non-transactional `PASSIVE` checkpoint on its own connection. This
 requires the [SQLite WAL-reset fix](https://sqlite.org/wal.html#walresetbug):
@@ -369,56 +376,45 @@ Response-validation logs contain the response class, exception class and schema
 rule, not the instance or server-provided error text. Server error details remain
 available on returned error responses for callers to handle deliberately.
 
-A FULL commit still fsyncs on the event loop, and the sync loop's commits were
-the largest remaining stall. So the transactions the sync loop runs for every
-response (capture with preparation, each recovery page including its page-size
-retry, and completion in `run()`) commit with `sync_later`: `synchronous=NORMAL`
-for that one commit, which writes the WAL and survives a process crash at once.
-`DurableStore.make_durable()` then fsyncs the WAL on a store-owned worker
-thread, one fsync covering all such commits since the last through the
-generation captured when that fsync was scheduled. The call returns only when
-nothing is left to sync. The store holds one read-only descriptor on the WAL
-from before the first such commit until close, because the kernel reports a
-failed writeback once to each descriptor open at the time; a descriptor opened
-only to fsync could miss it. SQLite creates the WAL lazily, so while none is
-held a commit keeps its own fsync. The first fsync also tries to sync the WAL's
-directory entry (best effort, like SQLite's `unixSync`). A WAL found at open,
-as a crashed process leaves it, is synced once before the first effect; the
-open fails if that WAL cannot be held open, since nothing else would sync it.
-Every effect outside the process waits
-for `make_durable()`: each HTTP request of the client (`AsyncClient.send`, which
-carries `/sync`, crypto requests, `/messages`, joins and leaves),
-`export_keys()`, transient callbacks after a capture, `next_batch()`,
-`dispatch()`, `wait_for_work()`, `wait_for_room_ready()` and the position check
-of `change_membership()`. Each raises `LocalProtocolError` instead if the
-session started closing, or for a request if the HTTP session closed, during
-the wait. `room_send()` and `room_encrypt()` also wait, bound to the HTTP
-session like a request, before they choose
-between plaintext and encryption, so that no plaintext request waits again
-while the sync loop marks its room encrypted or drops its baseline. A failed
-fsync raises `OSError` to its waiters, closes the store
-without another fsync and poisons the session, since no later fsync may certify
-those commits. `close()` joins the worker before it closes the descriptor, the
-database and the lease, syncs what is left (a reader can keep SQLite's final
-checkpoint from doing so) and raises a failed fsync, its own or the joined
-worker's, only after releasing everything and poisoning the session; the
-failure still reaches the waiters of the worker as well. If the worker's
-failure already closed the store and all waiters were cancelled, the first
-explicit `close()` still raises that `OSError` after releasing everything.
-Inside an open transaction `close()` is refused before it releases anything,
-so that the lease outlives the connection. `DurableSync.close()` first awaits
-that sync off the loop, before it joins the runner it cancelled, so that it
-raises a failure the runner no longer waits for. The runner waits for the
-fsync itself before each `/sync` poll, since poisoning cancels a poll before
-it could raise the failure. Acknowledgements, the completion committed with
-one, and crypto and membership commits stay FULL and are durable when their
-call returns. The exception is an acknowledgement of the only queued batch
-when it is empty and no transaction is open: `_deferred_ack` leaves its
-deletion to the next commit (which may be `sync_later`) or to `close()`.
-Until an fsync, tasks in the process can read room and crypto state, `cursor` and
-`progress_generation` that a power loss would roll back; the server sends that
-interval again after a restart. The first write after a WAL restart still
-fsyncs the WAL header on the loop.
+The leased connection stays at `synchronous=FULL`. `cache_spill=OFF` keeps
+SQLite from writing and syncing dirty pages during a transaction body, even
+when it exceeds the page cache. Peewee and live room, Olm, and processor state
+stay on the event loop. At commit, the loop lends the connection to one
+persistent per-store thread (`nio-sqlite-writer`), which executes SQLite's
+native FULL commit, including WAL reset and fallback autocheckpoint I/O.
+Async callers await the commit without blocking the loop. Synchronous store
+calls can block waiting for the writer, but they don't run SQLite's commit
+or disk sync themselves. Once submitted, a commit settles even if its caller
+is cancelled. In-process cached state can reflect a commit while it is still
+in flight; a restart only recovers committed state.
+
+`DurableStore.make_durable()` is an idle-no-op barrier for effects that can
+observe another task's commit. This includes HTTP requests, `export_keys()`,
+transient callbacks, batch delivery, `dispatch()`, `wait_for_work()`, and
+`wait_for_room_ready()`. The client binds the HTTP session before waiting so
+close cannot cause a pending request to open another session. `room_send()`
+and `room_encrypt()` wait for that barrier before reading the room. If
+recipient preparation awaits anything, both recheck the HTTP session and
+recipient state before encryption, retrying once if recipients changed.
+Encrypting with a shared, unexpired Megolm session only advances its in-memory
+ratchet; it does not open a SQLite transaction or yield before sending or
+returning the ciphertext. Acknowledgements, membership, and crypto commits
+are durable when the call returns. An acknowledgement of the only queued batch can
+still defer its deletion to the next transaction or close when the batch is
+empty and no transaction is open.
+
+A failed disk sync is reported as SQLite's native `sqlite3.OperationalError`
+by the commit. The writer rolls back if needed, the store closes without
+committing anything else, and the session poisons the live client. Explicit
+close reports an error no waiter received. `DurableSync.close()` uses
+`DurableStore.aclose()`: it waits for an in-flight commit, stops checkpoint
+maintenance, flushes any deferred acknowledgement best-effort, and closes
+the connection (including the final checkpoint) on the writer. The file lease
+is released only after both maintenance threads have stopped. Close refuses
+an active transaction body, but not a pending commit. Cancellation is deferred
+until teardown finishes, even if loop shutdown cancels the teardown task itself.
+If the submitting loop has stopped or closed, a later close waits for the writer
+directly and settles the commit without waiting for the old loop to resume.
 
 HTTP retries keep the same operation and body for connection failures, timeouts,
 408, 429, and server errors. Each request has at most five attempts with a

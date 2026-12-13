@@ -492,6 +492,44 @@ async def test_encrypted_send_rechecks_blacklist_after_claim_await(
                 )
 
 
+@pytest.mark.asyncio
+async def test_encrypted_to_device_refuses_close_after_key_query(
+    tmp_path, peer, monkeypatch
+):
+    peer_olm, keys = peer
+    owner = open_session(tmp_path)
+    nio_client = owner.client
+    await seed_session(nio_client, owner, keys)
+    before = saved_session(owner)
+    query_entered, query_release = asyncio.Event(), asyncio.Event()
+
+    async def query(_):
+        query_entered.set()
+        await query_release.wait()
+        return KeysQueryResponse.from_dict(query_body(keys))
+
+    monkeypatch.setattr(owner._outbound, "_keys_query", query)
+    sending = asyncio.create_task(
+        nio_client.encrypted_to_device(
+            notice(), recipient_ed25519=peer_olm.account.identity_keys["ed25519"]
+        )
+    )
+    try:
+        await asyncio.wait_for(query_entered.wait(), 5)
+        # Model close draining its runner before closing the store.
+        owner._closing = True
+        query_release.set()
+        with pytest.raises(LocalProtocolError, match="durable sync session is closed"):
+            await asyncio.wait_for(sending, 5)
+        assert owner._crypto._pending() is None
+        assert saved_session(owner) == before and not owner.poisoned
+    finally:
+        query_release.set()
+        await asyncio.gather(sending, return_exceptions=True)
+        await owner.close()
+        await nio_client.close()
+
+
 KILLED_SEND_WORKER = """
 import asyncio, os, signal, sys
 from pathlib import Path
