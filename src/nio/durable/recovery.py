@@ -204,6 +204,7 @@ class Recovery:
         if response is not None:
             self.response = response
         if self.response is None:
+            await session._make_durable()
             pending = session._store.input
             assert pending is not None
             decoded, _ = await asyncio.to_thread(session._decode_response, pending[0])
@@ -211,55 +212,53 @@ class Recovery:
             self.response = decoded
         if state.get("phase") == "recover":
             return
-        try:
-            with session._store.transaction(phase="prepare", sync_later=True):
-                if new_input is not None:
-                    session._store.capture(new_input[0])
-                if "phase" not in state:
-                    state.update(
-                        phase="tail",
-                        old_cursor=session.cursor,
-                        room_index=0,
-                        history_rooms=[
-                            room_id
-                            for room_id, _, _ in self._rooms()
-                            if not session._metadata.get(room_id, {}).get("baseline")
-                        ],
-                        explicit_rooms=[],
-                        applied_ids={},
-                    )
-                    state["unknown_rooms"] = list(state["history_rooms"])
-                    if isinstance(self.response, SlidingSyncResponse):
-                        assert session._sliding is not None
-                        session._sliding.plan(self.response, state)
-                    if (session.cursor or session._sliding) and self._candidates():
-                        state["phase"] = "recover"
-                        self._next_room(state, 0)
-                        processor = Processor(session, state["history_rooms"], set())
-                        processor.consume(session.client._iter_to_device(self.response))
-                        for room_id in state["unknown_rooms"]:
-                            self._loss(room_id, state, "unknown authorization baseline")
-                        processor.save()
-                        session._crypto.capture()
-                        session._store.save_continuation(state)
-                        session._changed.set()
-                        return
-                    if session.cursor or session._sliding:
-                        for room_id in state["unknown_rooms"]:
-                            self._loss(room_id, state, "unknown authorization baseline")
-                self._tail(state)
-                # With no batch awaiting the consumer and no crypto operation
-                # in flight, retain the next due crypto request in this commit,
-                # or complete the sync here when none is due.
-                if (
-                    not session._store.has_batches()
-                    and not session._crypto_lock.locked()
-                    and session._crypto.next_request() is None
-                ):
-                    session._complete_input()
-        except BaseException:
-            self.session._poison()
-            raise
+        async with session._store.async_transaction(
+            phase="prepare", on_body_error=session._poison
+        ):
+            if new_input is not None:
+                session._store.capture(new_input[0])
+            if "phase" not in state:
+                state.update(
+                    phase="tail",
+                    old_cursor=session.cursor,
+                    room_index=0,
+                    history_rooms=[
+                        room_id
+                        for room_id, _, _ in self._rooms()
+                        if not session._metadata.get(room_id, {}).get("baseline")
+                    ],
+                    explicit_rooms=[],
+                    applied_ids={},
+                )
+                state["unknown_rooms"] = list(state["history_rooms"])
+                if isinstance(self.response, SlidingSyncResponse):
+                    assert session._sliding is not None
+                    session._sliding.plan(self.response, state)
+                if (session.cursor or session._sliding) and self._candidates():
+                    state["phase"] = "recover"
+                    self._next_room(state, 0)
+                    processor = Processor(session, state["history_rooms"], set())
+                    processor.consume(session.client._iter_to_device(self.response))
+                    for room_id in state["unknown_rooms"]:
+                        self._loss(room_id, state, "unknown authorization baseline")
+                    processor.save()
+                    session._crypto.capture()
+                    session._store.save_continuation(state)
+                    session._changed.set()
+                    return
+                if session.cursor or session._sliding:
+                    for room_id in state["unknown_rooms"]:
+                        self._loss(room_id, state, "unknown authorization baseline")
+            self._tail(state)
+            # With no batch awaiting the consumer and no crypto operation
+            # in flight, retain the next due crypto request in this commit,
+            # or complete the sync here when none is due.
+            if (
+                not session._store.has_batches()
+                and not session._crypto_lock.locked()
+                and session._crypto.next_request() is None
+            ):
+                session._complete_input()
         session._changed.set()
 
     def _next_room(self, state: dict[str, Any], index: int) -> None:
@@ -480,12 +479,12 @@ class Recovery:
         page = None
         if room_id in state["unknown_rooms"]:
             # Already reported at capture; current state cannot fill this interval.
-            self._commit_page(state, room_id, section, [], None, done=True)
+            await self._commit_page(state, room_id, section, [], None, done=True)
             return
         if not isinstance(target, str) or not target or len(target) > 8192:
             error = "missing or oversized history boundary"
         elif state["from"] == target:
-            self._commit_page(state, room_id, section, [], None, done=True)
+            await self._commit_page(state, room_id, section, [], None, done=True)
             return
         elif state["pages"] >= min(session.config.max_recovery_pages, 1000):
             error = "history page limit exhausted"
@@ -534,9 +533,7 @@ class Recovery:
             except ResponseTooLarge:
                 if state["limit"] > 1:
                     state["limit"] = max(1, state["limit"] // 2)
-                    with session._store.transaction(
-                        phase="recovery_page", sync_later=True
-                    ):
+                    async with session._store.async_transaction(phase="recovery_page"):
                         session._store.save_continuation(state)
                     return
                 error = "oversized history event"
@@ -549,7 +546,9 @@ class Recovery:
             ):
                 error = "history unavailable or malformed"
         if error is not None:
-            self._commit_page(state, room_id, section, [], None, done=True, loss=error)
+            await self._commit_page(
+                state, room_id, section, [], None, done=True, loss=error
+            )
             return
         assert isinstance(page, RoomMessagesResponse)
         tail_ids = {event.source.get("event_id") for event in info.timeline.events}
@@ -588,7 +587,7 @@ class Recovery:
             state["applied_ids"][room_id] = previous_ids
             error = "history continuation bound exhausted"
             events = []
-        self._commit_page(
+        await self._commit_page(
             state,
             room_id,
             section,
@@ -598,7 +597,7 @@ class Recovery:
             loss=error,
         )
 
-    def _commit_page(
+    async def _commit_page(
         self,
         state: dict[str, Any],
         room_id: str,
@@ -610,67 +609,65 @@ class Recovery:
         loss: str | None = None,
     ) -> None:
         session = self.session
-        try:
-            with session._store.transaction(phase="recovery_page", sync_later=True):
-                processor = Processor(
-                    session,
-                    state["history_rooms"],
-                    set(state["explicit_rooms"]),
-                    TimelineEventProvenance.RECOVERED,
-                    stop_on_oversized=True,
-                )
-                if events:
-                    if room_id not in session.client.rooms:
-                        members = {
-                            user_id: json.loads(member)
-                            for user_id, member in session._store.database.execute_sql(
-                                "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
-                                (room_id,),
-                            )
-                        }
-                        session.client.rooms[room_id] = restore_room(
-                            room_id, session._metadata[room_id], members
+        async with session._store.async_transaction(
+            phase="recovery_page", on_body_error=session._poison
+        ):
+            processor = Processor(
+                session,
+                state["history_rooms"],
+                set(state["explicit_rooms"]),
+                TimelineEventProvenance.RECOVERED,
+                stop_on_oversized=True,
+            )
+            if events:
+                if room_id not in session.client.rooms:
+                    members = {
+                        user_id: json.loads(member)
+                        for user_id, member in session._store.database.execute_sql(
+                            "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
+                            (room_id,),
                         )
-                    room = session.client.rooms[room_id]
-                    encrypted: set[str] = set()
-                    info = RoomInfo(Timeline(events, False, None), [], [], [])
-                    processor.consume(
-                        session.client._iter_room_timeline(
-                            room_id, info, room, encrypted, section
-                        )
+                    }
+                    session.client.rooms[room_id] = restore_room(
+                        room_id, session._metadata[room_id], members
                     )
-                    if processor.oversized:
-                        loss = "oversized recovered event"
-                        done = True
-                        # LOSS represents the already-applied oversized event;
-                        # retain its identity and exclude only untouched suffix.
-                        untouched = {
-                            event.source["event_id"]
-                            for event in events[processor.processed_records + 1 :]
-                        }
-                        state["applied_ids"][room_id] = [
-                            event_id
-                            for event_id in state["applied_ids"][room_id]
-                            if event_id not in untouched
-                        ]
-                    room = session.client.rooms[room_id]
-                    if room.encrypted and session.client.olm:
-                        session.client.olm.update_tracked_users(room)
-                    session.client.encrypted_rooms.update(encrypted)
-                    session._store.matrix.save_encrypted_rooms(encrypted)
-                if loss:
-                    self._loss(room_id, state, loss, processor.oversized_membership)
-                    if room_id in session.client.rooms:
-                        processor.rooms[room_id] = session.client.rooms[room_id]
-                state["explicit_rooms"] = list(processor.explicit_memberships)
-                processor.save()
-                session._crypto.capture()
-                if done:
-                    self._next_room(state, state["room_index"] + 1)
-                else:
-                    state["from"] = end
-                session._store.save_continuation(state)
-        except BaseException:
-            self.session._poison()
-            raise
+                room = session.client.rooms[room_id]
+                encrypted: set[str] = set()
+                info = RoomInfo(Timeline(events, False, None), [], [], [])
+                processor.consume(
+                    session.client._iter_room_timeline(
+                        room_id, info, room, encrypted, section
+                    )
+                )
+                if processor.oversized:
+                    loss = "oversized recovered event"
+                    done = True
+                    # LOSS represents the already-applied oversized event;
+                    # retain its identity and exclude only untouched suffix.
+                    untouched = {
+                        event.source["event_id"]
+                        for event in events[processor.processed_records + 1 :]
+                    }
+                    state["applied_ids"][room_id] = [
+                        event_id
+                        for event_id in state["applied_ids"][room_id]
+                        if event_id not in untouched
+                    ]
+                room = session.client.rooms[room_id]
+                if room.encrypted and session.client.olm:
+                    session.client.olm.update_tracked_users(room)
+                session.client.encrypted_rooms.update(encrypted)
+                session._store.matrix.save_encrypted_rooms(encrypted)
+            if loss:
+                self._loss(room_id, state, loss, processor.oversized_membership)
+                if room_id in session.client.rooms:
+                    processor.rooms[room_id] = session.client.rooms[room_id]
+            state["explicit_rooms"] = list(processor.explicit_memberships)
+            processor.save()
+            session._crypto.capture()
+            if done:
+                self._next_room(state, state["room_index"] + 1)
+            else:
+                state["from"] = end
+            session._store.save_continuation(state)
         session._changed.set()

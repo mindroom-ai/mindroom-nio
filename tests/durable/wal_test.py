@@ -1,7 +1,6 @@
 """WAL settings, size bounds, and off-loop checkpoint lifecycle."""
 
 import asyncio
-import os
 import sqlite3
 import threading
 from contextlib import closing
@@ -102,22 +101,6 @@ def test_standalone_checkpoint_scheduling_ignores_rolled_back_writes(
         with store.database.atomic():
             assert store.matrix.load_sync_token() == "s1"
         assert calls == [False, True, False]
-
-
-def test_standalone_post_commit_failure_does_not_invalidate_write(
-    tmp_path, monkeypatch, caplog
-):
-    def fail(wrote):
-        assert wrote
-        raise RuntimeError("maintenance failed")
-
-    with closing(open_store(tmp_path)) as store:
-        store.matrix.save_account(OlmAccount())
-        monkeypatch.setattr(store.database, "_after_commit", fail)
-        store.matrix.save_sync_token("s1")
-        assert caplog.messages == ["Durable SQLite post-commit bookkeeping failed"]
-    with closing(open_store(tmp_path)) as reopened:
-        assert reopened.matrix.load_sync_token() == "s1"
 
 
 def write_input(store, size):
@@ -435,7 +418,7 @@ async def test_checkpoint_allows_loop_progress_and_closes_before_lease_release(
     connect = sqlite3.connect
 
     def connect_checkpoint(*args, **kwargs):
-        if kwargs.get("check_same_thread") is False:
+        if threading.current_thread().name == "nio-wal-checkpoint":
             kwargs["factory"] = SlowCheckpoint
         return connect(*args, **kwargs)
 
@@ -495,15 +478,13 @@ def test_forked_store_close_drops_checkpoint_references_without_touching_them(tm
     open_store(tmp_path).close()
 
 
-@requires_offloop_checkpoint
 @pytest.mark.asyncio
-async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
-    tmp_path, monkeypatch
-):
+async def test_import_keys_share_one_off_loop_commit(tmp_path):
     identity = OlmAccount().identity_keys
-    count = 2500
+    count = 20
     keys = tmp_path / "megolm.keys"
-    Olm.export_keys_static(
+    await asyncio.to_thread(
+        Olm.export_keys_static,
         (
             InboundGroupSession(
                 OutboundGroupSession().session_key,
@@ -519,68 +500,15 @@ async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
     session = open_session(tmp_path)
     try:
         store = session._store
-        wal = Path(f"{store.path}-wal")
-        save = session.client.store.save_inbound_group_session
-        checkpointer = store._checkpointer
-        run = checkpointer._run
-        record = checkpointer._record_result
-        start = threading.Thread.start
-        launches = 0
-        sizes = []
-        results = []
-        tail = None
-        import_finished = threading.Event()
+        commits = []
 
-        def count_launch(thread):
-            nonlocal launches, tail
-            if thread.name == "nio-wal-checkpoint":
-                launches += 1
-                if tail is None and len(sizes) >= count // 2:
-                    tail = thread
-            start(thread)
+        def trace(sql):
+            if sql == "COMMIT":
+                commits.append(threading.current_thread())
 
-        def observe_write(inbound):
-            save(inbound)
-            sizes.append(wal.stat().st_size)
-
-        def run_checkpoint():
-            if threading.current_thread() is tail and not import_finished.wait(15):
-                return
-            run()
-
-        def record_result(row, started_at):
-            if (
-                row is not None
-                and threading.current_thread().name == "nio-wal-checkpoint"
-            ):
-                results.append(row)
-            record(row, started_at)
-
-        monkeypatch.setattr(threading.Thread, "start", count_launch)
-        monkeypatch.setattr(checkpointer, "_run", run_checkpoint)
-        monkeypatch.setattr(checkpointer, "_record_result", record_result)
-        monkeypatch.setattr(
-            session.client.store, "save_inbound_group_session", observe_write
-        )
-        # Race real workers without joins through the first half. Delay one later
-        # worker's snapshot so it covers the tail regardless of writer timing.
-        try:
-            await session.client.import_keys(str(keys), "passphrase")
-        finally:
-            import_finished.set()
-        assert len(sizes) == count
-        metrics = f"{launches} workers, peak WAL {max(sizes)} bytes"
-        assert 1 <= launches <= 60, metrics
-        assert tail is not None and checkpointer._thread is tail, metrics
-        await wait_for_checkpoint(tail)
-        assert any(row[2] > 0 for row in results[:-1]), metrics
-        busy, frames, backfilled = results[-1]
-        assert busy == 0 and 0 < backfilled == frames
-
-        assert wal.stat().st_size > WAL_CHECKPOINT_THRESHOLD_BYTES
-        with store.transaction():
-            store.set_cursor("reset")
-        assert wal.stat().st_size <= WAL_CHECKPOINT_THRESHOLD_BYTES
+        store.database.connection().set_trace_callback(trace)
+        await session.client.import_keys(str(keys), "passphrase")
+        assert commits == [store._writer._thread]
         assert sum(1 for _ in store.matrix.load_inbound_group_sessions()) == count
     finally:
         await session.close()
@@ -588,26 +516,24 @@ async def test_import_keys_triggers_offloop_checkpoints_and_bounds_wal(
 
 @requires_offloop_checkpoint
 @pytest.mark.asyncio
-async def test_held_wal_descriptor_survives_checkpoints_and_resets(
-    tmp_path, monkeypatch
-):
-    with closing(open_store(tmp_path)) as store:
+async def test_large_async_transaction_does_not_spill_and_wal_restarts(tmp_path):
+    store = open_store(tmp_path)
+    try:
+        assert store.database.pragma("cache_spill") == 0
         wal = Path(f"{store.path}-wal")
-        write_input(store, 5 * 1024 * 1024)
-        held = store._wal._fd
-        assert held is not None
+        size = wal.stat().st_size
+        async with store.async_transaction():
+            store.capture(b"x" * (5 * 1024 * 1024))
+            assert wal.stat().st_size == size
+        assert wal.stat().st_size > WAL_CHECKPOINT_THRESHOLD_BYTES
         thread = store._checkpointer._thread
         assert thread is not None
         await wait_for_checkpoint(thread)
-        with store.transaction(sync_later=True):
+        async with store.async_transaction():
             store.set_cursor("reset")
-        # The checkpointed WAL restarted and shrank in place: it is the same
-        # file, so the held descriptor still syncs what SQLite writes.
+            assert wal.stat().st_size > WAL_CHECKPOINT_THRESHOLD_BYTES
         assert wal.stat().st_size <= WAL_CHECKPOINT_THRESHOLD_BYTES
-        synced = []
-        fsync = os.fsync
-        monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or fsync(fd))
-        await store.make_durable()
-        assert store._wal._fd == held and synced[-1] == held
-        assert os.fstat(held).st_ino == wal.stat().st_ino
-        assert store._wal.synced == store._wal.commits == 1
+        assert store.database.pragma("synchronous") == 2
+        assert len(store.input[0]) == 5 * 1024 * 1024
+    finally:
+        await store.aclose()

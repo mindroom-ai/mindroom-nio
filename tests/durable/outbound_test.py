@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 
 import pytest
@@ -16,6 +17,7 @@ from nio.durable.transport import HttpError
 from nio.events import RoomKeyRequest
 from nio.event_builders import ToDeviceMessage
 from nio.exceptions import (
+    EncryptionError,
     LocalProtocolError,
     MembersSyncError,
     OlmUnverifiedDeviceError,
@@ -26,6 +28,7 @@ from nio.rooms import MatrixRoom
 from .client_test import ROOM, USER, client, open_session
 from .crypto_test import missing_event, publish_account, queue_dummy, room_key_request
 from .runner_test import drain_sync, homeserver
+from .store_test import held_commit
 
 
 @pytest.mark.asyncio
@@ -212,12 +215,12 @@ async def test_failed_verification_commit_prevents_later_key_forward(
             group.shared = True
             session._crypto.capture()
 
-        def fail_commit():
+        def fail_commit(conn):
             raise RuntimeError("injected commit failure")
 
         try:
             with monkeypatch.context() as commit_failure:
-                commit_failure.setattr(session._store.database, "commit", fail_commit)
+                commit_failure.setattr(session._store._writer, "_commit", fail_commit)
                 with pytest.raises(RuntimeError, match="injected commit failure"):
                     nio_client.verify_device(device)
             error = None
@@ -263,11 +266,11 @@ async def test_failed_public_trust_commit_discards_client_and_restores_from_sqli
     if initial_change is not None:
         assert getattr(nio_client, initial_change)(device)
 
-    def fail_commit():
+    def fail_commit(conn):
         raise RuntimeError("injected commit failure")
 
     with monkeypatch.context() as commit_failure:
-        commit_failure.setattr(session._store.database, "commit", fail_commit)
+        commit_failure.setattr(session._store._writer, "_commit", fail_commit)
         with pytest.raises(RuntimeError, match="injected commit failure"):
             getattr(nio_client, failed_change)(device)
     assert nio_client.disposed is True
@@ -794,3 +797,65 @@ async def test_sync_device_change_queries_cached_recipient_after_successful_quer
             await session.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", [False, True], ids=["room_encrypt", "room_send"])
+async def test_room_encryption_runs_on_loop_but_commit_does_not(
+    tmp_path, monkeypatch, send
+):
+    sent = []
+
+    async def http(request):
+        assert "/send/m.room.encrypted/" in request.path
+        sent.append(await request.json())
+        return web.json_response({"event_id": "$sent"})
+
+    async with homeserver(None, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        store = session._store
+        room = MatrixRoom(ROOM, USER, encrypted=True)
+        room.members_synced = True
+        nio_client.rooms[ROOM] = room
+        with store.transaction():
+            nio_client.olm.create_outbound_group_session(ROOM)
+            nio_client.olm.outbound_group_sessions[ROOM].shared = True
+        encrypt = nio_client.olm.group_encrypt
+        loop_tid = threading.get_native_id()
+        body_threads = []
+
+        def observe(*args, **kwargs):
+            assert store._transaction_depth == 1
+            body_threads.append(threading.get_native_id())
+            return encrypt(*args, **kwargs)
+
+        operation = nio_client.room_send if send else nio_client.room_encrypt
+
+        def reject(*args, **kwargs):
+            raise EncryptionError("pre-mutation validation")
+
+        with monkeypatch.context() as validation:
+            validation.setattr(nio_client.olm, "group_encrypt", reject)
+            with pytest.raises(EncryptionError, match="pre-mutation"):
+                await operation(ROOM, "m.room.message", {"body": "hello"})
+        assert not session.poisoned and not store.database.in_transaction() and not sent
+
+        monkeypatch.setattr(nio_client.olm, "group_encrypt", observe)
+        started, release, calls = held_commit(monkeypatch, store)
+        task = asyncio.create_task(operation(ROOM, "m.room.message", {"body": "hello"}))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            await asyncio.sleep(0.01)
+            assert body_threads == [loop_tid]
+            assert not sent and not task.done()
+            assert calls == [store._writer._thread]
+            release.set()
+            result = await task
+            content = sent[0] if send else result
+            assert content["algorithm"] == "m.megolm.v1.aes-sha2"
+        finally:
+            release.set()
+            await session.close()
+            await nio_client.close()

@@ -103,9 +103,7 @@ def test_sync_loop_polls_read_no_sql_and_follow_commits_and_rollbacks(
         statements = observe_sql(monkeypatch, store)
         for _ in range(3):
             assert loop_view(store) == (True, True, "s1", {}, 0, 1, None)
-        # Only the membership intent is read again, once after each transaction.
-        assert len(statements) == 1
-        assert "'membership'" in statements[0]
+        assert not statements
 
         with pytest.raises(RuntimeError, match="rollback"):
             with store.transaction() if nested else nullcontext():
@@ -180,29 +178,31 @@ def test_durable_writes_need_the_stores_own_transaction(tmp_path):
         store.close()
 
 
-def test_failed_ack_commit_reloads_pending_batches(tmp_path, monkeypatch):
+def test_failed_ack_commit_keeps_batch_for_reopen(tmp_path, monkeypatch):
     store = open_store(tmp_path)
     try:
         with store.transaction():
             batch = store.publish((message(),))
-        commit = store.database.commit
 
-        def fail():
+        def fail(conn):
             raise RuntimeError("disk full")
 
-        monkeypatch.setattr(store.database, "commit", fail)
+        monkeypatch.setattr(store._writer, "_commit", fail)
         with pytest.raises(RuntimeError, match="disk full"):
             store.ack(batch)
-        monkeypatch.setattr(store.database, "commit", commit)
-        assert store.has_batches()
-        assert store.acked_sequence == 0
-        assert store.next_batch() == batch
+        assert store.database.is_closed()
     finally:
         store.close()
+    reopened = open_store(tmp_path)
+    try:
+        assert reopened.acked_sequence == 0
+        assert reopened.next_batch() == batch
+    finally:
+        reopened.close()
 
 
 @pytest.mark.asyncio
-async def test_room_inventory_reads_membership_intent_once_per_transaction(
+async def test_room_inventory_uses_warmed_membership_intent_cache(
     tmp_path, monkeypatch
 ):
     session = open_session(tmp_path)
@@ -218,7 +218,7 @@ async def test_room_inventory_reads_membership_intent_once_per_transaction(
         reads = [
             sql for sql in statements if "SELECT body" in sql and "'membership'" in sql
         ]
-        assert len(reads) == 1
+        assert not reads
     finally:
         await session.close()
 

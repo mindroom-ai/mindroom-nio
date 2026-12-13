@@ -122,11 +122,11 @@ async def test_close_releases_store_before_reporting_closed(tmp_path):
 async def test_sync_commit_failure_stays_poisoned_after_close(tmp_path, monkeypatch):
     session = open_session(tmp_path)
 
-    def fail_commit():
+    def fail_commit(conn):
         raise RuntimeError("sync commit failed")
 
     try:
-        monkeypatch.setattr(session._store.database, "commit", fail_commit)
+        monkeypatch.setattr(session._store._writer, "_commit", fail_commit)
         with pytest.raises(RuntimeError, match="sync commit failed"):
             await session._accept_response(response())
         assert session.client.disposed is True
@@ -180,7 +180,7 @@ async def test_local_intent_write_failure_poisons_session(tmp_path, monkeypatch)
 async def test_external_poisoning_interrupts_sync_long_poll(tmp_path, monkeypatch):
     sync, next_poll, answers = held_polls("timeout")
 
-    def fail_commit():
+    def fail_commit(conn):
         raise RuntimeError("outbound commit failed")
 
     async with homeserver(sync) as (url, _):
@@ -195,7 +195,7 @@ async def test_external_poisoning_interrupts_sync_long_poll(tmp_path, monkeypatc
             await drain_sync(session)
             await next_poll("30000")
 
-            monkeypatch.setattr(session._store.database, "commit", fail_commit)
+            monkeypatch.setattr(session._store._writer, "_commit", fail_commit)
             with pytest.raises(RuntimeError, match="outbound commit failed"):
                 with session._outbound.transaction():
                     pass
@@ -240,11 +240,11 @@ async def test_disposed_client_cannot_encrypt_or_send(
                 await session.close()
             else:
 
-                def fail_commit():
+                def fail_commit(conn):
                     raise RuntimeError("commit failed")
 
                 with monkeypatch.context() as failing:
-                    failing.setattr(session._store.database, "commit", fail_commit)
+                    failing.setattr(session._store._writer, "_commit", fail_commit)
                     with pytest.raises(RuntimeError, match="commit failed"):
                         with session._outbound.transaction():
                             room.users[USER].display_name = "uncommitted"

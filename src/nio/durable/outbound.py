@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
@@ -58,14 +58,16 @@ class OutboundCrypto:
                 self.client.invalidate_outbound_session(room_id)
 
     @contextmanager
-    def transaction(self) -> Iterator[None]:
+    def transaction(self) -> Generator[None, None, None]:
         self.session._assert_active()
-        try:
-            with self.store.transaction(phase="crypto"):
-                yield
-        except BaseException:
-            self.session._poison()
-            raise
+        with self.store.transaction(phase="crypto", on_body_error=self.session._poison):
+            yield
+
+    def async_transaction(self):
+        self.session._assert_active()
+        return self.store.async_transaction(
+            phase="crypto", on_body_error=self.session._poison
+        )
 
     def change_key_share(self, event: RoomKeyRequest, cancel: bool = False) -> bool:
         with self.transaction():
@@ -82,7 +84,7 @@ class OutboundCrypto:
             request.method, request.path, request.body
         )
         decoded = json.loads(body)
-        with self.transaction():
+        async with self.async_transaction():
             response, observations = self.crypto.apply(request, decoded)
             if isinstance(response, ErrorResponse):
                 raise LocalProtocolError("invalid durable crypto response")
@@ -97,18 +99,20 @@ class OutboundCrypto:
         return response
 
     async def _finish_pending(self) -> Response | None:
+        await self.session._make_durable()
         if pending := self.crypto._pending():
             return await self._send(pending[0])
         return None
 
     async def maintain(self) -> None:
         async with self.session._crypto_lock:
+            await self.session._make_durable()
             self.maintenance_due = False
             completed: set[str] = set()
             while True:
                 if not self.crypto.has_due_request(completed=completed):
                     return
-                with self.transaction():
+                async with self.async_transaction():
                     request = self.crypto.next_request(completed=completed)
                 if request is None:
                     return
@@ -119,6 +123,7 @@ class OutboundCrypto:
         self, message: ToDeviceMessage, tx_id: str | None = None
     ) -> ToDeviceResponse:
         async with self.session._crypto_lock:
+            await self.session._make_durable()
             pending = self.crypto._pending()
             if pending is not None and (
                 pending[0].request_id == tx_id
@@ -131,7 +136,7 @@ class OutboundCrypto:
                 assert isinstance(response, ToDeviceResponse)
                 return response
             await self._finish_pending()
-            with self.transaction():
+            async with self.async_transaction():
                 request = self.crypto.enqueue_message(message, request_id=tx_id)
             response = await self._send(request)
             assert isinstance(response, ToDeviceResponse)
@@ -141,6 +146,7 @@ class OutboundCrypto:
         self, operation: EncryptedToDevice, tx_id: str | None
     ) -> ToDeviceResponse:
         async with self.session._crypto_lock:
+            await self.session._make_durable()
             pending = self.crypto._pending()
             if pending is not None:
                 fingerprint = self.crypto.encrypted_fingerprint()
@@ -157,13 +163,22 @@ class OutboundCrypto:
             device = operation.resolve(self.crypto.olm, query)
             if self.crypto.olm.session_store.get(device.curve25519) is None:
                 await self._keys_claim({device.user_id: [device.id]})
-            device = operation.resolve(self.crypto.olm, query)
-            if self.crypto.olm.session_store.get(device.curve25519) is None:
-                raise LocalProtocolError(
-                    "encrypted to-device key claim supplied no valid session"
-                )
-            with self.transaction():
+            # Resolution/validation can fail before touching an Olm ratchet.
+            mutating = False
+
+            def on_error():
+                if mutating:
+                    self.session._poison()
+
+            async with self.store.async_transaction(
+                phase="crypto", on_body_error=on_error
+            ):
                 device = operation.resolve(self.crypto.olm, query)
+                if self.crypto.olm.session_store.get(device.curve25519) is None:
+                    raise LocalProtocolError(
+                        "encrypted to-device key claim supplied no valid session"
+                    )
+                mutating = True
                 message = operation.encrypt(self.crypto.olm, device)
                 request = self.crypto.enqueue_message(
                     message,
@@ -181,7 +196,7 @@ class OutboundCrypto:
                 return response
             if not self.client.should_upload_keys:
                 raise LocalProtocolError("No key upload needed.")
-            with self.transaction():
+            async with self.async_transaction():
                 request = self.crypto.enqueue_upload()
             response = await self._send(request)
             assert isinstance(response, KeysUploadResponse)
@@ -197,7 +212,7 @@ class OutboundCrypto:
             return response
         if not (self.crypto.olm.users_for_key_query if user_set is None else user_set):
             raise LocalProtocolError("No key query required.")
-        with self.transaction():
+        async with self.async_transaction():
             request = self.crypto.enqueue_query(user_set)
         response = await self._send(request)
         assert isinstance(response, KeysQueryResponse)
@@ -211,7 +226,7 @@ class OutboundCrypto:
         self, users: Mapping[str, Iterable[str]]
     ) -> KeysClaimResponse:
         await self._finish_pending()
-        with self.transaction():
+        async with self.async_transaction():
             request = self.crypto.enqueue_claim(dict(users))
         response = await self._send(request)
         assert isinstance(response, KeysClaimResponse)
@@ -231,12 +246,13 @@ class OutboundCrypto:
             response = JoinedMembersResponse.from_dict(json.loads(body), room_id)
             if not isinstance(response, JoinedMembersResponse):
                 raise LocalProtocolError("invalid joined members response")
+            await self.session._make_durable()
             if room_id not in self.member_cache:
                 raise RoomRecipientsChangedError(
                     "room membership changed during lookup"
                 )
             users = [member.user_id for member in response.members]
-            with self.transaction():
+            async with self.async_transaction():
                 if previous is None or set(previous) != set(users):
                     self.client.invalidate_outbound_session(room_id)
                 if room_id in self.client.encrypted_rooms or (
@@ -247,7 +263,11 @@ class OutboundCrypto:
                         set(users) - self.crypto.olm.tracked_users
                     )
                     self.crypto.capture()
-            self.member_cache[room_id] = users
+                self.member_cache[room_id] = users
+            if self.member_cache.get(room_id) is not users:
+                raise RoomRecipientsChangedError(
+                    "room membership changed during lookup"
+                )
             return response
         finally:
             if self.member_cache.get(room_id) is None:
@@ -292,17 +312,6 @@ class OutboundCrypto:
                 await self.keys_claim(missing)
             async with self.session._crypto_lock:
                 await self._finish_pending()
-                if (
-                    self.client.rooms.get(room_id) is not room
-                    or (
-                        not room.members_synced
-                        and self.member_cache.get(room_id) is not users
-                    )
-                    or (room.members_synced and users != list(room.users))
-                ):
-                    raise RoomRecipientsChangedError(
-                        "room membership changed before sharing"
-                    )
                 olm = self.crypto.olm
                 shared_with: set[tuple[str, str]] = set()
                 chunks = olm.share_group_session_parallel(
@@ -311,7 +320,31 @@ class OutboundCrypto:
                 group = None
                 while True:
                     trust_error = None
-                    with self.transaction():
+                    advancing = False
+                    async with self.store.async_transaction(
+                        phase="crypto",
+                        on_body_error=lambda: (
+                            self.session._poison() if advancing else None
+                        ),
+                    ):
+                        self.session._assert_active()
+                        if (
+                            self.client.rooms.get(room_id) is not room
+                            or (
+                                not room.members_synced
+                                and self.member_cache.get(room_id) is not users
+                            )
+                            or (room.members_synced and users != list(room.users))
+                            or (
+                                group is not None
+                                and olm.outbound_group_sessions.get(room_id)
+                                is not group
+                            )
+                        ):
+                            raise RoomRecipientsChangedError(
+                                "room membership changed while sharing"
+                            )
+                        advancing = True
                         try:
                             chunk = next(chunks, None)
                         except OlmUnverifiedDeviceError as error:

@@ -24,6 +24,7 @@ import sys
 import warnings
 from asyncio import Event as AsyncioEvent
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -32,6 +33,7 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
+from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
@@ -93,8 +95,10 @@ from ..events import (
     ToDeviceEvent,
 )
 from ..exceptions import (
+    EncryptionError,
     InsufficientRecursionDepthError,
     LocalProtocolError,
+    OlmUnverifiedDeviceError,
     RemoteProtocolError,
     RoomRecipientsChangedError,
     TransferCancelledError,
@@ -2339,7 +2343,8 @@ class AsyncClient(Client):
             # Reactions do not support encryption yet.
             # https://github.com/matrix-org/matrix-doc/pull/1849
             if room.encrypted and message_type != "m.reaction":
-                message_type, content = self.encrypt(room_id, message_type, content)
+                async with self._room_encryption_transaction(room):
+                    message_type, content = self.encrypt(room_id, message_type, content)
 
         return Api.room_send(self.access_token, room_id, message_type, content, tx_id)
 
@@ -2409,6 +2414,46 @@ class AsyncClient(Client):
                     raise
                 retried = True
 
+    @asynccontextmanager
+    async def _room_encryption_transaction(
+        self, room: MatrixRoom
+    ) -> AsyncGenerator[None, None]:
+        durable = self._durable_session
+        if durable is None:
+            yield
+            return
+        durable._assert_active()
+        mutating = False
+
+        def on_error() -> None:
+            if mutating:
+                durable._poison()
+
+        async with durable._store.async_transaction(
+            phase="encrypt", on_body_error=on_error
+        ):
+            assert self.olm
+            if not room.encrypted:
+                raise LocalProtocolError(f"Room {room.room_id} is not encrypted")
+            if (
+                self.rooms.get(room.room_id) is not room
+                or self.olm.should_share_group_session(room.room_id)
+                or (
+                    not room.members_synced
+                    and durable._outbound.member_cache.get(room.room_id) is None
+                )
+            ):
+                raise RoomRecipientsChangedError(
+                    "room recipients changed before encryption"
+                )
+            mutating = True
+            try:
+                yield
+            except (OlmUnverifiedDeviceError, EncryptionError):
+                # Validation failures, before advancing a Megolm ratchet.
+                mutating = False
+                raise
+
     @logged_in_async
     @store_loaded
     async def room_encrypt(
@@ -2444,10 +2489,11 @@ class AsyncClient(Client):
         Raises `LocalProtocolError` if the client isn't logged in, encryption
         isn't enabled, the room is unknown or the room isn't encrypted.
         """
-        await self._prepare_room_encryption(room_id, ignore_unverified_devices)
-        return self._group_encrypt(
-            room_id, event_type, content, count=count_toward_rotation
-        )
+        room = await self._prepare_room_encryption(room_id, ignore_unverified_devices)
+        async with self._room_encryption_transaction(room):
+            return self._group_encrypt(
+                room_id, event_type, content, count=count_toward_rotation
+            )
 
     @logged_in_async
     @client_session
@@ -3121,11 +3167,19 @@ class AsyncClient(Client):
         import_keys = partial(self.olm.import_keys_static, infile, passphrase)
         sessions = await loop.run_in_executor(None, import_keys)
 
-        for session in sessions:
-            # This could be improved by writing everything to db at once at
-            # the end
-            if self.olm.inbound_group_store.add(session):
-                self.store.save_inbound_group_session(session)
+        durable = self._durable_session
+        if durable is not None:
+            durable._assert_active()
+        async with (
+            nullcontext()
+            if durable is None
+            else durable._store.async_transaction(
+                phase="import_keys", on_body_error=durable._poison
+            )
+        ):
+            for session in sessions:
+                if self.olm.inbound_group_store.add(session):
+                    self.store.save_inbound_group_session(session)
 
     @logged_in_async
     async def room_create(

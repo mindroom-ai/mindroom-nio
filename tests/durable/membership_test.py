@@ -9,7 +9,9 @@ from aiohttp import web
 from nio.durable.transport import HttpError
 
 from .client_test import ROOM, client, open_session, response
+from .recovery_test import baseline
 from .runner_test import drain_sync, homeserver
+from .store_test import held_commit
 
 OPERATION = UUID("78b8f003-ce2a-4f57-8e2f-9f85673343a4")
 
@@ -713,3 +715,51 @@ async def test_recovery_replay_of_refused_local_intent_does_not_crash_runner(tmp
             await reopened.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_local_membership_commit_can_still_be_delivered(
+    tmp_path, monkeypatch
+):
+    commit_gate = []
+
+    async def leave(request):
+        assert request.path.endswith("/leave")
+        commit_gate.extend(held_commit(monkeypatch, session._store))
+        return web.json_response({})
+
+    async with homeserver(None, membership=leave) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        await baseline(session)
+        task = asyncio.create_task(
+            session.change_membership(
+                operation_id=OPERATION,
+                room_id=ROOM,
+                previous_membership="join",
+                previous_epoch=0,
+                current_membership="leave",
+            )
+        )
+        try:
+            async with asyncio.timeout(5):
+                while not commit_gate:
+                    await asyncio.sleep(0.001)
+            started, release, _ = commit_gate
+            assert await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not session.poisoned
+            release.set()
+            async with asyncio.timeout(5):
+                await session.wait_for_work()
+            local = await session.next_batch()
+            assert local.records[0].membership.current == "leave"
+            assert session._read_local_intent()["sequence"] == local.sequence
+        finally:
+            if commit_gate:
+                commit_gate[1].set()
+            await session.close()
+            await nio_client.close()
