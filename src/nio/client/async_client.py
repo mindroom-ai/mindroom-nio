@@ -258,7 +258,22 @@ from .base_client import (
 if TYPE_CHECKING:
     from ..store import MatrixStore
 
-_HttpBinding = tuple[int, ClientSession | None]
+
+@dataclass(slots=True)
+class _HttpBinding:
+    closes: int
+    session: ClientSession | None
+
+    def check(self, client: AsyncClient) -> None:
+        if client._http_close_count != self.closes or (
+            self.session is not None
+            and (self.session.closed or client.client_session is not self.session)
+        ):
+            raise LocalProtocolError("client was closed before the request was sent")
+        if self.session is None:
+            self.session = client.client_session
+
+
 _ShareGroupSessionT = ShareGroupSessionError | ShareGroupSessionResponse
 
 _ProfileGetDisplayNameT = ProfileGetDisplayNameResponse | ProfileGetDisplayNameError
@@ -2360,13 +2375,12 @@ class AsyncClient(Client):
         while True:
             durable = self._durable_session
             if durable is not None:
-                self._assert_http_binding(http_binding)
+                http_binding.check(self)
                 # Choose between plaintext and encryption as send() starts a
                 # request: with nothing left to sync and the HTTP session
                 # bound. A plaintext request then starts without waiting, so
                 # neither durable sync nor close() can come in between.
-                await self._http_session()
-                http_binding = self._http_binding()
+                http_binding.session = await self._http_session()
             room = self.rooms.get(room_id)
             if room is None:
                 raise LocalProtocolError(f"No such room with id {room_id} found.")
@@ -2396,7 +2410,7 @@ class AsyncClient(Client):
                         await self.joined_members(room_id)
                     if self.should_query_keys:
                         if durable is not None:
-                            self._assert_http_binding(http_binding)
+                            http_binding.check(self)
                         await self.keys_query()
 
                 # A share another caller started may end without sharing, for
@@ -2404,7 +2418,7 @@ class AsyncClient(Client):
                 while self.olm.should_share_group_session(room_id):
                     awaited = True
                     if durable is not None:
-                        self._assert_http_binding(http_binding)
+                        http_binding.check(self)
                     try:
                         event = self.sharing_session[room_id]
                         await event.wait()
@@ -2416,7 +2430,7 @@ class AsyncClient(Client):
 
                 if awaited and durable is not None:
                     # Do not reopen HTTP if it was closed during preparation.
-                    self._assert_http_binding(http_binding)
+                    http_binding.check(self)
                     await self._http_session()
                     if not room.encrypted:
                         raise LocalProtocolError(
@@ -3066,15 +3080,7 @@ class AsyncClient(Client):
         )
 
     def _http_binding(self) -> _HttpBinding:
-        return self._http_close_count, self.client_session
-
-    def _assert_http_binding(self, binding: _HttpBinding) -> None:
-        closes, session = binding
-        if self._http_close_count != closes or (
-            session is not None
-            and (session.closed or self.client_session is not session)
-        ):
-            raise LocalProtocolError("client was closed before the request was sent")
+        return _HttpBinding(self._http_close_count, self.client_session)
 
     @client_session
     async def _http_session(self) -> ClientSession:
@@ -3085,11 +3091,10 @@ class AsyncClient(Client):
         leaving it to open another session.
         """
         binding = self._http_binding()
-        _, session = binding
-        assert session
+        assert binding.session
         await self._make_durable()
-        self._assert_http_binding(binding)
-        return session
+        binding.check(self)
+        return binding.session
 
     async def _make_durable(self) -> None:
         """Wait until durable sync's commits survive power loss.

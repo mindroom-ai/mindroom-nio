@@ -93,6 +93,14 @@ def test_crypto_and_output_rollback_together(tmp_path):
         reopened.close()
 
 
+def test_update_without_local_intent_does_not_cache_one(tmp_path):
+    with closing(open_store(tmp_path)) as store:
+        with store.transaction():
+            store.save_local_intent({"room_id": "!room:example.org"})
+            assert store.read_local_intent() is None
+        assert store.read_local_intent() is None
+
+
 def test_ack_is_ordered_and_idempotent(tmp_path):
     store = open_store(tmp_path)
     try:
@@ -523,6 +531,17 @@ def held_commit(monkeypatch, store, error=None):
     return started, release, calls
 
 
+def fail_commit(monkeypatch, store, error):
+    calls = []
+
+    def fail(conn):
+        calls.append(conn)
+        raise error
+
+    monkeypatch.setattr(store._writer, "_commit", fail)
+    return calls
+
+
 async def publish(store, records=()):
     async with store.async_transaction():
         return store.publish(records)
@@ -797,6 +816,63 @@ async def test_aclose_settles_an_interrupted_sync_commit(tmp_path, monkeypatch):
         assert store._lease.fd < 0 and store.database.is_closed()
     with closing(open_store(tmp_path)) as reopened:
         assert reopened.cursor == "kept"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", [False, True], ids=["committed", "failed"])
+async def test_aclose_settles_an_interrupted_standalone_commit(
+    tmp_path, monkeypatch, failed
+):
+    error = sqlite3.OperationalError("disk I/O error") if failed else None
+    account = OlmAccount()
+    with closing(open_store(tmp_path)) as store:
+        with store.transaction():
+            batch = store.publish(())
+        store.ack(batch)
+        observed = []
+        store.on_commit = lambda: observed.append(True)
+        statements = trace(store)
+        started, release, _ = held_commit(monkeypatch, store, error)
+        submit = store._writer.submit
+
+        def interrupt_wait():
+            assert started.wait(5)
+            raise KeyboardInterrupt
+
+        def submit_with_interrupted_wait(conn, sql, settle=None):
+            job = submit(conn, sql, settle)
+            if sql == "COMMIT":
+                patch.setattr(job.done, "wait", interrupt_wait)
+            return job
+
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(store._writer, "submit", submit_with_interrupted_wait)
+                with pytest.raises(KeyboardInterrupt):
+                    store.matrix.save_account(account)
+            assert "ROLLBACK" not in statements
+            assert (
+                not store.database.in_transaction()
+            )  # Peewee already popped its transaction.
+            assert store._committing is not None and not store._committing.done.is_set()
+        finally:
+            release.set()
+        if failed:
+            with pytest.raises(sqlite3.OperationalError) as failure:
+                await store.aclose()
+            assert failure.value is error
+        else:
+            await store.make_durable()
+            assert store._deferred_ack == batch.sequence and not observed
+            await store.aclose()
+        assert store._lease.fd < 0 and store.database.is_closed()
+    with closing(open_store(tmp_path)) as reopened:
+        saved = reopened.matrix.load_account()
+        if failed:
+            assert saved is None and reopened.next_batch() == batch
+        else:
+            assert saved.identity_keys == account.identity_keys
+            assert reopened.next_batch() is None
 
 
 @pytest.mark.asyncio

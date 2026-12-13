@@ -246,9 +246,14 @@ class CryptoMaintenance:
         self._pending_cache = None
 
     def _pending(self) -> tuple[CryptoRequest, str | None] | None:
+        return self._pending_state()[0]
+
+    def _pending_state(
+        self,
+    ) -> tuple[tuple[CryptoRequest, str | None] | None, str | None]:
         if self._pending_cache is None:
             self._pending_cache = self._load_pending()
-        return self._pending_cache[0]
+        return self._pending_cache
 
     def _load_pending(
         self,
@@ -276,11 +281,6 @@ class CryptoMaintenance:
         ):
             raise LocalProtocolError("invalid stored crypto message reference")
         return (request, message_id), fingerprint
-
-    def encrypted_fingerprint(self) -> str | None:
-        if self._pending_cache is None:
-            self._pending_cache = self._load_pending()
-        return self._pending_cache[1]
 
     @staticmethod
     def _decode_fingerprint(value: Any) -> str | None:
@@ -327,10 +327,7 @@ class CryptoMaintenance:
             or self.client.outgoing_to_device_messages
             or ("upload" not in completed and olm.should_upload_keys)
             or ("query" not in completed and olm.users_for_key_query)
-            or (
-                "claim" not in completed
-                and (olm.wedged_devices or olm.key_request_devices_no_session)
-            )
+            or ("claim" not in completed and self.client.should_claim_keys)
         )
 
     def next_request(
@@ -347,9 +344,7 @@ class CryptoMaintenance:
             return self.enqueue_upload()
         if "query" not in completed and olm.users_for_key_query:
             return self.enqueue_query()
-        if "claim" not in completed and (
-            olm.wedged_devices or olm.key_request_devices_no_session
-        ):
+        if "claim" not in completed and self.client.should_claim_keys:
             return self.enqueue_claim(dict(olm.get_users_for_key_claiming()))
         return None
 
@@ -465,14 +460,14 @@ class CryptoMaintenance:
             response = KeysClaimResponse.from_dict(body)
         if isinstance(response, ErrorResponse):
             return response, []
-        dirty = set(self.olm.users_for_key_query)
         self.client._handle_olm_response(response)
-        if isinstance(response, KeysQueryResponse):
-            missing = (
-                set(json.loads(request.body)["device_keys"])
-                - response.device_keys.keys()
+        if (
+            isinstance(response, KeysQueryResponse)
+            and response.queried_users is not None
+        ):
+            self.olm.users_for_key_query.update(
+                response.queried_users - response.device_keys.keys()
             )
-            self.olm.users_for_key_query.update(dirty | missing)
         observations = self.olm.collect_key_requests()
         self._clear_pending()
         self.capture()

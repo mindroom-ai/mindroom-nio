@@ -28,6 +28,17 @@ requires_offloop_checkpoint = pytest.mark.skipif(
 )
 
 
+def trace_commit_threads(store):
+    commits = []
+
+    def trace(sql):
+        if sql == "COMMIT":
+            commits.append(threading.current_thread())
+
+    store.database.connection().set_trace_callback(trace)
+    return commits
+
+
 @pytest.mark.parametrize(
     ("version", "supported"),
     [
@@ -502,13 +513,7 @@ async def test_import_keys_share_one_off_loop_commit(tmp_path):
     session = open_session(tmp_path)
     try:
         store = session._store
-        commits = []
-
-        def trace(sql):
-            if sql == "COMMIT":
-                commits.append(threading.current_thread())
-
-        store.database.connection().set_trace_callback(trace)
+        commits = trace_commit_threads(store)
         await session.client.import_keys(str(keys), "passphrase")
         assert commits == [store._writer._thread]
         assert sum(1 for _ in store.matrix.load_inbound_group_sessions()) == count
@@ -576,13 +581,7 @@ async def test_megolm_expiry_after_preparation_commits_the_inbound_key_off_loop(
             group.max_age = timedelta(0)
             return prepared
 
-        commits = []
-
-        def trace(sql):
-            if sql == "COMMIT":
-                commits.append(threading.current_thread())
-
-        store.database.connection().set_trace_callback(trace)
+        commits = trace_commit_threads(store)
         monkeypatch.setattr(
             client, "_prepare_room_encryption", expire_after_preparation
         )

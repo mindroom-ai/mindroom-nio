@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Generator, Iterable, Mapping
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
 from ..api import Api
@@ -44,10 +44,8 @@ class OutboundCrypto:
         self.store = session._store
         self.crypto = session._crypto
         self.member_cache: dict[str, list[str] | None] = {}
-        self.maintenance_due = bool(
-            self.crypto.olm.wedged_devices
-            or self.crypto.olm.key_request_devices_no_session
-        )
+        self.maintenance_due = self.client.should_claim_keys
+        self._unsent_check: tuple[CryptoRequest, Callable[[], None]] | None = None
 
     def invalidate_users(self, users: Iterable[str]) -> None:
         changed = set(users)
@@ -58,11 +56,11 @@ class OutboundCrypto:
             ):
                 self.client.invalidate_outbound_session(room_id)
 
-    @contextmanager
-    def transaction(self) -> Generator[None, None, None]:
+    def transaction(self):
         self.session._assert_active()
-        with self.store.transaction(phase="crypto", on_body_error=self.session._poison):
-            yield
+        return self.store.transaction(
+            phase="crypto", on_body_error=self.session._poison
+        )
 
     def async_transaction(self):
         self.session._assert_active()
@@ -80,17 +78,45 @@ class OutboundCrypto:
             self.session._poll.cancel()
         return changed
 
-    def _refresh_http_binding(self, binding: _HttpBinding) -> _HttpBinding:
-        # An earlier request may have bound HTTP. Adopt it without losing the
-        # original close count or accepting a replacement for a bound session.
-        self.client._assert_http_binding(binding)
-        return self.client._http_binding()
+    @asynccontextmanager
+    async def _locked(self) -> AsyncIterator[_HttpBinding]:
+        http_binding = self.client._http_binding()
+        async with self.session._crypto_lock:
+            http_binding.check(self.client)
+            yield http_binding
+
+    async def _revalidate_unsent(
+        self, request: CryptoRequest, *, reraise: bool = False, closing: bool = False
+    ) -> bool:
+        check = self._unsent_check
+        if check is None or check[0] != request:
+            return True
+        # Drain newer commits so transport need not suspend again before HTTP.
+        await (self.store.make_durable() if closing else self.session._make_durable())
+        try:
+            check[1]()
+        except LocalProtocolError:
+            async with (
+                self.store.async_transaction(
+                    phase="close", on_body_error=self.session._poison
+                )
+                if closing
+                else self.async_transaction()
+            ):
+                self.crypto.discard_unsent_to_device(request)
+                self._unsent_check = None
+            if reraise:
+                raise
+            return False
+        return True
 
     async def _send(
-        self, request: CryptoRequest, *, http_binding: _HttpBinding | None = None
+        self, request: CryptoRequest, *, http_binding: _HttpBinding
     ) -> Response:
-        if http_binding is not None:
-            self.client._assert_http_binding(http_binding)
+        http_binding.check(self.client)
+        if self._unsent_check is not None and self._unsent_check[0] == request:
+            # From the first attempt on, retries use the exact retained request.
+            self._unsent_check = None
         body = await self.session._transport.request(
             request.method, request.path, request.body
         )
@@ -109,183 +135,171 @@ class OutboundCrypto:
         self.session._changed.set()
         return response
 
-    async def _finish_pending(self) -> Response | None:
-        http_binding = self.client._http_binding()
+    async def _finish_pending(
+        self, http_binding: _HttpBinding | None = None
+    ) -> Response | None:
+        if http_binding is None:
+            http_binding = self.client._http_binding()
         await self.session._make_durable()
-        if pending := self.crypto._pending():
+        if (pending := self.crypto._pending()) and await self._revalidate_unsent(
+            pending[0]
+        ):
             return await self._send(pending[0], http_binding=http_binding)
         return None
 
+    async def _retain_and_send[ResponseT: Response](
+        self,
+        response_type: type[ResponseT],
+        enqueue: Callable[[], CryptoRequest],
+        *,
+        http_binding: _HttpBinding,
+    ) -> ResponseT:
+        http_binding.check(self.client)
+        async with self.async_transaction():
+            request = enqueue()
+        response = await self._send(request, http_binding=http_binding)
+        assert isinstance(response, response_type)
+        return response
+
     async def maintain(self) -> None:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            http_binding = self._refresh_http_binding(http_binding)
+        async with self._locked() as http_binding:
             await self.session._make_durable()
             self.maintenance_due = False
             completed: set[str] = set()
-            while True:
-                if not self.crypto.has_due_request(completed=completed):
-                    return
-                http_binding = self._refresh_http_binding(http_binding)
+            while self.crypto.has_due_request(completed=completed):
+                http_binding.check(self.client)
                 async with self.async_transaction():
                     request = self.crypto.next_request(completed=completed)
                 if request is None:
                     return
-                await self._send(request, http_binding=http_binding)
-                completed.add(request.kind)
+                if await self._revalidate_unsent(request):
+                    await self._send(request, http_binding=http_binding)
+                    completed.add(request.kind)
 
     async def to_device(
         self, message: ToDeviceMessage, tx_id: str | None = None
     ) -> ToDeviceResponse:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            http_binding = self._refresh_http_binding(http_binding)
+        async with self._locked() as http_binding:
             await self.session._make_durable()
-            pending = self.crypto._pending()
-            if pending is not None and (
-                pending[0].request_id == tx_id
-                or any(
-                    key == pending[1] and previous is message
+            if pending := self.crypto._pending():
+                request, message_id = pending
+                matches = request.request_id == tx_id or any(
+                    key == message_id and previous is message
                     for key, previous in self.crypto._messages
                 )
-            ):
-                response = await self._send(pending[0], http_binding=http_binding)
-                assert isinstance(response, ToDeviceResponse)
-                return response
-            http_binding = self._refresh_http_binding(http_binding)
-            await self._finish_pending()
-            http_binding = self._refresh_http_binding(http_binding)
-            async with self.async_transaction():
-                request = self.crypto.enqueue_message(message, request_id=tx_id)
-            response = await self._send(request, http_binding=http_binding)
-            assert isinstance(response, ToDeviceResponse)
-            return response
+                if matches and await self._revalidate_unsent(request):
+                    response = await self._send(request, http_binding=http_binding)
+                    assert isinstance(response, ToDeviceResponse)
+                    return response
+            http_binding.check(self.client)
+            await self._finish_pending(http_binding)
+            return await self._retain_and_send(
+                ToDeviceResponse,
+                lambda: self.crypto.enqueue_message(message, request_id=tx_id),
+                http_binding=http_binding,
+            )
 
     async def encrypted_to_device(
         self, operation: EncryptedToDevice, tx_id: str | None
     ) -> ToDeviceResponse:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            http_binding = self._refresh_http_binding(http_binding)
+        async with self._locked() as http_binding:
             await self.session._make_durable()
-            pending = self.crypto._pending()
+            pending, fingerprint = self.crypto._pending_state()
             if pending is not None:
-                fingerprint = self.crypto.encrypted_fingerprint()
                 same_id = pending[0].request_id == tx_id
                 if same_id and fingerprint != operation.fingerprint:
                     raise LocalProtocolError(
                         "transaction ID belongs to different encrypted content"
                     )
-                if same_id or (tx_id is None and fingerprint == operation.fingerprint):
+                if (
+                    same_id or (tx_id is None and fingerprint == operation.fingerprint)
+                ) and await self._revalidate_unsent(pending[0]):
                     response = await self._send(pending[0], http_binding=http_binding)
                     assert isinstance(response, ToDeviceResponse)
                     return response
-            http_binding = self._refresh_http_binding(http_binding)
+            http_binding.check(self.client)
             query = await self._keys_query({operation.message.recipient})
             device = operation.resolve(self.crypto.olm, query)
             if self.crypto.olm.session_store.get(device.curve25519) is None:
-                http_binding = self._refresh_http_binding(http_binding)
+                http_binding.check(self.client)
                 await self._keys_claim({device.user_id: [device.id]})
-            # Resolution/validation can fail before touching an Olm ratchet.
-            mutating = False
 
-            def on_error():
-                if mutating:
-                    self.session._poison()
-
-            http_binding = self._refresh_http_binding(http_binding)
-            async with self.store.async_transaction(
-                phase="crypto", on_body_error=on_error
-            ):
-                self.session._assert_active()
-                device = operation.resolve(self.crypto.olm, query)
-                curve25519 = device.curve25519
-                if self.crypto.olm.session_store.get(curve25519) is None:
+            def check_recipient() -> None:
+                recipient = operation.resolve(self.crypto.olm, query)
+                if recipient is not device or recipient.curve25519 != curve25519:
                     raise LocalProtocolError(
-                        "encrypted to-device key claim supplied no valid session"
+                        "encrypted to-device recipient changed before sending"
                     )
-                mutating = True
+
+            # Resolution can fail before touching an Olm ratchet.
+            http_binding.check(self.client)
+            await self.session._make_durable()
+            device = operation.resolve(self.crypto.olm, query)
+            curve25519 = device.curve25519
+            if self.crypto.olm.session_store.get(curve25519) is None:
+                raise LocalProtocolError(
+                    "encrypted to-device key claim supplied no valid session"
+                )
+            async with self.async_transaction():
                 message = operation.encrypt(self.crypto.olm, device)
                 request = self.crypto.enqueue_message(
                     message,
                     request_id=tx_id,
                     encrypted_fingerprint=operation.fingerprint,
                 )
-            # As with a group share, authorization can change during retention.
-            # Drain newer commits so the transport need not suspend before HTTP.
-            await self.session._make_durable()
-            try:
-                recipient = operation.resolve(self.crypto.olm, query)
-                if recipient is not device or recipient.curve25519 != curve25519:
-                    raise LocalProtocolError(
-                        "encrypted to-device recipient changed before sending"
-                    )
-            except LocalProtocolError:
-                async with self.async_transaction():
-                    self.crypto.discard_unsent_to_device(request)
-                raise
+                self._unsent_check = (request, check_recipient)
+            await self._revalidate_unsent(request, reraise=True)
             response = await self._send(request, http_binding=http_binding)
             assert isinstance(response, ToDeviceResponse)
             return response
 
     async def keys_upload(self) -> KeysUploadResponse:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            http_binding = self._refresh_http_binding(http_binding)
-            response = await self._finish_pending()
+        async with self._locked() as http_binding:
+            response = await self._finish_pending(http_binding)
             if isinstance(response, KeysUploadResponse):
                 return response
             if not self.client.should_upload_keys:
                 raise LocalProtocolError("No key upload needed.")
-            http_binding = self._refresh_http_binding(http_binding)
-            async with self.async_transaction():
-                request = self.crypto.enqueue_upload()
-            response = await self._send(request, http_binding=http_binding)
-            assert isinstance(response, KeysUploadResponse)
-            return response
+            return await self._retain_and_send(
+                KeysUploadResponse,
+                self.crypto.enqueue_upload,
+                http_binding=http_binding,
+            )
 
     async def keys_query(self, user_set: set[str] | None = None) -> KeysQueryResponse:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            self.client._assert_http_binding(http_binding)
+        async with self._locked():
             return await self._keys_query(user_set)
 
     async def _keys_query(self, user_set: set[str] | None = None) -> KeysQueryResponse:
         http_binding = self.client._http_binding()
-        response = await self._finish_pending()
+        response = await self._finish_pending(http_binding)
         if user_set is None and isinstance(response, KeysQueryResponse):
             return response
         if not (self.crypto.olm.users_for_key_query if user_set is None else user_set):
             raise LocalProtocolError("No key query required.")
-        http_binding = self._refresh_http_binding(http_binding)
-        async with self.async_transaction():
-            request = self.crypto.enqueue_query(user_set)
-        response = await self._send(request, http_binding=http_binding)
-        assert isinstance(response, KeysQueryResponse)
-        return response
+        return await self._retain_and_send(
+            KeysQueryResponse,
+            lambda: self.crypto.enqueue_query(user_set),
+            http_binding=http_binding,
+        )
 
     async def keys_claim(self, users: Mapping[str, Iterable[str]]) -> KeysClaimResponse:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            self.client._assert_http_binding(http_binding)
+        async with self._locked():
             return await self._keys_claim(users)
 
     async def _keys_claim(
         self, users: Mapping[str, Iterable[str]]
     ) -> KeysClaimResponse:
         http_binding = self.client._http_binding()
-        await self._finish_pending()
-        http_binding = self._refresh_http_binding(http_binding)
-        async with self.async_transaction():
-            request = self.crypto.enqueue_claim(dict(users))
-        response = await self._send(request, http_binding=http_binding)
-        assert isinstance(response, KeysClaimResponse)
-        return response
+        await self._finish_pending(http_binding)
+        return await self._retain_and_send(
+            KeysClaimResponse,
+            lambda: self.crypto.enqueue_claim(dict(users)),
+            http_binding=http_binding,
+        )
 
     async def joined_members(self, room_id: str) -> JoinedMembersResponse:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            self.client._assert_http_binding(http_binding)
+        async with self._locked():
             return await self._joined_members(room_id)
 
     async def _joined_members(self, room_id: str) -> JoinedMembersResponse:
@@ -329,7 +343,7 @@ class OutboundCrypto:
         http_binding = self.client._http_binding()
         async with self.session._crypto_lock:
             if room_id not in self.member_cache:
-                self.client._assert_http_binding(http_binding)
+                http_binding.check(self.client)
                 await self._joined_members(room_id)
 
     async def request_room_key(
@@ -364,11 +378,11 @@ class OutboundCrypto:
             )
             assert users is not None
             if missing := self.crypto.olm.get_missing_sessions(users):
-                http_binding = self._refresh_http_binding(http_binding)
+                http_binding.check(self.client)
                 await self.keys_claim(missing)
             async with self.session._crypto_lock:
-                http_binding = self._refresh_http_binding(http_binding)
-                await self._finish_pending()
+                http_binding.check(self.client)
+                await self._finish_pending(http_binding)
                 olm = self.crypto.olm
                 shared_with: set[tuple[str, str]] = set()
                 chunks = olm.share_group_session_parallel(
@@ -396,17 +410,10 @@ class OutboundCrypto:
 
                 while True:
                     trust_error = None
-                    advancing = False
-                    http_binding = self._refresh_http_binding(http_binding)
-                    async with self.store.async_transaction(
-                        phase="crypto",
-                        on_body_error=lambda: (
-                            self.session._poison() if advancing else None
-                        ),
-                    ):
-                        self.session._assert_active()
-                        check_recipients()
-                        advancing = True
+                    http_binding.check(self.client)
+                    await self.session._make_durable()
+                    check_recipients()
+                    async with self.async_transaction():
                         try:
                             chunk = next(chunks, None)
                         except OlmUnverifiedDeviceError as error:
@@ -421,20 +428,13 @@ class OutboundCrypto:
                                 request = self.crypto.enqueue_to_device(
                                     "m.room.encrypted", content
                                 )
+                                self._unsent_check = (request, check_recipients)
                     if trust_error is not None:
                         raise trust_error
                     if chunk is None:
                         break
                     assert group is not None
-                    # Drain any newer commit before checking, so the HTTP
-                    # transport's own durability barrier cannot suspend again.
-                    await self.session._make_durable()
-                    try:
-                        check_recipients()
-                    except RoomRecipientsChangedError:
-                        async with self.async_transaction():
-                            self.crypto.discard_unsent_to_device(request)
-                        raise
+                    await self._revalidate_unsent(request, reraise=True)
                     await self._send(request, http_binding=http_binding)
                     if olm.outbound_group_sessions.get(room_id) is not group:
                         raise RoomRecipientsChangedError(

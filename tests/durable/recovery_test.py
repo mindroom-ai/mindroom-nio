@@ -13,7 +13,7 @@ from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session, response
 from .runner_test import drain_sync, homeserver
-from .store_test import held_commit
+from .store_test import held_commit, trace
 
 
 def message(event_id):
@@ -90,10 +90,7 @@ async def test_recovery_orders_tenures_and_resets_rejoin_projection(tmp_path):
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
-        commits = []
-        session._store.database.connection().set_trace_callback(
-            lambda sql: commits.append(sql) if sql == "COMMIT" else None
-        )
+        statements = trace(session._store)
         await session._capture_response(limited())
         session._quiescing = True
         runner = asyncio.create_task(session.run())
@@ -123,7 +120,7 @@ async def test_recovery_orders_tenures_and_resets_rejoin_projection(tmp_path):
             assert session.cursor == "s2"
             assert len([p for p, _ in requests if p.endswith("/messages")]) == 1
             # Capture, history, tail and ordered ack/completion commits.
-            assert len(commits) == 12
+            assert statements.count("COMMIT") == 12
         finally:
             await session.close()
             await nio_client.close()

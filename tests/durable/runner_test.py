@@ -26,7 +26,11 @@ from .client_test import (
     response,
 )
 from .crypto_test import publish_account, room_key_request
-from .store_test import durable_ack, message, trace
+from .store_test import durable_ack, fail_commit, message, trace
+
+
+async def empty_json_response(_):
+    return web.json_response({})
 
 
 @asynccontextmanager
@@ -575,11 +579,8 @@ async def test_failed_ack_completion_replays_after_poisoning(tmp_path, monkeypat
     try:
         batch = prepared_batch(session)
 
-        def fail_commit(conn):
-            raise RuntimeError("ack commit failed")
-
         with monkeypatch.context() as failure:
-            failure.setattr(session._store._writer, "_commit", fail_commit)
+            fail_commit(failure, session._store, RuntimeError("ack commit failed"))
             with pytest.raises(RuntimeError, match="ack commit failed"):
                 await session.ack(batch)
         assert session.poisoned

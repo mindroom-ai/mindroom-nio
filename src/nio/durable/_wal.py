@@ -204,6 +204,7 @@ class _WriteJob:
     done: threading.Event = field(default_factory=threading.Event)
     error: BaseException | None = None
     changes: int = 0
+    durable_tx: bool = False
 
     def wait(self) -> None:
         self.done.wait()

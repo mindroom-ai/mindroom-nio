@@ -129,17 +129,20 @@ class DurableSync:
         # A cancelled submitter need not be around to notify the runner.
         store.on_commit = self._changed.set
 
+    def _restore_room(
+        self, room_id: str, metadata: dict[str, Any] | None = None
+    ) -> MatrixRoom:
+        sql = "SELECT user_id,member FROM NioDurableMember WHERE room_id=?"
+        rows = self._store.database.execute_sql(sql, (room_id,))
+        members = {user_id: json.loads(member) for user_id, member in rows}
+        return restore_room(
+            room_id, self._metadata[room_id] if metadata is None else metadata, members
+        )
+
     def _restore_rooms(self) -> None:
         for room_id, encoded in self._store.load_room_metadata().items():
             metadata = json.loads(encoded)
-            members = {
-                user_id: json.loads(member)
-                for user_id, member in self._store.database.execute_sql(
-                    "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
-                    (room_id,),
-                )
-            }
-            room = restore_room(room_id, metadata, members)
+            room = self._restore_room(room_id, metadata)
             self._metadata[room_id] = metadata
             if metadata.get("membership") in ("leave", "ban"):
                 continue
@@ -151,9 +154,14 @@ class DurableSync:
     def _poison(self) -> None:
         self._poisoned = True
         self.client._dispose()
+        self._outbound._unsent_check = None
         try:
-            # The commit failure callback runs after the store has closed.
-            if not self._store._closed and not self._store._transaction_depth:
+            # Commit failures own their cleanup and error reporting.
+            if (
+                not self._store._closed
+                and not self._store._transaction_depth
+                and self._store._commit_error is None
+            ):
                 self._store._deferred_ack = None
                 self._store.close()
         finally:
@@ -274,13 +282,7 @@ class DurableSync:
     def _change_membership(self, room_id: str, membership: str) -> OwnMembership | None:
         # The single successful local operation already owns its tenure change.
         # Until an authoritative response boundary, reported state is history.
-        intent = self._read_local_intent()
-        if (
-            intent is not None
-            and "sequence" in intent
-            and intent["room_id"] == room_id
-            and not intent.get("observed")
-        ):
+        if self._unobserved_local_intent(room_id) is not None:
             return None
         metadata = self._metadata.setdefault(room_id, {})
         previous = metadata.get("membership")
@@ -336,13 +338,7 @@ class DurableSync:
             and event.membership == "join"
             and self._metadata.get(room_id, {}).get("membership") not in (None, "join")
         ):
-            intent = self._read_local_intent()
-            if (
-                intent is not None
-                and "sequence" in intent
-                and intent["room_id"] == room_id
-                and not intent.get("observed")
-            ):
+            if self._unobserved_local_intent(room_id) is not None:
                 return room
             room = self._reset_joined_room(room_id)
             self._recovery.resets.add(room_id)
@@ -462,16 +458,7 @@ class DurableSync:
                 record.room_id
             ) or self.client.invited_rooms.get(record.room_id)
             if room is None:
-                members = {
-                    user_id: json.loads(member)
-                    for user_id, member in self._store.database.execute_sql(
-                        "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
-                        (record.room_id,),
-                    )
-                }
-                room = restore_room(
-                    record.room_id, self._metadata[record.room_id], members
-                )
+                room = self._restore_room(record.room_id)
         value = self.client._dispatch_sync_item(
             _SyncItem(
                 record.route,
@@ -654,6 +641,17 @@ class DurableSync:
     def _read_local_intent(self) -> dict[str, Any] | None:
         return self._store.read_local_intent()
 
+    def _unobserved_local_intent(self, room_id: str) -> dict[str, Any] | None:
+        intent = self._read_local_intent()
+        if (
+            intent is not None
+            and "sequence" in intent
+            and intent["room_id"] == room_id
+            and not intent.get("observed")
+        ):
+            return intent
+        return None
+
     def _local_position_matches(self, intent: dict[str, Any]) -> bool:
         metadata = self._metadata.get(intent["room_id"], {})
         return (
@@ -765,8 +763,7 @@ class DurableSync:
                 await self._make_durable()
                 if not self._local_position_matches(intent):
                     return False
-                self.client._assert_http_binding(http_binding)
-                http_binding = self.client._http_binding()
+                http_binding.check(self.client)
                 async with self._store.async_transaction(phase="local_membership"):
                     if self._read_local_intent() is not None:
                         raise LocalProtocolError(
@@ -788,10 +785,8 @@ class DurableSync:
                 self._changed.set()
 
     async def _apply_local_intent(
-        self, intent: dict[str, Any], *, http_binding: _HttpBinding | None = None
+        self, intent: dict[str, Any], *, http_binding: _HttpBinding
     ) -> bool:
-        if http_binding is None:
-            http_binding = self.client._http_binding()
         room_id = intent["room_id"]
         target = intent["current_membership"]
         await self._make_durable()
@@ -818,7 +813,7 @@ class DurableSync:
             Api.join("", room_id) if target == "join" else Api.room_leave("", room_id)
         )
         try:
-            self.client._assert_http_binding(http_binding)
+            http_binding.check(self.client)
             await self._transport.request(method, path, "{}")
         except HttpError:
             async with self._store.async_transaction(phase="local_membership"):
@@ -964,13 +959,30 @@ class DurableSync:
                 # The caller's task may itself close the session after run().
                 await _drain_close(run_done)
         finally:
+            cancelled = None
             try:
-                await self._store.aclose()
+                outbound = self._outbound
+                while (
+                    not (self._store._closed or self.poisoned)
+                    and (check := outbound._unsent_check) is not None
+                ):
+                    try:
+                        await outbound._revalidate_unsent(check[0], closing=True)
+                        break
+                    except asyncio.CancelledError as error:
+                        # Loop shutdown can cancel the teardown task itself.
+                        cancelled = error
             finally:
-                if self._store._closed:
-                    self.client._dispose()
-                    self._closed = True
-                    self._changed.set()
+                try:
+                    await self._store.aclose()
+                finally:
+                    if self._store._closed:
+                        self._outbound._unsent_check = None
+                        self.client._dispose()
+                        self._closed = True
+                        self._changed.set()
+            if cancelled is not None:
+                raise cancelled
 
 
 def open_durable_sync(

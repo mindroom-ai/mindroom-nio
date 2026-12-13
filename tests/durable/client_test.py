@@ -25,7 +25,7 @@ from nio.durable.model import RecordKind, SyncRecord
 from nio.exceptions import LocalProtocolError
 from nio.rooms import MatrixRoom
 
-from .store_test import held_commit, publish
+from .store_test import fail_commit, held_commit, publish
 
 USER = "@alice:example.org"
 ROOM = "!room:example.org"
@@ -333,15 +333,11 @@ async def test_poison_does_not_flush_deferred_ack_after_body_failure(
     batch = await publish(store)
     await session.ack(batch)
     assert store._deferred_ack == batch.sequence
-    commits = []
-
-    def fail_commit(conn):
-        commits.append(conn)
-        raise sqlite3.OperationalError("disk I/O error")
-
     error = ValueError("body failed")
     try:
-        monkeypatch.setattr(store._writer, "_commit", fail_commit)
+        commits = fail_commit(
+            monkeypatch, store, sqlite3.OperationalError("disk I/O error")
+        )
         with pytest.raises(ValueError) as failure:
             async with store.async_transaction(on_body_error=session._poison):
                 store.set_cursor("uncommitted")
@@ -846,10 +842,26 @@ def test_foreign_loop_close_preserves_in_flight_close(tmp_path, owner):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_first_close", [False, True])
 async def test_close_reports_a_failed_commit_after_all_waiters_cancel(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, fail_first_close
 ):
-    session = open_session(tmp_path)
+    class FailFirstClose(sqlite3.Connection):
+        def close(self):
+            nonlocal fail_first_close
+            if fail_first_close:
+                fail_first_close = False
+                raise sqlite3.OperationalError("native close failed")
+            super().close()
+
+    connect = sqlite3.connect
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            sqlite3,
+            "connect",
+            lambda *a, **kw: connect(*a, **kw, factory=FailFirstClose),
+        )
+        session = open_session(tmp_path)
     error = sqlite3.OperationalError("lost write")
     started, release, _ = held_commit(monkeypatch, session._store, error)
     waiting = [

@@ -20,7 +20,6 @@ from ..responses import (
 )
 from .model import OwnMembership, RecordKind, SyncRecord, encode_json
 from .processor import Processor
-from .projection import restore_room
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
 if TYPE_CHECKING:
@@ -144,13 +143,8 @@ class Recovery:
 
     def _reconcile_membership_boundary(self, room_id: str, membership: str) -> bool:
         session = self.session
-        intent = session._read_local_intent()
-        if (
-            intent is None
-            or "sequence" not in intent
-            or intent["room_id"] != room_id
-            or intent.get("observed")
-        ):
+        intent = session._unobserved_local_intent(room_id)
+        if intent is None:
             return False
         intent["observed"] = True
         session._store.save_local_intent(intent)
@@ -215,6 +209,7 @@ class Recovery:
         async with session._store.async_transaction(
             phase="prepare", on_body_error=session._poison
         ):
+            processor = None
             if new_input is not None:
                 session._store.capture(new_input[0])
             if "phase" not in state:
@@ -234,31 +229,29 @@ class Recovery:
                 if isinstance(self.response, SlidingSyncResponse):
                     assert session._sliding is not None
                     session._sliding.plan(self.response, state)
-                if (session.cursor or session._sliding) and self._candidates():
-                    state["phase"] = "recover"
-                    self._next_room(state, 0)
-                    processor = Processor(session, state["history_rooms"], set())
-                    processor.consume(session.client._iter_to_device(self.response))
-                    for room_id in state["unknown_rooms"]:
-                        self._loss(room_id, state, "unknown authorization baseline")
-                    processor.save()
-                    session._crypto.capture()
-                    session._store.save_continuation(state)
-                    session._changed.set()
-                    return
                 if session.cursor or session._sliding:
+                    if self._candidates():
+                        state["phase"] = "recover"
+                        self._next_room(state, 0)
+                        processor = Processor(session, state["history_rooms"], set())
+                        processor.consume(session.client._iter_to_device(self.response))
                     for room_id in state["unknown_rooms"]:
                         self._loss(room_id, state, "unknown authorization baseline")
-            self._tail(state)
-            # With no batch awaiting the consumer and no crypto operation
-            # in flight, retain the next due crypto request in this commit,
-            # or complete the sync here when none is due.
-            if (
-                not session._store.has_batches()
-                and not session._crypto_lock.locked()
-                and session._crypto.next_request() is None
-            ):
-                session._complete_input()
+            if processor is not None:
+                processor.save()
+                session._crypto.capture()
+                session._store.save_continuation(state)
+            else:
+                self._tail(state)
+                # With no batch awaiting the consumer and no crypto operation
+                # in flight, retain the next due crypto request in this commit,
+                # or complete the sync here when none is due.
+                if (
+                    not session._store.has_batches()
+                    and not session._crypto_lock.locked()
+                    and session._crypto.next_request() is None
+                ):
+                    session._complete_input()
         session._changed.set()
 
     def _next_room(self, state: dict[str, Any], index: int) -> None:
@@ -277,6 +270,12 @@ class Recovery:
         )
         if index >= len(candidates):
             state["phase"] = "tail"
+
+    def _adopt_reset_room(self, processor: Processor, room_id: str) -> None:
+        processor.rooms[room_id] = self.session.client.rooms[room_id]
+        processor.members = {
+            member for member in processor.members if member[0] != room_id
+        }
 
     def _tail(self, state: dict[str, Any]) -> None:
         session = self.session
@@ -339,14 +338,8 @@ class Recovery:
                 metadata["baseline"] = metadata.get("membership") == "join"
             if room_id in session.client.rooms:
                 processor.rooms[room_id] = session.client.rooms[room_id]
-            if (
-                self._reconcile_membership_boundary(room_id, memberships[room_id])
-                and memberships[room_id] == "join"
-            ):
-                processor.rooms[room_id] = session.client.rooms[room_id]
-                processor.members = {
-                    member for member in processor.members if member[0] != room_id
-                }
+            if self._reconcile_membership_boundary(room_id, memberships[room_id]):
+                self._adopt_reset_room(processor, room_id)
             # Recovered departures belong to earlier positions; only the final
             # response section can prove nonjoined membership at next_batch.
             if section == "leave" and metadata.get("membership") in ("leave", "ban"):
@@ -444,12 +437,8 @@ class Recovery:
             if boundary in ("join", "leave", "invite", "ban") and (
                 self._reconcile_membership_boundary(room_id, boundary)
             ):
-                if boundary == "join":
-                    reset_rooms.add(room_id)
-                    processor.rooms[room_id] = session.client.rooms[room_id]
-                    processor.members = {
-                        member for member in processor.members if member[0] != room_id
-                    }
+                reset_rooms.add(room_id)
+                self._adopt_reset_room(processor, room_id)
         processor.save()
         for room_id in processor.rooms:
             if session._metadata[room_id].get("membership") in ("leave", "ban"):
@@ -621,16 +610,7 @@ class Recovery:
             )
             if events:
                 if room_id not in session.client.rooms:
-                    members = {
-                        user_id: json.loads(member)
-                        for user_id, member in session._store.database.execute_sql(
-                            "SELECT user_id,member FROM NioDurableMember WHERE room_id=?",
-                            (room_id,),
-                        )
-                    }
-                    session.client.rooms[room_id] = restore_room(
-                        room_id, session._metadata[room_id], members
-                    )
+                    session.client.rooms[room_id] = session._restore_room(room_id)
                 room = session.client.rooms[room_id]
                 encrypted: set[str] = set()
                 info = RoomInfo(Timeline(events, False, None), [], [], [])

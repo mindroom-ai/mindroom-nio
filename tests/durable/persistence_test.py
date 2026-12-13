@@ -9,7 +9,7 @@ from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, open_session, response
 from .recovery_test import baseline
-from .store_test import message, open_store
+from .store_test import fail_commit, message, open_store
 
 
 def observe_sql(monkeypatch, store):
@@ -184,10 +184,7 @@ def test_failed_ack_commit_keeps_batch_for_reopen(tmp_path, monkeypatch):
         with store.transaction():
             batch = store.publish((message(),))
 
-        def fail(conn):
-            raise RuntimeError("disk full")
-
-        monkeypatch.setattr(store._writer, "_commit", fail)
+        fail_commit(monkeypatch, store, RuntimeError("disk full"))
         with pytest.raises(RuntimeError, match="disk full"):
             store.ack(batch)
         assert store.database.is_closed()

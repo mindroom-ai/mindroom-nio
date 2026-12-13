@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext, suppres
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
+from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
@@ -103,14 +104,21 @@ class _Database(SqliteDatabase):
     def commit(self) -> None:
         conn = self.connection()
         try:
-            job = self._store._writer.submit(conn, "COMMIT")
-            job.wait()
-        except Exception as error:
-            self._store._record_commit_error(error, reported=True)
-            if not self.in_transaction():
-                self._store._close_failed_commit()
-            raise
-        self._store._record_commit_changes(job.changes)
+            self._store._committing = job = self._store._writer.submit(conn, "COMMIT")
+        except Exception as exc:
+            error: BaseException = exc
+        else:
+            # If interrupted, leave the job for the next barrier to settle.
+            job.done.wait()
+            self._store._committing = None
+            if job.error is None:
+                self._store._record_commit_changes(job.changes)
+                return
+            error = job.error
+        self._store._record_commit_error(error, reported=True)
+        if not self.in_transaction():
+            self._store._close_failed_commit()
+        raise error
 
     def pop_transaction(self):
         tx = super().pop_transaction()
@@ -124,9 +132,9 @@ class _Database(SqliteDatabase):
         return wrote
 
     def rollback(self) -> Any:
-        if self._store._commit_error is not None:
-            # The writer has handled a failed commit. Peewee's subsequent
-            # rollback must not reopen or access the failed connection.
+        if self._store._commit_error is not None or self._store._committing is not None:
+            # Peewee may try to roll back after a failed or interrupted commit.
+            # In either case the writer owns the commit and its rollback.
             return
         conn = self.connection()
         try:
@@ -247,8 +255,7 @@ class DurableStore:
         self._checkpointer = WalCheckpointer(self.path, enabled=offloop_checkpoint)
         self._room_metadata: dict[str, str] | None = None
         self._transaction_depth = 0
-        self._intent_cached = False
-        self._local_intent: dict[str, Any] | None = None
+        self._local_intent: dict[str, Any] | None | EllipsisType = ...
         self._loop_state: _LoopState | None = None
         # An acknowledged empty batch whose deletion the next commit writes.
         self._deferred_ack: int | None = None
@@ -459,7 +466,7 @@ class DurableStore:
             self._state()
         if self._room_metadata is None:
             self.load_room_metadata()
-        if not self._intent_cached:
+        if self._local_intent is ...:
             self.read_local_intent()
         if self._warm_crypto_cache is not None:
             self._warm_crypto_cache()
@@ -467,8 +474,7 @@ class DurableStore:
     def _invalidate_caches(self) -> None:
         self._room_metadata = None
         self._loop_state = None
-        self._intent_cached = False
-        self._local_intent = None
+        self._local_intent = ...
         if self.on_rollback is not None:
             self.on_rollback()
 
@@ -552,6 +558,7 @@ class DurableStore:
                     exc_info=True,
                 )
             raise
+        job.durable_tx = True
         self._committing = job
         return job
 
@@ -559,10 +566,13 @@ class DurableStore:
         if self._committing is not job:
             return  # A synchronous caller may already have settled it.
         self._committing = None
-        self.database.pop_transaction()
+        if job.durable_tx:
+            self.database.pop_transaction()
         if job.error is not None:
             self._record_commit_error(job.error, reported=False)
             self._close_failed_commit()
+        elif not job.durable_tx:
+            self._record_commit_changes(job.changes)
         else:
             self._deferred_ack = None
             # The worker has handed back ownership of the connection.
@@ -714,12 +724,11 @@ class DurableStore:
 
     def read_local_intent(self) -> dict[str, Any] | None:
         self._assert_open()
-        if not self._intent_cached:
+        if self._local_intent is ...:
             row = self.database.execute_sql(
                 "SELECT body FROM NioDurableCrypto WHERE kind='membership' AND key='current'"
             ).fetchone()
             self._local_intent = json.loads(row[0]) if row else None
-            self._intent_cached = True
         # Callers edit their intent before explicitly saving it.
         return deepcopy(self._local_intent)
 
@@ -727,7 +736,7 @@ class DurableStore:
         self, intent: dict[str, Any], *, create: bool = False
     ) -> None:
         self._require_transaction()
-        self.database.execute_sql(
+        cursor = self.database.execute_sql(
             (
                 "INSERT INTO NioDurableCrypto(kind,key,body) VALUES('membership','current',?)"
                 if create
@@ -735,8 +744,7 @@ class DurableStore:
             ),
             (encode_json(intent),),
         )
-        self._local_intent = deepcopy(intent)
-        self._intent_cached = True
+        self._local_intent = deepcopy(intent) if cursor.rowcount else None
 
     def delete_local_intent(self) -> None:
         self._require_transaction()
@@ -744,7 +752,6 @@ class DurableStore:
             "DELETE FROM NioDurableCrypto WHERE kind='membership'"
         )
         self._local_intent = None
-        self._intent_cached = True
 
     def _state(self) -> _LoopState:
         self._assert_open()
@@ -944,12 +951,9 @@ class DurableStore:
     def _ack_in_transaction(self, batch: SyncBatch) -> None:
         self._require_transaction()
         if (state := self._ack_state(batch)) is not None:
-            self._write_ack(batch.sequence, state)
-
-    def _write_ack(self, sequence: int, state: _LoopState) -> None:
-        self._save_ack(sequence)
-        state.pending.popleft()
-        state.acked_sequence = sequence
+            self._save_ack(batch.sequence)
+            state.pending.popleft()
+            state.acked_sequence = batch.sequence
 
     def _save_ack(self, sequence: int) -> None:
         self.database.execute_sql(
@@ -1007,11 +1011,10 @@ class DurableStore:
                 try:
                     if self._deferred_ack is not None:
                         # Losing this write only redelivers an empty batch.
-                        try:
-                            with self.transaction(phase="close"):
-                                pass
-                        except Exception as error:
-                            self._deferred_ack_flush_failed(error)
+                        with self.transaction(phase="close"):
+                            pass
+                except Exception as error:
+                    self._deferred_ack_flush_failed(error)
                 finally:
                     if not self._closed:
                         self._close_connection_sync()
@@ -1050,18 +1053,19 @@ class DurableStore:
             await drain(loop.run_in_executor(None, self._checkpointer.close))
             try:
                 if self._deferred_ack is not None:
-                    try:
-                        async with self.async_transaction(phase="close"):
-                            pass
-                    except asyncio.CancelledError as error:
-                        cancelled = error
-                        await settle_commit()
-                    except Exception as error:
-                        self._deferred_ack_flush_failed(error)
+                    async with self.async_transaction(phase="close"):
+                        pass
+            except asyncio.CancelledError as error:
+                cancelled = error
+                await settle_commit()
+            except Exception as error:
+                self._deferred_ack_flush_failed(error)
             finally:
                 if not self._closed:
                     try:
                         await self.database._aclose()
+                    except asyncio.CancelledError as error:
+                        cancelled = error
                     finally:
                         if self.database.is_closed():
                             await drain(loop.run_in_executor(None, self._writer.stop))
