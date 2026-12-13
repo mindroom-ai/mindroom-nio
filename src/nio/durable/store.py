@@ -268,7 +268,9 @@ class DurableStore:
             },
             timeout=5,
         )
+        # Once SQLite is open, teardown needs the writer to close it.
         try:
+            self._writer.start()
             self.database.connect()
             tables = set(self.database.get_tables())
             if "nioingestmeta" in {table.lower() for table in tables}:

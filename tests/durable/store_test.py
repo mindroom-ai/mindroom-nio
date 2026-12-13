@@ -528,6 +528,22 @@ async def publish(store, records=()):
         return store.publish(records)
 
 
+def test_writer_start_failure_releases_store_lease(tmp_path, monkeypatch):
+    start = threading.Thread.start
+
+    def fail_writer_start(thread):
+        if thread.name == "nio-sqlite-writer":
+            raise RuntimeError("can't start new thread")
+        start(thread)
+
+    with monkeypatch.context() as startup:
+        startup.setattr(threading.Thread, "start", fail_writer_start)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            open_store(tmp_path)
+
+    open_store(tmp_path).close()
+
+
 @pytest.mark.parametrize("when", ["unstarted", "late", "started"])
 def test_interrupted_writer_start_does_not_strand_initialization(
     tmp_path, monkeypatch, when

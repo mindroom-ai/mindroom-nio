@@ -268,33 +268,37 @@ class _SqliteWriter:
         self._thread: threading.Thread | None = None
         self._jobs: SimpleQueue[_WriteRequest | None] = SimpleQueue()
 
+    def start(self) -> None:
+        if self._pid != os.getpid():
+            raise RuntimeError("SQLite writer belongs to another process")
+        if self._thread is not None:
+            return
+        jobs = self._jobs
+        thread = threading.Thread(
+            target=self._run, args=(jobs,), name="nio-sqlite-writer", daemon=True
+        )
+        try:
+            thread.start()
+            self._thread = thread
+        except BaseException:
+            # A native thread may still enter _run after an interrupted
+            # start. Let it exit without touching any replacement jobs.
+            jobs.put(None)
+            self._jobs = SimpleQueue()
+            self._thread = None
+            with suppress(RuntimeError):
+                thread.join()
+            raise
+
     def submit(
         self,
         conn: sqlite3.Connection,
         sql: _WriterSQL,
         settle: _Settle | None = None,
     ) -> _WriteJob:
-        if self._pid != os.getpid():
-            raise RuntimeError("SQLite writer belongs to another process")
+        self.start()
         loop = asyncio.get_running_loop() if settle is not None else None
         job = _WriteJob(loop.create_future() if loop is not None else None)
-        if self._thread is None:
-            jobs = self._jobs
-            thread = threading.Thread(
-                target=self._run, args=(jobs,), name="nio-sqlite-writer", daemon=True
-            )
-            try:
-                thread.start()
-                self._thread = thread
-            except BaseException:
-                # A native thread may still enter _run after an interrupted
-                # start. Let it exit without touching any replacement jobs.
-                jobs.put(None)
-                self._jobs = SimpleQueue()
-                self._thread = None
-                with suppress(RuntimeError):
-                    thread.join()
-                raise
         self._jobs.put((conn, sql, job, settle))
         return job
 
