@@ -899,7 +899,8 @@ class Olm:
                 logger.info(f"Marking device {user_id} of user {device_id} as deleted")
                 changed[user_id][device_id] = device
 
-        self.store.save_device_keys(changed)
+        if changed:
+            self.store.save_device_keys(changed)
         response.changed = changed
 
     def _mark_to_device_message_as_sent(self, message):

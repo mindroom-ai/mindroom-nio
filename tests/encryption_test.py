@@ -505,18 +505,24 @@ class TestClass:
         device = olm.device_store["@alice:example.org"]["JLAFKJWSCS"]
         assert device.ed25519 == "nE6W2fCblxDcOFmeEtCHNl8/l8bXcu7GKyAswA4r3mM"
 
-    def test_same_query_response_twice(self):
+    def test_same_query_response_twice(self, monkeypatch):
         olm = self.ephemeral_olm
         parsed_dict = TestClass._load_response("tests/data/keys_query.json")
         response = KeysQueryResponse.from_dict(parsed_dict)
         olm.handle_response(response)
         assert response.changed
 
-        # TODO check out why this fails under python2 if we remove the copy()
-        # call.
-        response2 = copy.copy(response)
-        olm.handle_response(response)
-        assert response2.changed
+        saves = []
+        with monkeypatch.context() as patch:
+            patch.setattr(olm.store, "save_device_keys", saves.append)
+            olm.handle_response(response)
+        assert not response.changed
+        assert not saves
+
+        deletion = KeysQueryResponse(device_keys={AliceId: {}}, failures={})
+        olm.handle_response(deletion)
+        assert deletion.changed[AliceId]["JLAFKJWSCS"].deleted
+        assert olm.store.load_device_keys()[AliceId]["JLAFKJWSCS"].deleted
 
     def _memory_olm(self, user_id, device_id):
         return Olm(user_id, device_id, SqliteMemoryStore(user_id, device_id))
