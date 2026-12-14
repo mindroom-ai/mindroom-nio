@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.12
+
+- Skip the redundant synchronous SQLite transaction and account lookup on unchanged device-key queries, while still persisting device deletions (#126).
+
 ## 1.4.11
 
 - Move `DurableStore` SQLite `COMMIT`, WAL-mode initialization, and native `conn.close()` onto a persistent per-store off-loop `_SqliteWriter` thread while preserving `PRAGMA synchronous=FULL`, `PRAGMA cache_spill=OFF`, and single-threaded Peewee/Olm/sync execution on the asyncio event loop (#123):
