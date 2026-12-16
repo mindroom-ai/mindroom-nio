@@ -12,7 +12,7 @@ from nio.durable.model import RecordKind
 from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session, response
-from .runner_test import drain_sync, homeserver
+from .runner_test import drain_sync, empty_json_response, homeserver
 from .store_test import held_commit, trace
 
 
@@ -141,6 +141,39 @@ async def test_replay_absent_local_leave_uses_captured_coverage(tmp_path):
             await reopened.close()
             await reopened.client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "continuation",
+    [{}, {"covered_leave_room": "!other:example.org"}],
+    ids=["missing", "other"],
+)
+async def test_replay_does_not_confirm_uncovered_local_leave(tmp_path, continuation):
+    from .membership_test import leave_room
+    from .sliding_test import settle
+
+    async with homeserver(None, membership=empty_json_response) as (url, _):
+        session = open_session(tmp_path)
+        session.client.homeserver = url
+        try:
+            await baseline(session)
+            assert await leave_room(session)
+            await session.ack(await session.next_batch())
+            with session._store.transaction():
+                session._store.capture(b'{"next_batch":"s2"}')
+                session._store.save_continuation(continuation)
+            await session.close()
+            await session.client.close()
+            session = open_session(tmp_path)
+            await session._prepare_pending()
+            assert await settle(session) == []
+            assert session.cursor == "s2"
+            assert not session._read_local_intent().get("observed")
+            assert session._metadata[ROOM]["nonjoined_cursor"] is None
+        finally:
+            await session.close()
+            await session.client.close()
 
 
 @pytest.mark.asyncio

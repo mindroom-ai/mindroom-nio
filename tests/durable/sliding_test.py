@@ -405,6 +405,38 @@ async def test_sliding_membership_boundary_reconciles_only_explicit_membership(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("membership", ["leave", "ban", "invite"])
+async def test_sliding_nonjoined_boundary_after_local_join_keeps_position(
+    tmp_path, membership
+):
+    from .membership_test import OPERATION
+
+    async with homeserver(None, membership=empty_json_response) as (url, _):
+        session = open_session(tmp_path, config=settings())
+        session.client.homeserver = url
+        try:
+            assert await session.change_membership(
+                operation_id=OPERATION,
+                room_id=ROOM,
+                previous_membership=None,
+                previous_epoch=0,
+                current_membership="join",
+            )
+            await session.ack(await session.next_batch())
+            generation = session._sliding.generation
+            body = {"pos": "p2", "rooms": {ROOM: {"membership": membership}}}
+            await session._accept_response(json.dumps(body).encode())
+            await settle(session)
+            assert session._read_local_intent()["observed"] is True
+            assert session._metadata[ROOM]["membership"] == membership
+            assert session._sliding.pos == "p2"
+            assert session._sliding.generation == generation
+        finally:
+            await session.close()
+            await session.client.close()
+
+
+@pytest.mark.asyncio
 async def test_sliding_rejoin_boundary_requires_new_initial_authorization_state(
     tmp_path,
 ):

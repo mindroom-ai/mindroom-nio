@@ -6,13 +6,14 @@ import json
 import pytest
 from aiohttp import web
 
+from nio import TimelineEventProvenance
 from nio.durable import DurableSyncConfig
 from nio.durable.model import OwnMembership, RecordKind
 from nio.crypto import OutboundGroupSession
 
 from .client_test import ROOM, capture_unprepared, client, open_session, response
 from .membership_test import OPERATION, leave_room
-from .recovery_test import baseline
+from .recovery_test import baseline, message
 from .runner_test import drain_sync, empty_json_response, held_polls, homeserver
 from .sliding_test import settings, settle, window
 
@@ -74,6 +75,7 @@ async def test_forgotten_room_stops_full_state_loop_and_restores_filter(tmp_path
 async def test_classic_polls_cover_absent_local_leave(
     tmp_path, sync_filter, initial, full_state
 ):
+    other = "!other:example.org"
     config = DurableSyncConfig(sync_filter=sync_filter)
     sync, next_poll, answers = held_polls("since", "full_state", "filter")
     async with homeserver(sync, membership=empty_json_response) as (url, _):
@@ -95,15 +97,40 @@ async def test_classic_polls_cover_absent_local_leave(
             await session.ack(await session.next_batch())
             runner = asyncio.create_task(session.run())
             answer = await next_poll(None if initial else "s1", full_state, None)
-            answer.set_result(web.json_response({"next_batch": "s2"}))
-            assert await drain_sync(session) == []
+            body = {"next_batch": "s2"}
+            if initial:
+                body = json.loads(response(token="s2", messages=0))
+                body["rooms"]["join"][other] = body["rooms"]["join"].pop(ROOM)
+            answer.set_result(web.json_response(body))
+            records = await drain_sync(session)
+            if initial:
+                assert session._metadata[other]["baseline"]
+                assert [(r.kind, r.room_id) for r in records] == [
+                    (RecordKind.STATE, other)
+                ]
+            else:
+                assert records == []
             assert session._read_local_intent()["observed"] is True
             restored_filter = (
                 json.dumps(sync_filter, separators=(",", ":"))
                 if isinstance(sync_filter, dict)
                 else sync_filter
             )
-            await next_poll("s2", None, restored_filter)
+            answer = await next_poll("s2", None, restored_filter)
+            if initial:
+                room = {"timeline": {"events": [message("$live")]}}
+                answer.set_result(
+                    web.json_response(
+                        {"next_batch": "s3", "rooms": {"join": {other: room}}}
+                    )
+                )
+                records = await drain_sync(session)
+                assert [
+                    (r.kind, r.room_id, r.provenance, r.source.get("event_id"))
+                    for r in records
+                ] == [
+                    (RecordKind.TIMELINE, other, TimelineEventProvenance.LIVE, "$live")
+                ]
             async with asyncio.timeout(1):
                 await session.wait_for_membership_idle()
             expected = "s2" if full_state else None

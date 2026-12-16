@@ -360,8 +360,13 @@ class Recovery:
             },
         )
         processor.consume(session.client._iter_sync(response, include_left=True))
+        # An initial poll covering a local leave bypassed the Classic filter.
         complete_state = state.get("full_state") or (
-            state["old_cursor"] is None and session.config.sync_filter is None
+            state["old_cursor"] is None
+            and (
+                session.config.sync_filter is None
+                or state.get("covered_leave_room") is not None
+            )
         )
         for room_id, _, section in self._rooms():
             metadata = session._metadata.setdefault(room_id, {})
@@ -447,8 +452,6 @@ class Recovery:
                 and metadata.get("membership") == "join"
                 and (sliding_room.initial or metadata.get("baseline", False))
             )
-            if metadata.get("membership") == "join" and not metadata["baseline"]:
-                reset_rooms.add(room_id)
             room = session.client.rooms.get(room_id)
             if room is not None:
                 processor.rooms[room_id] = room
@@ -468,6 +471,8 @@ class Recovery:
             ):
                 reset_rooms.add(room_id)
                 self._adopt_reset_room(processor, room_id)
+            if metadata.get("membership") == "join" and not metadata["baseline"]:
+                reset_rooms.add(room_id)
         self._reconcile_absent_leave(response.rooms, state)
         processor.save()
         for room_id in processor.rooms:
