@@ -197,25 +197,24 @@ class Recovery:
 
     def _reconcile_absent_leave(
         self, present: Collection[str], state: Mapping[str, Any]
-    ) -> bool:
+    ) -> None:
         full_state = state.get("full_state")
         covered_room = state.get("covered_leave_room")
         if not (full_state or covered_room):
-            return False
+            return
         room_id = self.unobserved_leave_room()
         if (
             room_id is None
             or room_id in present
             or not (full_state or covered_room == room_id)
         ):
-            return False
+            return
         # Confirm the local outcome without reporting another departure or loss.
         self._reconcile_membership_boundary(room_id, "leave")
         if full_state and isinstance(self.response, SyncResponse):
             metadata = self.session._metadata[room_id]
             metadata["nonjoined_cursor"] = self.response.next_batch
             self.session._store.save_room_metadata(room_id, encode_json(metadata))
-        return True
 
     async def prepare(
         self,

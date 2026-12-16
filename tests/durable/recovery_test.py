@@ -12,7 +12,7 @@ from nio.durable.model import RecordKind
 from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session, response
-from .runner_test import drain_sync, empty_json_response, homeserver
+from .runner_test import drain_sync, homeserver
 from .store_test import held_commit, trace
 
 
@@ -63,37 +63,84 @@ async def baseline(session):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("covered_room", [ROOM, "!other:example.org", None])
-async def test_replay_absent_local_leave_uses_captured_coverage(tmp_path, covered_room):
+async def test_replay_absent_local_leave_uses_captured_coverage(tmp_path):
     from .membership_test import leave_room
     from .sliding_test import settle
 
-    async with homeserver(None, membership=empty_json_response) as (url, _):
+    other = "!other:example.org"
+    page_started = asyncio.Event()
+    release_page = asyncio.Event()
+
+    async def sync(request):
+        assert request.query["since"] == "s1"
+        assert "full_state" not in request.query and "filter" not in request.query
+        body = json.loads(limited())
+        body["rooms"]["join"][other] = body["rooms"]["join"].pop(ROOM)
+        return web.json_response(body)
+
+    async def membership(request):
+        if request.path.endswith(f"/rooms/{ROOM}/leave"):
+            return web.json_response({})
+        assert request.path.endswith(f"/rooms/{other}/messages")
+        assert request.query["from"] == "s1"
+        page_started.set()
+        await release_page.wait()
+        return web.json_response(
+            {"start": "s1", "end": "tail", "chunk": [message("$recovered")]}
+        )
+
+    async with homeserver(sync, membership=membership) as (url, requests):
         session = open_session(tmp_path)
         session.client.homeserver = url
+        runner = None
         try:
-            await baseline(session)
+            initial = json.loads(response(messages=0))
+            initial["rooms"]["join"][other] = {
+                "state": {"events": [member("$other-join", "join")]}
+            }
+            await session._accept_response(json.dumps(initial).encode())
+            await settle(session)
             assert await leave_room(session)
-            await session.ack(await session.next_batch())
-            with session._store.transaction():
-                session._store.capture(b'{"next_batch":"s2"}')
-                session._store.save_continuation(
-                    {"covered_leave_room": covered_room} if covered_room else {}
-                )
-            await session.close()
-            await session.client.close()
-            session = open_session(
-                tmp_path, config=DurableSyncConfig(sync_filter="new-filter")
-            )
-            await session._prepare_pending()
-            assert await settle(session) == []
-            assert bool(session._read_local_intent().get("observed")) == (
-                covered_room == ROOM
-            )
-            assert session._metadata[ROOM]["nonjoined_cursor"] is None
+            batch = await session.next_batch()
+            assert [r.kind for r in batch.records] == [RecordKind.ROOM_LIFECYCLE]
+            await session.ack(batch)
+            runner = asyncio.create_task(session.run())
+            await asyncio.wait_for(page_started.wait(), 5)
+            continuation = session._store.continuation
+            assert continuation["phase"] == "recover"
+            assert continuation["covered_leave_room"] == ROOM
+            assert continuation["full_state"] is False
+            assert not session._read_local_intent().get("observed")
         finally:
             await session.close()
             await session.client.close()
+            release_page.set()
+            if runner is not None:
+                await asyncio.gather(runner, return_exceptions=True)
+
+        reopened = open_session(
+            tmp_path, config=DurableSyncConfig(sync_filter="new-filter")
+        )
+        reopened.client.homeserver = url
+        reopened._quiescing = True
+        runner = asyncio.create_task(reopened.run())
+        try:
+            assert reopened._store.continuation == continuation
+            records = await drain_sync(reopened)
+            await runner
+            assert [(r.kind, r.room_id, r.source.get("event_id")) for r in records] == [
+                (RecordKind.TIMELINE, other, "$recovered"),
+                (RecordKind.TIMELINE, other, "$tail"),
+            ]
+            assert len([path for path, _ in requests if path.endswith("/sync")]) == 1
+            assert reopened._read_local_intent()["observed"] is True
+            async with asyncio.timeout(1):
+                await reopened.wait_for_membership_idle()
+            assert reopened._metadata[ROOM]["nonjoined_cursor"] is None
+        finally:
+            await reopened.close()
+            await reopened.client.close()
+            await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio

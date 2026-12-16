@@ -78,7 +78,7 @@ class SlidingSource:
             config.room_subscriptions
         )
         if (intent := self.session._unobserved_local_intent()) is not None:
-            subscriptions.setdefault(intent["room_id"], {})
+            subscriptions.setdefault(intent["room_id"], {"timeline_limit": 0})
         for room in (*lists.values(), *subscriptions.values()):
             state = room.setdefault("required_state", [])
             for selector in (

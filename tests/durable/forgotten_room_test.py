@@ -98,6 +98,12 @@ async def test_classic_polls_cover_absent_local_leave(
             answer.set_result(web.json_response({"next_batch": "s2"}))
             assert await drain_sync(session) == []
             assert session._read_local_intent()["observed"] is True
+            restored_filter = (
+                json.dumps(sync_filter, separators=(",", ":"))
+                if isinstance(sync_filter, dict)
+                else sync_filter
+            )
+            await next_poll("s2", None, restored_filter)
             async with asyncio.timeout(1):
                 await session.wait_for_membership_idle()
             expected = "s2" if full_state else None

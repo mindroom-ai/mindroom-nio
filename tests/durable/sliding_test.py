@@ -231,14 +231,20 @@ async def test_linked_live_profile_updates_preserve_limited_window_recovery(tmp_
 async def test_sliding_polls_cover_pending_local_membership(tmp_path, scenario):
     from .membership_test import OPERATION, leave_room
 
-    requests = []
+    requests = asyncio.Queue()
     stop = asyncio.Event()
-    original_subscriptions = {ROOM: {}} if scenario == "unsubscribe" else {}
+    original_subscriptions = (
+        {ROOM: {"timeline_limit": 20}} if scenario == "unsubscribe" else {}
+    )
     config = settings(room_subscriptions=original_subscriptions)
 
     async def sync(request):
-        requests.append((dict(request.query), await request.json()))
-        if len(requests) > 1:
+        body = await request.json()
+        requests.put_nowait((dict(request.query), body))
+        for subscription in body["room_subscriptions"].values():
+            if not {"timeline_limit", "required_state"} <= subscription.keys():
+                return web.json_response({"errcode": "M_BAD_JSON"}, status=400)
+        if request.query.get("pos") == "p2":
             await stop.wait()
         return web.json_response({"pos": "p2", "rooms": {}})
 
@@ -277,24 +283,28 @@ async def test_sliding_polls_cover_pending_local_membership(tmp_path, scenario):
             assert not session._read_local_intent().get("observed")
 
             runner = asyncio.create_task(session.run())
-            assert await drain_sync(session) == []
-            query, request = requests[0]
+            query, request = await asyncio.wait_for(requests.get(), 5)
             assert query.get("pos") == ("p1" if scenario == "incremental" else None)
-            assert request["room_subscriptions"][ROOM]["required_state"] == [
+            subscription = request["room_subscriptions"][ROOM]
+            assert subscription["timeline_limit"] == 0
+            assert subscription["required_state"] == [
                 ["m.room.member", "$ME"],
                 ["m.room.create", ""],
                 ["m.room.power_levels", ""],
                 ["m.room.encryption", ""],
             ]
+            assert await drain_sync(session) == []
             assert session._sliding.config.room_subscriptions == {}
             assert config.sliding.room_subscriptions == (
-                {ROOM: {}} if scenario == "unsubscribe" else {}
+                {ROOM: {"timeline_limit": 20}} if scenario == "unsubscribe" else {}
             )
             if scenario == "join":
                 assert session._metadata[ROOM]["membership"] == "join"
                 assert not session._read_local_intent().get("observed")
             else:
                 assert session._read_local_intent()["observed"] is True
+                _, next_request = await asyncio.wait_for(requests.get(), 5)
+                assert ROOM not in next_request["room_subscriptions"]
                 async with asyncio.timeout(1):
                     await session.wait_for_membership_idle()
                 assert ROOM not in session._sliding.baselines
