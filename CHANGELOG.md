@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.4.13
+
+- Reconcile unobserved local joins and leaves omitted by Sliding Sync and local leaves omitted by filtered Classic Sync. Clear stale `sliding_room` checkpoints and unblock `wait_for_membership_idle()` (#128).
+
 ## 1.4.12
 
 - Skip the redundant synchronous SQLite transaction and account lookup on unchanged device-key queries, while still persisting device deletions (#126).
