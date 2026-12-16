@@ -475,7 +475,7 @@ forgotten a room before its departure reached this stream. Emit a loss for the
 missing interval and a section-only departure through the existing membership
 processor, committing the ended tenure with the new cursor. The captured
 full-state request flag supplies the proof; incremental responses, Sliding
-windows, and current filter settings cannot prove a room's absence.
+windows, and current filter settings cannot prove an unsolicited departure.
 
 When a Sliding tail leaves a joined room without an authorization baseline,
 the source drops that room's checkpoint and resets its connection position in
@@ -521,12 +521,24 @@ successful local HTTP operation; the runner discards pre-operation polls.
 Partial state must not establish a fresh authorization baseline for a rejoined
 room. Later responses retain normal ordered transitions.
 
-Sliding can provide the final membership in its top-level field, returned own
-member state, or stripped invitation state. Absence of all fresh evidence does
-not confirm an operation. Reconciliation into join clears the old room/member
-projection and room checkpoint and requests a fresh initial window; that window
-establishes a future authorization baseline instead of recovering from discarded
-state. Reconciliation into invite retains only the invited-room projection.
+Sliding requests temporarily subscribe to the room of an unobserved local
+join or leave, independent of list ranges and caller subscriptions. Sliding
+can report final membership in its top-level field, own member state, stripped
+invitation state, or live timeline. Classic temporarily omits any custom sync
+filter for an unobserved local leave without forcing full state.
+
+If the request covered an unobserved local leave and its response omits the
+room, the tail confirms the leave without another lifecycle or loss record.
+Classic records a `nonjoined_cursor` from absence only when a full-state
+response proves it. Request coverage is captured with the input so replay uses
+the same evidence.
+A present room without membership evidence does not qualify, nor does an
+absent Sliding join. A nonjoined Sliding boundary clears the room checkpoint
+without resetting the connection position. Reconciliation into join clears the
+old room/member projection and room checkpoint and requests a fresh initial
+window. That window establishes a future authorization baseline instead of
+recovering from discarded state. Reconciliation into invite retains only the
+invited-room projection.
 
 Room replacement is one lifecycle operation, not an assignment of an empty
 `MatrixRoom`. The durable session preserves known encryption while clearing the

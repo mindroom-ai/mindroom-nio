@@ -6,14 +6,15 @@ import json
 import pytest
 from aiohttp import web
 
+from nio import TimelineEventProvenance
 from nio.durable import DurableSyncConfig
 from nio.durable.model import OwnMembership, RecordKind
 from nio.crypto import OutboundGroupSession
 
 from .client_test import ROOM, capture_unprepared, client, open_session, response
-from .membership_test import OPERATION
-from .recovery_test import baseline
-from .runner_test import drain_sync, homeserver
+from .membership_test import OPERATION, leave_room
+from .recovery_test import baseline, member, message
+from .runner_test import drain_sync, empty_json_response, held_polls, homeserver
 from .sliding_test import settings, settle, window
 
 
@@ -60,6 +61,100 @@ async def test_forgotten_room_stops_full_state_loop_and_restores_filter(tmp_path
             await session.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sync_filter", "initial", "full_state"),
+    [
+        ({"room": {"include_leave": False, "rooms": []}}, False, None),
+        ("saved-filter", False, "true"),
+        ("saved-filter", True, None),
+        (None, False, None),
+    ],
+)
+async def test_classic_polls_cover_absent_local_leave(
+    tmp_path, sync_filter, initial, full_state
+):
+    other = "!other:example.org"
+    other_info = {"state": {"events": [member("$other-join", "join")]}}
+    config = DurableSyncConfig(sync_filter=sync_filter)
+    sync, next_poll, answers = held_polls("since", "full_state", "filter")
+    async with homeserver(sync, membership=empty_json_response) as (url, _):
+        session = open_session(tmp_path, config=config)
+        session.client.homeserver = url
+        runner = None
+        try:
+            if initial:
+                assert await session.change_membership(
+                    operation_id=OPERATION,
+                    room_id=ROOM,
+                    previous_membership=None,
+                    previous_epoch=0,
+                    current_membership="leave",
+                )
+            else:
+                if full_state:
+                    # A filtered initial sync leaves the other room without a baseline.
+                    body = json.loads(response(messages=0))
+                    body["rooms"]["join"][other] = other_info
+                    await session._accept_response(json.dumps(body).encode())
+                    await settle(session)
+                    assert not session._metadata[other]["baseline"]
+                else:
+                    await baseline(session)
+                assert await leave_room(session)
+            await session.ack(await session.next_batch())
+            runner = asyncio.create_task(session.run())
+            answer = await next_poll(None if initial else "s1", full_state, None)
+            body = {"next_batch": "s2"}
+            if initial or full_state:
+                body["rooms"] = {"join": {other: other_info}}
+            answer.set_result(web.json_response(body))
+            records = await drain_sync(session)
+            if initial or full_state:
+                assert session._metadata[other]["baseline"]
+                kinds = ([RecordKind.LOSS] if full_state else []) + [RecordKind.STATE]
+                assert [(r.kind, r.room_id) for r in records] == [
+                    (kind, other) for kind in kinds
+                ]
+            else:
+                assert records == []
+            assert session._read_local_intent()["observed"] is True
+            restored_filter = (
+                json.dumps(sync_filter, separators=(",", ":"))
+                if isinstance(sync_filter, dict)
+                else sync_filter
+            )
+            answer = await next_poll("s2", None, restored_filter)
+            if initial:
+                room = {"timeline": {"events": [message("$live")]}}
+                answer.set_result(
+                    web.json_response(
+                        {"next_batch": "s3", "rooms": {"join": {other: room}}}
+                    )
+                )
+                records = await drain_sync(session)
+                assert [
+                    (r.kind, r.room_id, r.provenance, r.source.get("event_id"))
+                    for r in records
+                ] == [
+                    (RecordKind.TIMELINE, other, TimelineEventProvenance.LIVE, "$live")
+                ]
+            async with asyncio.timeout(1):
+                await session.wait_for_membership_idle()
+            expected = "s2" if full_state else None
+            assert session._metadata[ROOM]["nonjoined_cursor"] == expected
+            persisted = session._store.load_room_metadata()[ROOM]
+            assert json.loads(persisted)["nonjoined_cursor"] == expected
+        finally:
+            await session.close()
+            await session.client.close()
+            if runner is not None:
+                await asyncio.gather(runner, return_exceptions=True)
+            for answer in answers:
+                if not answer.done():
+                    answer.set_result(web.json_response({"next_batch": "s3"}))
 
 
 @pytest.mark.asyncio

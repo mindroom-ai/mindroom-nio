@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from ..api import Api
-from ..client.sliding_sync import timeline_provenance
+from ..client.sliding_sync import live_event_count, timeline_provenance
 from ..event_provenance import TimelineEventProvenance
 from ..events import AccountDataEvent, InviteMemberEvent, MegolmEvent, RoomMemberEvent
 from ..exceptions import LocalProtocolError
@@ -77,6 +77,8 @@ class SlidingSource:
         lists, subscriptions = deepcopy(config.lists), deepcopy(
             config.room_subscriptions
         )
+        if (intent := self.session._unobserved_local_intent()) is not None:
+            subscriptions.setdefault(intent["room_id"], {"timeline_limit": 0})
         for room in (*lists.values(), *subscriptions.values()):
             state = room.setdefault("required_state", [])
             for selector in (
@@ -104,13 +106,16 @@ class SlidingSource:
             extensions=extensions,
         )
 
-    def forget_room(self, room_id: str) -> None:
-        """Invalidate a replaced projection before requesting its fresh state."""
+    def clear_room(self, room_id: str) -> None:
         self.baselines.pop(room_id, None)
         self.session._store.database.execute_sql(
             "DELETE FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
             (room_id,),
         )
+
+    def forget_room(self, room_id: str) -> None:
+        """Invalidate a replaced projection before requesting its fresh state."""
+        self.clear_room(room_id)
         self.pos = None
         self.generation += 1
 
@@ -120,16 +125,7 @@ class SlidingSource:
         """Return current proof and whether it continues the held joined tenure."""
         held = self.baselines.get(room_id, {})
         known = set(held.get("event_ids", []))
-        live_count = room.num_live
-        if live_count is None:
-            live_count = (
-                0 if room.initial or room.expanded_timeline else len(room.timeline)
-            )
-        live = (
-            room.timeline[-min(max(live_count, 0), len(room.timeline)) :]
-            if live_count > 0
-            else []
-        )
+        live = room.timeline[len(room.timeline) - live_event_count(room) :]
         own = [
             event
             for event in (*room.required_state, *live)
@@ -189,9 +185,11 @@ class SlidingSource:
         """Return explicit current own membership from a room response."""
         if room.membership in ("join", "leave", "invite", "ban"):
             return room.membership
-        for event in reversed((*room.required_state, *room.stripped_state)):
+        live = room.timeline[len(room.timeline) - live_event_count(room) :]
+        for event in reversed((*room.required_state, *room.stripped_state, *live)):
             if (
                 isinstance(event, (RoomMemberEvent, InviteMemberEvent))
+                and not (isinstance(event, RoomMemberEvent) and event.decrypted)
                 and event.state_key == self.session.client.user_id
                 and event.membership in ("join", "leave", "invite", "ban")
             ):
@@ -310,11 +308,7 @@ class SlidingSource:
                     (room_id, encode_json(value)),
                 )
             else:
-                self.baselines.pop(room_id, None)
-                database.execute_sql(
-                    "DELETE FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
-                    (room_id,),
-                )
+                self.clear_room(room_id)
         if response.to_device_next_batch is not None:
             self.device_cursor = response.to_device_next_batch
             database.execute_sql(
