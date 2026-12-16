@@ -239,6 +239,7 @@ class DurableSync:
         *,
         full_state: bool = False,
         newly_joined_room: str | None = None,
+        covered_leave_room: str | None = None,
     ) -> TransientSections:
         # A local join/leave must not overtake input being decoded for capture.
         # Only parsing runs in the worker; projection and SQLite stay on the loop.
@@ -259,6 +260,7 @@ class DurableSync:
                     {
                         "full_state": full_state,
                         "newly_joined_room": newly_joined_room,
+                        "covered_leave_room": covered_leave_room,
                         "transport": "sliding" if self._sliding else "classic",
                     },
                 ),
@@ -271,9 +273,13 @@ class DurableSync:
         *,
         full_state: bool = False,
         newly_joined_room: str | None = None,
+        covered_leave_room: str | None = None,
     ) -> None:
         transients = await self._capture_response(
-            body, full_state=full_state, newly_joined_room=newly_joined_room
+            body,
+            full_state=full_state,
+            newly_joined_room=newly_joined_room,
+            covered_leave_room=covered_leave_room,
         )
         # Sync the capture before the room state it hands to callbacks.
         await self._make_durable()
@@ -532,7 +538,7 @@ class DurableSync:
                             pass
                     continue
                 await self._source_ready.wait()
-                if self._store.has_batches():
+                if not self._source_ready.is_set() or self._store.has_batches():
                     continue
                 if self._quiescing or self._closing:
                     return
@@ -546,6 +552,9 @@ class DurableSync:
                     and newly_joined_room is None
                     and self._recovery.needs_full_state()
                 )
+                # No await before request construction: Sliding subscribes using
+                # this same intent, and Classic bypasses any custom filter.
+                covered_leave = self._recovery.unobserved_leave_room()
                 request_body = None
                 timeout = self.config.sync_timeout_ms if accepted else 0
                 if self._sliding is not None:
@@ -557,7 +566,7 @@ class DurableSync:
                         timeout,
                         (
                             None
-                            if full_state or newly_joined_room
+                            if full_state or newly_joined_room or covered_leave
                             else (
                                 {
                                     "room": {"rooms": []},
@@ -607,7 +616,10 @@ class DurableSync:
                 finally:
                     self._poll = None
                 await self._accept_response(
-                    body, full_state=full_state, newly_joined_room=newly_joined_room
+                    body,
+                    full_state=full_state,
+                    newly_joined_room=newly_joined_room,
+                    covered_leave_room=covered_leave,
                 )
                 accepted = True
         finally:
@@ -641,12 +653,14 @@ class DurableSync:
     def _read_local_intent(self) -> dict[str, Any] | None:
         return self._store.read_local_intent()
 
-    def _unobserved_local_intent(self, room_id: str) -> dict[str, Any] | None:
+    def _unobserved_local_intent(
+        self, room_id: str | None = None
+    ) -> dict[str, Any] | None:
         intent = self._read_local_intent()
         if (
             intent is not None
             and "sequence" in intent
-            and intent["room_id"] == room_id
+            and (room_id is None or intent["room_id"] == room_id)
             and not intent.get("observed")
         ):
             return intent
@@ -760,6 +774,10 @@ class DurableSync:
         await self.wait_for_membership_idle()
         async with self._local_lock:
             try:
+                self._source_ready.clear()
+                if self._poll is not None:
+                    self._poll.cancel()
+                    self._poll = None
                 await self._make_durable()
                 if not self._local_position_matches(intent):
                     return False
@@ -770,11 +788,6 @@ class DurableSync:
                             "another local membership command is pending"
                         )
                     self._store.save_local_intent(intent, create=True)
-                    # Freeze polling before awaiting this commit, not after it.
-                    self._source_ready.clear()
-                    if self._poll is not None:
-                        self._poll.cancel()
-                        self._poll = None
                 while self._store.has_input():
                     self._changed.clear()
                     await self._changed.wait()

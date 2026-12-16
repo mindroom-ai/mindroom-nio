@@ -16,7 +16,7 @@ from nio.exceptions import LocalProtocolError
 
 from .client_test import ROOM, USER, client, open_session
 from .recovery_test import member, message
-from .runner_test import drain_sync, held_polls, homeserver
+from .runner_test import drain_sync, empty_json_response, held_polls, homeserver
 
 
 def settings(**kwargs):
@@ -227,12 +227,100 @@ async def test_linked_live_profile_updates_preserve_limited_window_recovery(tmp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["unsubscribe", "restart", "incremental", "join"])
+async def test_sliding_polls_cover_pending_local_membership(tmp_path, scenario):
+    from .membership_test import OPERATION, leave_room
+
+    requests = []
+    stop = asyncio.Event()
+    original_subscriptions = {ROOM: {}} if scenario == "unsubscribe" else {}
+    config = settings(room_subscriptions=original_subscriptions)
+
+    async def sync(request):
+        requests.append((dict(request.query), await request.json()))
+        if len(requests) > 1:
+            await stop.wait()
+        return web.json_response({"pos": "p2", "rooms": {}})
+
+    async with homeserver(sync, membership=empty_json_response) as (url, _):
+        session = open_session(tmp_path, config=config)
+        session.client.homeserver = url
+        runner = None
+        try:
+            if scenario == "join":
+                assert await session.change_membership(
+                    operation_id=OPERATION,
+                    room_id=ROOM,
+                    previous_membership=None,
+                    previous_epoch=0,
+                    current_membership="join",
+                )
+            else:
+                await session._accept_response(window())
+                await settle(session)
+                assert await leave_room(session)
+            batch = await session.next_batch()
+            assert [record.kind for record in batch.records] == [
+                RecordKind.ROOM_LIFECYCLE
+            ]
+            await session.ack(batch)
+
+            if scenario == "unsubscribe":
+                await session.update_sliding_subscriptions({})
+            if scenario == "restart":
+                await session.close()
+                await session.client.close()
+                session = open_session(tmp_path, config=config)
+                session.client.homeserver = url
+            if scenario != "join":
+                assert ROOM in session._sliding.baselines
+            assert not session._read_local_intent().get("observed")
+
+            runner = asyncio.create_task(session.run())
+            assert await drain_sync(session) == []
+            query, request = requests[0]
+            assert query.get("pos") == ("p1" if scenario == "incremental" else None)
+            assert request["room_subscriptions"][ROOM]["required_state"] == [
+                ["m.room.member", "$ME"],
+                ["m.room.create", ""],
+                ["m.room.power_levels", ""],
+                ["m.room.encryption", ""],
+            ]
+            assert session._sliding.config.room_subscriptions == {}
+            assert config.sliding.room_subscriptions == (
+                {ROOM: {}} if scenario == "unsubscribe" else {}
+            )
+            if scenario == "join":
+                assert session._metadata[ROOM]["membership"] == "join"
+                assert not session._read_local_intent().get("observed")
+            else:
+                assert session._read_local_intent()["observed"] is True
+                async with asyncio.timeout(1):
+                    await session.wait_for_membership_idle()
+                assert ROOM not in session._sliding.baselines
+                assert not session._store.database.execute_sql(
+                    "SELECT 1 FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
+                    (ROOM,),
+                ).fetchone()
+            assert session._sliding.pos == "p2"
+        finally:
+            stop.set()
+            await session.close()
+            await session.client.close()
+            if runner is not None:
+                await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("evidence", "observed", "current"),
     [
         ("top-invite", True, "invite"),
+        ("top-ban", True, "ban"),
         ("own-join", True, "join"),
         ("stripped-invite", True, "invite"),
+        ("live-leave", True, "leave"),
+        ("historical-leave", False, "leave"),
         ("none", False, "leave"),
     ],
 )
@@ -244,10 +332,12 @@ async def test_sliding_membership_boundary_reconciles_only_explicit_membership(
     async def membership_request(request):
         return web.json_response({})
 
-    async with homeserver(None, membership=membership_request) as (url, _):
+    sync, next_poll, answers = held_polls("pos")
+    async with homeserver(sync, membership=membership_request) as (url, _):
         nio_client = client()
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client, settings())
+        runner = None
         try:
             await session._accept_response(window("$old"))
             await settle(session)
@@ -264,18 +354,44 @@ async def test_sliding_membership_boundary_reconciles_only_explicit_membership(
             room.pop("membership")
             if evidence == "top-invite":
                 room["membership"] = "invite"
+            elif evidence == "top-ban":
+                room["membership"] = "ban"
             elif evidence == "own-join":
                 room["required_state"] = [member("$current-join", "join")]
             elif evidence == "stripped-invite":
                 room["stripped_state"] = [member("$current-invite", "invite")]
-            raw["rooms"][ROOM]["timeline"] = []
-            await session._accept_response(json.dumps(raw).encode())
-            await settle(session)
+            elif evidence in ("live-leave", "historical-leave"):
+                room["timeline"] = [member("$current-leave", "leave")]
+                room["num_live"] = int(evidence == "live-leave")
+            generation = session._sliding.generation
+            runner = asyncio.create_task(session.run())
+            answer = await next_poll("p1")
+            answer.set_result(web.json_response(raw))
+            records = await drain_sync(session)
             assert bool(session._read_local_intent().get("observed")) is observed
             assert session._metadata[ROOM]["membership"] == current
+            if current != "join":
+                assert session._sliding.pos == "p2"
+                assert session._sliding.generation == generation
+            if observed and current in ("leave", "ban", "invite"):
+                assert ROOM not in session._sliding.baselines
+                assert not session._store.database.execute_sql(
+                    "SELECT 1 FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
+                    (ROOM,),
+                ).fetchone()
+            if current == "leave":
+                assert not any(
+                    r.kind in (RecordKind.LOSS, RecordKind.ROOM_LIFECYCLE)
+                    for r in records
+                )
         finally:
             await session.close()
             await nio_client.close()
+            if runner is not None:
+                await asyncio.gather(runner, return_exceptions=True)
+            for answer in answers:
+                if not answer.done():
+                    answer.set_result(web.json_response({"pos": "p3"}))
 
 
 @pytest.mark.asyncio
@@ -917,10 +1033,11 @@ async def test_decrypted_own_membership_never_proves_or_breaks_tenure(tmp_path):
             expanded_timeline=False,
             timeline=[forged],
             required_state=[joined],
-            membership="join",
+            membership=None,
             stripped_state=[],
         )
 
         assert session._sliding.membership(ROOM, room) == ("$join", True)
+        assert session._sliding.boundary_membership(room) == "join"
     finally:
         await session.close()

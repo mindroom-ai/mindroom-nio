@@ -62,6 +62,7 @@ async def test_local_leave_retries_after_restart_and_emits_ordered_tenure_change
             operation.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await operation
+            assert session._source_ready.is_set()
         finally:
             await session.close()
             await nio_client.close()
@@ -609,6 +610,50 @@ async def test_local_command_discards_completed_poll_before_acceptance(
 
 
 @pytest.mark.asyncio
+async def test_local_command_disowns_poll_before_waiting_for_durability(
+    tmp_path, monkeypatch
+):
+    session = open_session(tmp_path)
+    await baseline(session)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def request(_method, path, *_args, **_kwargs):
+        if "/sync" in path:
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        assert path.partition("?")[0].endswith("/leave")
+        assert not session._source_ready.is_set()
+        assert cancelled.is_set()
+        return b"{}"
+
+    command = asyncio.current_task()
+    make_durable = session._make_durable
+
+    async def check_durability_gate():
+        if asyncio.current_task() is command and session._local_lock.locked():
+            assert not session._source_ready.is_set()
+            assert session._poll is None
+            await asyncio.wait_for(cancelled.wait(), 1)
+        await make_durable()
+
+    monkeypatch.setattr(session._transport, "request", request)
+    monkeypatch.setattr(session, "_make_durable", check_durability_gate)
+    session._maintain_crypto = lambda: asyncio.sleep(0)
+    runner = asyncio.create_task(session.run())
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert await leave_room(session)
+        assert session._source_ready.is_set()
+    finally:
+        await session.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_change_membership_raises_http_error_and_clears_local_intent(tmp_path):
     other_room = "!other:example.org"
     stop = asyncio.Event()
@@ -647,6 +692,7 @@ async def test_change_membership_raises_http_error_and_clears_local_intent(tmp_p
             assert failure.value.errcode == "M_FORBIDDEN"
             assert "status=403 errcode=M_FORBIDDEN" in str(failure.value)
             assert session._read_local_intent() is None
+            assert session._source_ready.is_set()
 
             applied = await session.change_membership(
                 operation_id=UUID("11111111-1111-1111-1111-111111111111"),

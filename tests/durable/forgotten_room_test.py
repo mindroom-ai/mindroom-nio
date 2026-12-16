@@ -11,9 +11,9 @@ from nio.durable.model import OwnMembership, RecordKind
 from nio.crypto import OutboundGroupSession
 
 from .client_test import ROOM, capture_unprepared, client, open_session, response
-from .membership_test import OPERATION
+from .membership_test import OPERATION, leave_room
 from .recovery_test import baseline
-from .runner_test import drain_sync, homeserver
+from .runner_test import drain_sync, empty_json_response, held_polls, homeserver
 from .sliding_test import settings, settle, window
 
 
@@ -60,6 +60,58 @@ async def test_forgotten_room_stops_full_state_loop_and_restores_filter(tmp_path
             await session.close()
             await nio_client.close()
             await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sync_filter", "initial", "full_state"),
+    [
+        ({"room": {"include_leave": False, "rooms": []}}, False, "true"),
+        ("saved-filter", True, None),
+        (None, False, None),
+    ],
+)
+async def test_classic_polls_cover_absent_local_leave(
+    tmp_path, sync_filter, initial, full_state
+):
+    config = DurableSyncConfig(sync_filter=sync_filter)
+    sync, next_poll, answers = held_polls("since", "full_state", "filter")
+    async with homeserver(sync, membership=empty_json_response) as (url, _):
+        session = open_session(tmp_path, config=config)
+        session.client.homeserver = url
+        runner = None
+        try:
+            if initial:
+                assert await session.change_membership(
+                    operation_id=OPERATION,
+                    room_id=ROOM,
+                    previous_membership=None,
+                    previous_epoch=0,
+                    current_membership="leave",
+                )
+            else:
+                await baseline(session)
+                assert await leave_room(session)
+            await session.ack(await session.next_batch())
+            runner = asyncio.create_task(session.run())
+            answer = await next_poll(None if initial else "s1", full_state, None)
+            answer.set_result(web.json_response({"next_batch": "s2"}))
+            assert await drain_sync(session) == []
+            assert session._read_local_intent()["observed"] is True
+            async with asyncio.timeout(1):
+                await session.wait_for_membership_idle()
+            expected = "s2" if full_state else None
+            assert session._metadata[ROOM]["nonjoined_cursor"] == expected
+            persisted = session._store.load_room_metadata()[ROOM]
+            assert json.loads(persisted)["nonjoined_cursor"] == expected
+        finally:
+            await session.close()
+            await session.client.close()
+            if runner is not None:
+                await asyncio.gather(runner, return_exceptions=True)
+            for answer in answers:
+                if not answer.done():
+                    answer.set_result(web.json_response({"next_batch": "s3"}))
 
 
 @pytest.mark.asyncio

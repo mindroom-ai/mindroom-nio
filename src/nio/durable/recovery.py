@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from ..api import Api, MessageDirection
@@ -36,12 +37,22 @@ class Recovery:
         self.resets: set[str] = set()
         self._complete_state_seen = False
 
+    def unobserved_leave_room(self) -> str | None:
+        intent = self.session._unobserved_local_intent()
+        if intent is not None and intent.get("current_membership") == "leave":
+            return intent["room_id"]
+        return None
+
     def needs_full_state(self, *, excluding: str | None = None) -> bool:
         session = self.session
         if session.config.to_device_only:
             return False
         return bool(session.cursor) and (
             (not session._metadata and not self._complete_state_seen)
+            or (
+                session.config.sync_filter is not None
+                and self.unobserved_leave_room() is not None
+            )
             or any(
                 room_id != excluding
                 and value.get("membership") == "join"
@@ -52,12 +63,10 @@ class Recovery:
 
     def newly_joined_room(self) -> str | None:
         session = self.session
-        intent = session._read_local_intent()
+        intent = session._unobserved_local_intent()
         if (
             not session.cursor
             or intent is None
-            or "sequence" not in intent
-            or intent.get("observed")
             or intent["current_membership"] != "join"
             or intent.get("join_baseline_cursor") != session.cursor
             or session._metadata.get(intent["room_id"], {}).get("nonjoined_cursor")
@@ -165,6 +174,8 @@ class Recovery:
             session.client.rooms.pop(room_id, None)
             if membership != "invite":
                 session.client.invited_rooms.pop(room_id, None)
+            if session._sliding is not None:
+                session._sliding.clear_room(room_id)
         reset = membership == "join" and intent["current_membership"] != "join"
         if change is not None:
             session._metadata[room_id]["baseline"] = False
@@ -183,6 +194,28 @@ class Recovery:
                 )
             )
         return reset
+
+    def _reconcile_absent_leave(
+        self, present: Collection[str], state: Mapping[str, Any]
+    ) -> bool:
+        full_state = state.get("full_state")
+        covered_room = state.get("covered_leave_room")
+        if not (full_state or covered_room):
+            return False
+        room_id = self.unobserved_leave_room()
+        if (
+            room_id is None
+            or room_id in present
+            or not (full_state or covered_room == room_id)
+        ):
+            return False
+        # Confirm the local outcome without reporting another departure or loss.
+        self._reconcile_membership_boundary(room_id, "leave")
+        if full_state and isinstance(self.response, SyncResponse):
+            metadata = self.session._metadata[room_id]
+            metadata["nonjoined_cursor"] = self.response.next_batch
+            self.session._store.save_room_metadata(room_id, encode_json(metadata))
+        return True
 
     async def prepare(
         self,
@@ -345,19 +378,16 @@ class Recovery:
             if section == "leave" and metadata.get("membership") in ("leave", "ban"):
                 metadata["nonjoined_cursor"] = response.next_batch
         for room_id in response.rooms.invite:
+            memberships[room_id] = "invite"
             self._reconcile_membership_boundary(room_id, "invite")
             session._metadata[room_id]["nonjoined_cursor"] = response.next_batch
+        self._reconcile_absent_leave(memberships, state)
         if state.get("full_state"):
             # Another client can leave and forget a room before we sync its
             # departure. Full-state requests are unfiltered; use their captured
             # flag, not configuration that may have changed since capture.
-            present = (
-                response.rooms.join.keys()
-                | response.rooms.leave.keys()
-                | response.rooms.invite.keys()
-            )
             for room_id, metadata in session._metadata.items():
-                if metadata.get("membership") != "join" or room_id in present:
+                if metadata.get("membership") != "join" or room_id in memberships:
                     continue
                 self._loss(room_id, state, "joined room absent from complete sync")
                 processor.consume(
@@ -439,6 +469,7 @@ class Recovery:
             ):
                 reset_rooms.add(room_id)
                 self._adopt_reset_room(processor, room_id)
+        self._reconcile_absent_leave(response.rooms, state)
         processor.save()
         for room_id in processor.rooms:
             if session._metadata[room_id].get("membership") in ("leave", "ban"):
