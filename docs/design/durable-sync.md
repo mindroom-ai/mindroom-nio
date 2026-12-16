@@ -524,13 +524,14 @@ room. Later responses retain normal ordered transitions.
 Sliding requests temporarily subscribe to the room of an unobserved local
 join or leave, independent of list ranges and caller subscriptions. Sliding
 can report final membership in its top-level field, own member state, stripped
-invitation state, or live timeline. Classic bypasses custom filters for an
-unobserved local leave, requesting full state if a cursor exists. An already
-unfiltered Classic poll does not need full state just to confirm a leave.
+invitation state, or live timeline. Classic temporarily omits any custom sync
+filter for an unobserved local leave without forcing full state.
 
 If the request covered an unobserved local leave and its response omits the
 room, the tail confirms the leave without another lifecycle or loss record.
-Request coverage is captured with the input so replay uses the same evidence.
+Classic records a `nonjoined_cursor` from absence only when a full-state
+response proves it. Request coverage is captured with the input so replay uses
+the same evidence.
 A present room without membership evidence does not qualify, nor does an
 absent Sliding join. A nonjoined Sliding boundary clears the room checkpoint
 without resetting the connection position. Reconciliation into join clears the

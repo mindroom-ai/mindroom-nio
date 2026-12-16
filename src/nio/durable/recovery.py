@@ -49,10 +49,6 @@ class Recovery:
             return False
         return bool(session.cursor) and (
             (not session._metadata and not self._complete_state_seen)
-            or (
-                session.config.sync_filter is not None
-                and self.unobserved_leave_room() is not None
-            )
             or any(
                 room_id != excluding
                 and value.get("membership") == "join"

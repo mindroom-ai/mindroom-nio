@@ -13,7 +13,7 @@ from nio.crypto import OutboundGroupSession
 
 from .client_test import ROOM, capture_unprepared, client, open_session, response
 from .membership_test import OPERATION, leave_room
-from .recovery_test import baseline, message
+from .recovery_test import baseline, member, message
 from .runner_test import drain_sync, empty_json_response, held_polls, homeserver
 from .sliding_test import settings, settle, window
 
@@ -67,7 +67,8 @@ async def test_forgotten_room_stops_full_state_loop_and_restores_filter(tmp_path
 @pytest.mark.parametrize(
     ("sync_filter", "initial", "full_state"),
     [
-        ({"room": {"include_leave": False, "rooms": []}}, False, "true"),
+        ({"room": {"include_leave": False, "rooms": []}}, False, None),
+        ("saved-filter", False, "true"),
         ("saved-filter", True, None),
         (None, False, None),
     ],
@@ -76,6 +77,7 @@ async def test_classic_polls_cover_absent_local_leave(
     tmp_path, sync_filter, initial, full_state
 ):
     other = "!other:example.org"
+    other_info = {"state": {"events": [member("$other-join", "join")]}}
     config = DurableSyncConfig(sync_filter=sync_filter)
     sync, next_poll, answers = held_polls("since", "full_state", "filter")
     async with homeserver(sync, membership=empty_json_response) as (url, _):
@@ -92,21 +94,29 @@ async def test_classic_polls_cover_absent_local_leave(
                     current_membership="leave",
                 )
             else:
-                await baseline(session)
+                if full_state:
+                    # A filtered initial sync leaves the other room without a baseline.
+                    body = json.loads(response(messages=0))
+                    body["rooms"]["join"][other] = other_info
+                    await session._accept_response(json.dumps(body).encode())
+                    await settle(session)
+                    assert not session._metadata[other]["baseline"]
+                else:
+                    await baseline(session)
                 assert await leave_room(session)
             await session.ack(await session.next_batch())
             runner = asyncio.create_task(session.run())
             answer = await next_poll(None if initial else "s1", full_state, None)
             body = {"next_batch": "s2"}
-            if initial:
-                body = json.loads(response(token="s2", messages=0))
-                body["rooms"]["join"][other] = body["rooms"]["join"].pop(ROOM)
+            if initial or full_state:
+                body["rooms"] = {"join": {other: other_info}}
             answer.set_result(web.json_response(body))
             records = await drain_sync(session)
-            if initial:
+            if initial or full_state:
                 assert session._metadata[other]["baseline"]
+                kinds = ([RecordKind.LOSS] if full_state else []) + [RecordKind.STATE]
                 assert [(r.kind, r.room_id) for r in records] == [
-                    (RecordKind.STATE, other)
+                    (kind, other) for kind in kinds
                 ]
             else:
                 assert records == []
