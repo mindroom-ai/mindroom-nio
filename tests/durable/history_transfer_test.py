@@ -577,9 +577,12 @@ async def test_quiesce_owns_history_import_until_restart(rig, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backlog", [True, False], ids=["full-queue", "tiny-limit"])
-async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, backlog):
+@pytest.mark.parametrize("outcome", ["full-queue", "tiny-limit", "close"])
+async def test_history_notice_waits_for_pending_queue_space(
+    rig, monkeypatch, caplog, outcome
+):
     server, alice, bob, _ = rig
+    backlog = outcome != "tiny-limit"
     old = await send_history(server, alice, bob)
     await bob.client.join(ROOM)
     if backlog:
@@ -589,7 +592,7 @@ async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, ba
     bound = bob._store.pending_bytes if backlog else 1
     assert bound > 0
     bob.config = replace(bob.config, max_pending_bytes=bound)
-    ready = asyncio.Event()
+    ready, runner_waiting = asyncio.Event(), asyncio.Event()
     importer = None
     original_import = bob._history.import_bundle
     original_wait = bob._changed.wait
@@ -603,6 +606,10 @@ async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, ba
     async def observe_wait():
         if asyncio.current_task() is importer:
             ready.set()
+        elif outcome == "close":
+            # Exercise close waking the importer before it wakes the sync runner.
+            await ready.wait()
+            runner_waiting.set()
         await original_wait()
 
     monkeypatch.setattr(bob._history, "import_bundle", observe_import)
@@ -613,6 +620,11 @@ async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, ba
         if backlog:
             assert bob._store.pending_bytes == bound
             assert not bob._history.pending
+            if outcome == "close":
+                await asyncio.wait_for(runner_waiting.wait(), 5)
+                await bob.close()
+                assert "Room history task failed" not in caplog.text
+                return
             await bob.ack(pending)
         await bob.ack(await history_batch(bob))
         assert not bob.poisoned

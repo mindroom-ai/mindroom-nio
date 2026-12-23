@@ -380,6 +380,8 @@ class History:
                     break
                 session._changed.clear()
                 await session._changed.wait()
+                if session.closing:
+                    return
         async with self.transaction():
             if (
                 self.bundles.get(key) is bundle
