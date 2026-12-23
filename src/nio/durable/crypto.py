@@ -267,7 +267,8 @@ class CryptoMaintenance:
         fingerprint = self._decode_fingerprint(data.get("encrypted_fingerprint"))
         if (
             not all(isinstance(value, str) for value in asdict(request).values())
-            or request.kind not in ("upload", "query", "claim", "to_device")
+            or request.kind
+            not in ("upload", "query", "claim", "to_device", "history_bundle")
             or not isinstance(json.loads(request.body), dict)
         ):
             raise LocalProtocolError("invalid stored crypto request")
@@ -406,20 +407,31 @@ class CryptoMaintenance:
         )
 
     def enqueue_to_device(
-        self, event_type: str, content: dict[str, Any], *, request_id: str | None = None
+        self,
+        event_type: str,
+        content: dict[str, Any],
+        *,
+        request_id: str | None = None,
+        history_bundle: bool = False,
     ) -> CryptoRequest:
         self.store._require_transaction()
         if self._pending():
             raise LocalProtocolError("another crypto request is pending")
         request_id = request_id or str(uuid4())
         return self._retain_request(
-            "to_device", Api.to_device("", event_type, content, request_id), request_id
+            "history_bundle" if history_bundle else "to_device",
+            Api.to_device("", event_type, content, request_id),
+            request_id,
         )
 
     def discard_unsent_to_device(self, request: CryptoRequest) -> None:
         self.store._require_transaction()
         pending = self._pending()
-        if request.kind != "to_device" or pending is None or pending[0] != request:
+        if (
+            request.kind not in ("to_device", "history_bundle")
+            or pending is None
+            or pending[0] != request
+        ):
             raise LocalProtocolError(
                 "discarded to-device request does not match pending crypto request"
             )
@@ -459,7 +471,7 @@ class CryptoMaintenance:
             raise LocalProtocolError("response does not match pending crypto request")
         if "errcode" in body:
             return ErrorResponse.from_dict(body), []
-        if request.kind == "to_device":
+        if request.kind in ("to_device", "history_bundle"):
             message = next(
                 (message for key, message in self._messages if key == pending[1]), None
             )

@@ -27,7 +27,7 @@ from ..crypto import (
 )
 from ..crypto.olm_machine import chunks
 from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
-from ..responses import KeysQueryResponse, UploadResponse
+from ..responses import ErrorResponse, KeysQueryResponse, UploadResponse
 from .model import RecordKind, SyncRecord, decode_records, encode_json
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
@@ -87,10 +87,8 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
     return keys
 
 
-def make_bundle(
-    sessions: list[InboundGroupSession], device_id: str
-) -> tuple[bytes, dict]:
-    """Serialize and encrypt a snapshot containing no unmarked session keys."""
+def make_bundle(sessions: list[InboundGroupSession], device_id: str) -> dict:
+    """Snapshot marked sessions without touching their ratchets from a worker."""
     keys, withheld = [], []
     for session in sessions:
         entry = {
@@ -111,9 +109,7 @@ def make_bundle(
             withheld.append(
                 {**entry, "device_id": device_id, "code": "m.history_not_shared"}
             )
-    return encrypt_attachment(
-        encode_json({"room_keys": keys, "withheld": withheld}).encode()
-    )
+    return {"room_keys": keys, "withheld": withheld}
 
 
 class History:
@@ -222,7 +218,7 @@ class History:
 
     async def run(self) -> None:
         session = self.session
-        while True:
+        while not session.closing:
             await session._make_durable()
             now = time()
             expired = [
@@ -420,8 +416,9 @@ class History:
                     )
                     return False
 
+                bundle = make_bundle(sessions, olm.device_id)
                 encrypted, file = await asyncio.to_thread(
-                    make_bundle, sessions, olm.device_id
+                    lambda: encrypt_attachment(encode_json(bundle).encode())
                 )
                 http_binding.check(client)
                 upload, _ = await client.upload(
@@ -478,18 +475,16 @@ class History:
                         if not messages:
                             continue
                         request = outbound.crypto.enqueue_to_device(
-                            "m.room.encrypted", {"messages": {user_id: messages}}
+                            "m.room.encrypted",
+                            {"messages": {user_id: messages}},
+                            history_bundle=True,
                         )
                         outbound._unsent_check = (request, check)
                     await outbound._revalidate_unsent(request, reraise=True)
                     attempted = True
-                    try:
-                        await outbound._send(request, http_binding=http_binding)
-                    except HttpError as error:
-                        if error.status not in (408, 429) and error.status < 500:
-                            async with outbound.async_transaction():
-                                outbound.crypto.discard_unsent_to_device(request)
-                        raise
+                    response = await outbound._send(request, http_binding=http_binding)
+                    if isinstance(response, ErrorResponse):
+                        raise LocalProtocolError(str(response))
         except DatabaseError:
             raise
         except Exception as error:

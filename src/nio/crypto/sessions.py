@@ -413,6 +413,7 @@ class OutboundGroupSession:
         shared_history: bool = False,
     ) -> None:
         self.shared_history = shared_history
+        self.invited_recipients = True
         self._session = session or vodozemac.GroupSession()
         self.max_age = timedelta(days=7)
         self.max_messages = 100

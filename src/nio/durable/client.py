@@ -629,17 +629,19 @@ class DurableSync:
                 )
                 accepted = True
         finally:
-            if task := self._history.task:
-                self._history.task = None
-                task.cancel()
-                (result,) = await asyncio.gather(task, return_exceptions=True)
-                if isinstance(result, Exception):
-                    logger.error("Room history task failed", exc_info=result)
-            self._running = None
-            self._run_done = None
-            if not run_done.done():
-                run_done.set_result(None)
-            self._changed.set()
+            try:
+                if task := self._history.task:
+                    self._history.task = None
+                    task.cancel()
+                    (result,) = await asyncio.gather(task, return_exceptions=True)
+                    if isinstance(result, Exception):
+                        logger.error("Room history task failed", exc_info=result)
+            finally:
+                self._running = None
+                self._run_done = None
+                if not run_done.done():
+                    run_done.set_result(None)
+                self._changed.set()
 
     async def update_sliding_subscriptions(
         self, room_subscriptions: dict[str, Any]

@@ -206,14 +206,14 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
     invite["sender"] = bob
     invitation = {"invite": {ROOM: {"invite_state": {"events": [invite]}}}}
 
-    def clear_message(olm):
+    def clear_message(olm, content=old, event_id="$old"):
         encrypted = nio.Event.parse_event(
             {
                 "type": "m.room.encrypted",
                 "sender": bob,
-                "event_id": "$old",
+                "event_id": event_id,
                 "origin_server_ts": 1,
-                "content": old,
+                "content": content,
             }
         )
         return olm.decrypt_megolm_event(encrypted, ROOM)
@@ -296,10 +296,19 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
             )
             await settle(alice)
             assert clear_message(alice.client.olm).key_shared_by is None
+            new = sender.olm.group_encrypt(
+                ROOM,
+                {
+                    "type": "m.room.message",
+                    "content": {"msgtype": "m.text", "body": "new"},
+                },
+            )
+            assert clear_message(alice.client.olm, new, "$new").body == "new"
             await alice.close()
             await alice.client.close()
             alice = open_session(tmp_path / "alice", client())
             assert clear_message(alice.client.olm).body == "old"
+            assert clear_message(alice.client.olm, new, "$new").body == "new"
         finally:
             stopped.set()
             await alice.close()

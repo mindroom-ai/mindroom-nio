@@ -3,16 +3,21 @@
 import asyncio
 import json
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
+from copy import deepcopy
 from uuid import UUID
 
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from unpaddedbase64 import decode_base64, encode_base64
 
-from nio import AsyncClient, Event, RoomInviteResponse
+from nio import AsyncClient, Event, RoomInviteError, RoomInviteResponse
+from nio.crypto import OlmDevice, encrypt_attachment
 from nio.crypto.cross_signing import CrossSigningIdentity, cross_signing_sidecar_path
 from nio.durable import RecordKind
+from nio.durable.room_history import BUNDLE_AGE, make_bundle
+from nio.exceptions import EncryptionError
 
 from .client_test import ROOM, USER, open_session, response
 from .history_test import visibility
@@ -33,6 +38,9 @@ class HistoryServer:
         self.events = []
         self.failure = None
         self.stop = asyncio.Event()
+        self.download = asyncio.Event()
+        self.release_download = asyncio.Event()
+        self.query_answer = None
 
     def register(self, session):
         client = session.client
@@ -58,6 +66,8 @@ class HistoryServer:
     async def query(self, request):
         users = (await request.json())["device_keys"]
         self.events.append("query")
+        if self.query_answer is not None:
+            return self.query_answer(users)
         device_keys = {
             user: {
                 self.keys[user][0]["device_keys"]["device_id"]: self.keys[user][0][
@@ -110,11 +120,20 @@ class HistoryServer:
             )
         if "/download/" in request.path:
             self.events.append("download")
+            self.download.set()
+            if self.failure == "hold download":
+                await self.release_download.wait()
+            if self.failure == "not found":
+                return web.json_response({"errcode": "M_NOT_FOUND"}, status=404)
+            if self.failure == "unavailable":
+                return web.json_response({}, status=503, headers={"Retry-After": "0"})
             return web.Response(body=self.media[int(request.path.split("/")[-1]) - 1])
         if "/sendToDevice/" in request.path:
             self.events.append("bundle")
             if self.failure == "bundle":
                 return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+            if self.failure == "bundle retry":
+                return web.json_response({}, status=503, headers={"Retry-After": "0"})
             messages = (await request.json())["messages"]
             for user, devices in messages.items():
                 self.inbox[user].extend(
@@ -159,6 +178,7 @@ async def rig(tmp_path):
             yield server, alice, bob, open_client
         finally:
             server.stop.set()
+            server.release_download.set()
             for session in reversed(sessions):
                 await session.close()
                 await session.client.close()
@@ -171,14 +191,17 @@ async def joined_state(session, token, state):
     await settle(session)
 
 
-async def receive(session, token, events=(), *, invite=False):
+async def receive(session, token, events=(), *, invite=False, inviter=USER):
     payload = {"next_batch": token, "to_device": {"events": list(events)}}
     if invite:
         event = member("$invite", "invite", BOB)
-        event["sender"] = USER
+        event["sender"] = inviter
         payload["rooms"] = {"invite": {ROOM: {"invite_state": {"events": [event]}}}}
     await session._accept_response(json.dumps(payload).encode())
-    return await settle(session)
+    records = await settle(session)
+    # This fixture injects the poll response without returning to the runner.
+    session._history.kick()
+    return records
 
 
 def new_history(session, count):
@@ -206,6 +229,16 @@ def decrypt(session, content, *, event_id="$old"):
     return session.client.olm.decrypt_megolm_event(event, ROOM)
 
 
+async def accept(session):
+    return await session.change_membership(
+        operation_id=UUID(int=2),
+        room_id=ROOM,
+        previous_membership=None,
+        previous_epoch=0,
+        current_membership="join",
+    )
+
+
 async def history_batch(session):
     async with asyncio.timeout(8):
         while True:
@@ -227,12 +260,15 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
     assert server.invite == {"user_id": BOB, "reason": "Welcome"}
     assert server.events == ["query", "upload", "claim", "bundle", "invite"]
     await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
-    assert await bob.change_membership(
-        operation_id=UUID(int=2),
-        room_id=ROOM,
-        previous_membership=None,
-        previous_epoch=0,
-        current_membership="join",
+    assert await accept(bob)
+    # A logged-out sender's notice must carry both signatures itself.
+    identity = server.keys[USER][1]
+    server.query_answer = lambda _: web.json_response(
+        {
+            "device_keys": {USER: {}},
+            "master_keys": {USER: identity.master_key_payload()},
+            "self_signing_keys": {USER: identity.self_signing_key_payload()},
+        }
     )
     runner = asyncio.create_task(bob.run())
     try:
@@ -249,3 +285,623 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
         await bob.close()
         with suppress(asyncio.CancelledError):
             await runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "disabled",
+        "unencrypted",
+        "not signed",
+        "unsigned recipient",
+        "upload",
+        "bundle",
+        "invite",
+    ],
+)
+async def test_invite_falls_back_and_only_refusal_rotates(rig, condition):
+    server, alice, _, _ = rig
+    state = [visibility("shared")]
+    if condition != "unencrypted":
+        state.append(ENCRYPTION)
+    if condition == "not signed":
+        cross_signing_sidecar_path(alice.client.store_path, USER).unlink()
+    if condition == "unsigned recipient":
+        keys, identity = server.keys[BOB]
+        signatures = keys["device_keys"]["signatures"][BOB]
+        del signatures[f"ed25519:{identity.self_signing_public_key}"]
+    server.failure = condition
+    await joined_state(alice, "shared", state)
+    new_history(alice, 1)
+    old_group = alice.client.olm.outbound_group_sessions[ROOM]
+    result = await alice.client.room_invite(
+        ROOM, BOB, share_history=condition != "disabled"
+    )
+    assert server.events[-1] == "invite"
+    if condition == "invite":
+        assert isinstance(result, RoomInviteError)
+        assert (
+            server.inbox[BOB] and ROOM not in alice.client.olm.outbound_group_sessions
+        )
+    else:
+        assert isinstance(result, RoomInviteResponse)
+        assert not server.inbox[BOB]
+        assert alice.client.olm.outbound_group_sessions[ROOM] is old_group
+    if condition in ("disabled", "unencrypted", "not signed"):
+        assert server.events == ["invite"]
+    elif condition == "unsigned recipient":
+        assert server.events == ["query", "invite"]
+    elif condition == "upload":
+        assert server.events == ["query", "upload", "invite"]
+    assert alice._crypto._pending() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("visibility_value", ["shared", "invited", "joined"])
+async def test_messages_while_invited_and_rotation_on_decline(rig, visibility_value):
+    server, alice, bob, _ = rig
+    state = [ENCRYPTION, visibility(visibility_value), member("$invite", "invite", BOB)]
+    await joined_state(alice, "invited", state)
+    encrypted = await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "before join"},
+        ignore_unverified_devices=True,
+    )
+    assert bool(server.inbox[BOB]) == (visibility_value != "joined")
+    await receive(bob, "invite", server.inbox[BOB], invite=True)
+    if visibility_value != "joined":
+        assert decrypt(bob, encrypted).body == "before join"
+    else:
+        with pytest.raises(EncryptionError):
+            decrypt(bob, encrypted)
+    await joined_state(alice, "declined", [member("$decline", "leave", BOB)])
+    assert ROOM not in alice.client.olm.outbound_group_sessions
+    replacement = await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "after decline"},
+        ignore_unverified_devices=True,
+    )
+    assert encrypted["session_id"] != replacement["session_id"]
+
+
+@pytest.mark.asyncio
+async def test_visibility_transition_withholds_unmarked_sessions(rig):
+    _, alice, _, _ = rig
+    sessions = []
+    for token, value in enumerate(("joined", "shared", "joined")):
+        await joined_state(alice, str(token), [ENCRYPTION, visibility(value)])
+        await alice.client.share_group_session(ROOM)
+        session = list(alice.client.olm.inbound_group_store)[-1]
+        assert session.shared_history is (value == "shared")
+        sessions.append(session)
+    body = make_bundle(sessions, "ALICE")
+    assert [entry["session_id"] for entry in body["room_keys"]] == [sessions[1].id]
+    assert [entry["session_id"] for entry in body["withheld"]] == [
+        sessions[0].id,
+        sessions[2].id,
+    ]
+    assert all(
+        entry["code"] == "m.history_not_shared" and "session_key" not in entry
+        for entry in body["withheld"]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "not found",
+        "unavailable",
+        "broken query",
+        "missing inviter",
+        "no chain",
+        "different inviter",
+    ],
+)
+async def test_history_wait_distinguishes_transient_definite_and_ignored(rig, failure):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(
+        bob,
+        "notice",
+        server.inbox.pop(BOB),
+        invite=True,
+        inviter="@carol:example.org" if failure == "different inviter" else USER,
+    )
+    assert await accept(bob)
+    server.failure = failure
+    if failure == "broken query":
+        server.query_answer = lambda _: web.Response(body=b"{")
+    elif failure == "missing inviter":
+        server.query_answer = lambda _: web.json_response(
+            {"failures": {"example.org": {}}}
+        )
+    elif failure == "no chain":
+        server.query_answer = lambda _: web.json_response({"device_keys": {USER: {}}})
+    runner = asyncio.create_task(bob.run())
+    try:
+        await asyncio.wait_for(bob.wait_for_room_history(ROOM), 5)
+        assert not bob.poisoned and not bob._history.pending
+        if failure in ("unavailable", "broken query", "missing inviter"):
+            assert bob._history.due(ROOM) and bob._history.retry
+            server.failure = None
+            server.query_answer = None
+            await bob.ack(await history_batch(bob))
+            assert not bob._history.due(ROOM)
+        elif failure == "different inviter":
+            assert bob._history.bundles and "download" not in server.events
+        else:
+            assert not bob._history.bundles and not bob._history.retry
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age", [2 * 86_400, BUNDLE_AGE + 1])
+async def test_old_bundle_can_outlive_unaccepted_invite(rig, age):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    (bundle,) = bob._history.bundles.values()
+    bundle["received_at"] -= age
+    assert await accept(bob)
+    assert bool(bob._history.due(ROOM)) == (age < BUNDLE_AGE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint", ["http join", "before import", "second chunk"])
+async def test_history_survives_join_and_chunk_interruptions(
+    rig, monkeypatch, checkpoint
+):
+    server, alice, bob, reopen = rig
+    count = 129 if checkpoint == "second chunk" else 1
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, count)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    hit = asyncio.Event()
+    original = bob._store.async_transaction
+    chunks = 0
+
+    @asynccontextmanager
+    async def at_checkpoint(*, phase, **kwargs):
+        nonlocal chunks
+        if phase == "history_keys":
+            chunks += 1
+        if (
+            checkpoint == "http join"
+            and phase == "local_membership"
+            and "join" in server.events
+        ) or (checkpoint == "second chunk" and phase == "history_keys" and chunks == 2):
+            hit.set()
+            await asyncio.Future()
+        async with original(phase=phase, **kwargs):
+            yield
+
+    monkeypatch.setattr(bob._store, "async_transaction", at_checkpoint)
+    if checkpoint == "http join":
+        join = asyncio.create_task(accept(bob))
+        await asyncio.wait_for(hit.wait(), 5)
+        join.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await join
+        assert bob._read_local_intent()["inviter"] == USER
+    else:
+        assert await accept(bob)
+        if checkpoint == "second chunk":
+            runner = asyncio.create_task(bob.run())
+            await asyncio.wait_for(hit.wait(), 7)
+            await bob.close()
+            await asyncio.gather(runner, return_exceptions=True)
+    await bob.close()
+    bob = reopen(BOB)
+    assert len(list(bob.client.olm.inbound_group_store)) == (
+        128 if checkpoint == "second chunk" else 0
+    )
+    runner = asyncio.create_task(bob.run())
+    try:
+        await bob.ack(await history_batch(bob))
+        assert len(list(bob.client.olm.inbound_group_store)) == count
+        assert decrypt(bob, old).body == "old"
+        assert server.events.count("join") == (2 if checkpoint == "http join" else 1)
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_newer_bundle_survives_older_import(rig):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "notice-1", server.inbox.pop(BOB), invite=True)
+    assert await accept(bob)
+    await settle(bob)
+    server.failure = "hold download"
+    runner = asyncio.create_task(bob.run())
+    try:
+        await asyncio.wait_for(server.download.wait(), 5)
+        new = new_history(alice, 1)
+        await alice.client.room_invite(ROOM, BOB)
+        await receive(bob, "notice-2", server.inbox.pop(BOB))
+        waiter = asyncio.create_task(bob.wait_for_room_history(ROOM))
+        assert not waiter.done()
+        server.release_download.set()
+        before = await history_batch(bob)
+        assert not waiter.done()
+        await bob.ack(before)
+        after = await history_batch(bob)
+        assert before.sequence < after.sequence
+        await bob.ack(after)
+        await asyncio.wait_for(waiter, 2)
+        assert server.events.count("download") == 2
+        assert (
+            decrypt(bob, old).body == decrypt(bob, new, event_id="$new").body == "old"
+        )
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+def make_notice(server, alice, bob):
+    olm = alice.client.olm
+    device = OlmDevice(BOB, "BOB", bob.client.olm.account.identity_keys)
+    one_time_key = next(iter(server.keys[BOB][0]["one_time_keys"].values()))["key"]
+    session = olm.create_session(one_time_key, device.curve25519)
+    sender_keys = server.keys[USER][0]["device_keys"]
+
+    def notice(content, change=None):
+        payload = {
+            "type": "m.room_key_bundle",
+            "sender": USER,
+            "sender_device": "ALICE",
+            "keys": {"ed25519": olm.account.identity_keys["ed25519"]},
+            "recipient": BOB,
+            "recipient_keys": {"ed25519": device.ed25519},
+            "sender_device_keys": deepcopy(sender_keys),
+            "content": content,
+        }
+        message = session.encrypt(
+            json.dumps(payload if change is None else change(payload))
+        )
+        kind, body = message.to_parts()
+        return {
+            "sender": USER,
+            "type": "m.room.encrypted",
+            "content": {
+                "algorithm": "m.olm.v1.curve25519-aes-sha2",
+                "sender_key": olm.account.identity_keys["curve25519"],
+                "ciphertext": {
+                    device.curve25519: {"type": kind, "body": encode_base64(body)}
+                },
+            },
+        }
+
+    return notice
+
+
+def upload_fixture(server, body):
+    ciphertext, file = encrypt_attachment(json.dumps(body).encode())
+    server.media.append(ciphertext)
+    file["url"] = f"mxc://example.org/{len(server.media)}"
+    return {"room_id": ROOM, "file": file}
+
+
+def exported(session):
+    return {
+        "room_id": session.room_id,
+        "algorithm": ALGORITHM,
+        "sender_key": session.sender_key,
+        "session_id": session.id,
+        "session_key": session.export_session(session.first_known_index),
+        "sender_claimed_keys": {"ed25519": session.ed25519},
+    }
+
+
+def change_at(tree, path, value):
+    if not path:
+        return value
+    target = tree
+    for field in path[:-1]:
+        target = target[field]
+    target[path[-1]] = value
+    return tree
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "layer,path",
+    [
+        ("olm", ()),
+        ("olm", ("sender",)),
+        ("olm", ("sender_device",)),
+        ("olm", ("type",)),
+        ("olm", ("keys",)),
+        ("olm", ("keys", "ed25519")),
+        ("olm", ("recipient",)),
+        ("olm", ("recipient_keys",)),
+        ("olm", ("recipient_keys", "ed25519")),
+        ("olm", ("sender_device_keys",)),
+        ("olm", ("sender_device_keys", "user_id")),
+        ("olm", ("sender_device_keys", "device_id")),
+        ("olm", ("sender_device_keys", "keys")),
+        ("olm", ("sender_device_keys", "keys", "ed25519:ALICE")),
+        ("olm", ("sender_device_keys", "keys", "curve25519:ALICE")),
+        ("olm", ("sender_device_keys", "signatures")),
+        ("olm", ("sender_device_keys", "signatures", USER)),
+        ("olm", ("sender_device_keys", "signatures", USER, "ed25519:ALICE")),
+        ("olm", ("content",)),
+        ("olm", ("content", "room_id")),
+        ("olm", ("content", "file")),
+        ("olm", ("content", "file", "url")),
+        ("olm", ("content", "file", "iv")),
+        ("olm", ("content", "file", "key")),
+        ("olm", ("content", "file", "key", "k")),
+        ("olm", ("content", "file", "hashes")),
+        ("olm", ("content", "file", "hashes", "sha256")),
+        ("attachment", ()),
+        ("attachment", ("room_keys",)),
+        ("attachment", ("withheld",)),
+        ("key", ()),
+        ("key", ("sender_key",)),
+        ("key", ("session_id",)),
+        ("key", ("room_id",)),
+        ("key", ("algorithm",)),
+        ("key", ("session_key",)),
+        ("key", ("sender_claimed_keys",)),
+        ("key", ("sender_claimed_keys", "ed25519")),
+    ],
+)
+async def test_hostile_bundle_fields_do_not_poison_sync(rig, layer, path):
+    server, alice, bob, _ = rig
+    old = new_history(alice, 1)
+    entry = exported(next(iter(alice.client.olm.inbound_group_store)))
+    root = {"room_keys": [entry], "withheld": []}
+    content = upload_fixture(server, root)
+    notice = make_notice(server, alice, bob)
+    await receive(bob, "invite", invite=True)
+    assert await accept(bob)
+    await settle(bob)
+    baseline = {
+        "sender": USER,
+        "sender_device": "ALICE",
+        "type": "m.room_key_bundle",
+        "keys": {"ed25519": "example"},
+        "recipient": BOB,
+        "recipient_keys": {"ed25519": "example"},
+        "sender_device_keys": server.keys[USER][0]["device_keys"],
+        "content": content,
+    }
+    value = {"olm": baseline, "attachment": root, "key": entry}[layer]
+    for field in path:
+        value = value[field]
+    wrong_types = [
+        bad for bad in (None, False, 7, "wrong", [], {}) if type(bad) is not type(value)
+    ]
+    if layer == "olm":
+        events = [
+            notice(deepcopy(content), lambda payload: change_at(payload, path, bad))
+            for bad in wrong_types
+        ]
+        await receive(bob, "malformed", events)
+        assert not bob._history.bundles
+    runner = asyncio.create_task(bob.run())
+    try:
+        if layer != "olm":
+            for index, bad in enumerate(wrong_types):
+                candidate = deepcopy(root if layer == "attachment" else entry)
+                changed = change_at(candidate, path, bad)
+                if not path:
+                    candidate = changed
+                if layer == "key":
+                    candidate = {"room_keys": [candidate]}
+                await receive(
+                    bob,
+                    f"malformed-{index}",
+                    [notice(upload_fixture(server, candidate))],
+                )
+                await asyncio.wait_for(bob.wait_for_room_history(ROOM), 4)
+                assert not bob._history.bundles
+        assert not list(bob.client.olm.inbound_group_store) and not bob.poisoned
+        await receive(bob, "valid", [notice(content)])
+        await bob.ack(await history_batch(bob))
+        assert decrypt(bob, old).body == "old" and not bob.poisoned
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "no device",
+        "device signature",
+        "self-signing signature",
+        "master signature",
+        "two keys",
+        "wrong room",
+        "wrong id",
+        "wrong hash",
+    ],
+)
+async def test_history_rejects_bad_origin_and_attachment(rig, problem):
+    server, alice, bob, _ = rig
+    old = new_history(alice, 1)
+    entry = exported(next(iter(alice.client.olm.inbound_group_store)))
+    notice = make_notice(server, alice, bob)
+    identity = server.keys[USER][1]
+    master, signing = identity.master_key_payload(), identity.self_signing_key_payload()
+    server.query_answer = lambda _: web.json_response(
+        {
+            "device_keys": {USER: {}},
+            "master_keys": {USER: master},
+            "self_signing_keys": {USER: signing},
+        }
+    )
+    await receive(bob, "invite", invite=True)
+    assert await accept(bob)
+    await settle(bob)
+    if problem == "wrong room":
+        entry["room_id"] = "!other:example.org"
+    if problem == "wrong id":
+        entry["session_id"] = "different"
+    if problem == "master signature":
+        signing["signatures"][USER].clear()
+    if problem == "two keys":
+        signing["keys"].update(master["keys"])
+    content = upload_fixture(server, {"room_keys": [entry]})
+    if problem == "wrong hash":
+        content["file"]["hashes"]["sha256"] = encode_base64(bytes(32))
+
+    def break_device(payload):
+        if problem == "no device":
+            del payload["sender_device_keys"]
+        if problem in ("device signature", "self-signing signature"):
+            key = (
+                "ALICE"
+                if problem == "device signature"
+                else identity.self_signing_public_key
+            )
+            del payload["sender_device_keys"]["signatures"][USER][f"ed25519:{key}"]
+        return payload
+
+    await receive(bob, "bad", [notice(content, break_device)])
+    runner = asyncio.create_task(bob.run())
+    try:
+        await asyncio.wait_for(bob.wait_for_room_history(ROOM), 5)
+        assert not bob._history.bundles and not bob.poisoned
+        assert not list(bob.client.olm.inbound_group_store)
+        master, signing = (
+            identity.master_key_payload(),
+            identity.self_signing_key_payload(),
+        )
+        valid = upload_fixture(
+            server,
+            {"room_keys": [exported(next(iter(alice.client.olm.inbound_group_store)))]},
+        )
+        del valid["file"]["key"]["ext"], valid["file"]["key"]["key_ops"]
+        await receive(bob, "good", [notice(valid)])
+        await bob.ack(await history_batch(bob))
+        assert decrypt(bob, old).body == "old"
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("direct_first", [True, False])
+async def test_direct_ratchet_wins_over_disconnected_bundle(rig, direct_first):
+    server, alice, bob, reopen = rig
+    olm = alice.client.olm
+    olm.create_outbound_group_session(ROOM, shared_history=True)
+    group = olm.outbound_group_sessions[ROOM]
+    direct_session_key = group.session_key
+    group.mark_as_shared()
+    old = olm.group_encrypt(
+        ROOM,
+        {"type": "m.room.message", "content": {"msgtype": "m.text", "body": "old"}},
+    )
+    inbound = next(iter(olm.inbound_group_store))
+    entry = exported(inbound)
+    # A synthetic export with inconsistent index metadata is not connected.
+    raw = decode_base64(entry["session_key"])
+    entry["session_key"] = encode_base64(raw[:1] + (1).to_bytes(4, "big") + raw[5:])
+    notice = make_notice(server, alice, bob)
+    device = OlmDevice(BOB, "BOB", bob.client.olm.account.identity_keys)
+
+    def direct_key():
+        return {
+            "sender": USER,
+            "type": "m.room.encrypted",
+            "content": olm._olm_encrypt(
+                olm.session_store.get(device.curve25519),
+                device,
+                "m.room_key",
+                {
+                    "algorithm": ALGORITHM,
+                    "room_id": ROOM,
+                    "session_id": group.id,
+                    "session_key": direct_session_key,
+                },
+            ),
+        }
+
+    await receive(bob, "invite", invite=True)
+    assert await accept(bob)
+    if direct_first:
+        await receive(bob, "direct", [direct_key()])
+    await receive(bob, "bad", [notice(upload_fixture(server, {"room_keys": [entry]}))])
+    runner = asyncio.create_task(bob.run())
+    try:
+        if direct_first:
+            await asyncio.wait_for(bob.wait_for_room_history(ROOM), 4)
+        else:
+            await bob.ack(await history_batch(bob))
+            await receive(bob, "direct", [direct_key()])
+        new = olm.group_encrypt(
+            ROOM,
+            {"type": "m.room.message", "content": {"msgtype": "m.text", "body": "new"}},
+        )
+        assert decrypt(bob, old).body == "old"
+        assert decrypt(bob, new, event_id="$new").body == "new"
+        assert next(iter(bob.client.olm.inbound_group_store)).shared_by is None
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+    bob = reopen(BOB)
+    assert decrypt(bob, new, event_id="$new").body == "new"
+
+
+@pytest.mark.asyncio
+async def test_refused_retained_bundle_is_not_replayed_again(rig):
+    server, alice, _, reopen = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    server.failure = "bundle retry"
+    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
+    assert alice._crypto._pending()[0].kind == "history_bundle"
+    await alice.close()
+    alice = reopen(USER)
+    server.failure = "bundle"
+    await alice._outbound.maintain()
+    assert alice._crypto._pending() is None
+    events = server.events[:]
+    await alice._outbound.maintain()
+    assert server.events == events
+
+
+@pytest.mark.asyncio
+async def test_joined_visibility_rotates_even_without_history_mark_change(rig):
+    server, alice, _, _ = rig
+    await joined_state(
+        alice,
+        "invited",
+        [ENCRYPTION, visibility("invited"), member("$invite", "invite", BOB)],
+    )
+    first = await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "invited"},
+        ignore_unverified_devices=True,
+    )
+    assert len(server.inbox[BOB]) == 1
+    # Same shareable mark ('false'), but invitees must lose access immediately.
+    await joined_state(alice, "joined", [visibility("joined")])
+    second = await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "joined"},
+        ignore_unverified_devices=True,
+    )
+    assert first["session_id"] != second["session_id"]
+    assert len(server.inbox[BOB]) == 1
