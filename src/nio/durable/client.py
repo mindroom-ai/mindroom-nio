@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
@@ -14,7 +13,7 @@ from uuid import UUID
 
 from ..api import Api
 from ..client.base_client import _SyncItem
-from ..crypto import Olm
+from ..crypto import Olm, logger
 from ..events import RoomMemberEvent
 from ..exceptions import LocalProtocolError
 from ..responses import SlidingSyncResponse, SyncResponse
@@ -23,7 +22,6 @@ from ..store import MatrixStore, SqliteStore
 from ._wal import _drain_close, _start_close
 from .codec import restore_event
 from .crypto import CryptoMaintenance
-from .history import History
 from .model import (
     OwnMembership,
     RecordKind,
@@ -36,6 +34,7 @@ from .observations import TransientSections, deliver_transients
 from .outbound import OutboundCrypto
 from .projection import encode_member, encode_room, restore_room
 from .recovery import Recovery
+from .room_history import History
 from .sliding import SlidingSource, SlidingSyncConfig
 from .store import DurableStore
 from .transport import HttpError, Transport
@@ -631,9 +630,11 @@ class DurableSync:
                 accepted = True
         finally:
             if task := self._history.task:
+                self._history.task = None
                 task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
+                (result,) = await asyncio.gather(task, return_exceptions=True)
+                if isinstance(result, Exception):
+                    logger.error("Room history task failed", exc_info=result)
             self._running = None
             self._run_done = None
             if not run_done.done():

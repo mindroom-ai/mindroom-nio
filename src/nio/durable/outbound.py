@@ -394,18 +394,33 @@ class OutboundCrypto:
         try:
             if not room.members_synced:
                 await self.ensure_members(room_id)
-            cached = self.member_cache.get(room_id)
-            joined = (
-                set(room.users) - room.invited_users.keys()
-                if room.members_synced
-                else set(cached or ())
-            )
+
+            def current_recipients() -> set[str] | None:
+                if self.client.rooms.get(room_id) is not room or not room.encrypted:
+                    return None
+                joined = (
+                    room.users
+                    if room.members_synced
+                    else self.member_cache.get(room_id)
+                )
+                if joined is None:
+                    return None
+                if room.history_visibility == "joined":
+                    return set(joined) - room.invited_users.keys()
+                return set(joined) | room.invited_users.keys()
+
+            users = current_recipients()
+            if users is None:
+                raise RoomRecipientsChangedError(
+                    "room membership changed before sharing"
+                )
             shared_history = self.client._room_shares_history(room_id)
-            invited = set(room.invited_users) if shared_history else set()
-            users = sorted(joined | invited)
-            if untracked := invited - self.crypto.olm.tracked_users:
+            if (
+                untracked := users
+                & room.invited_users.keys() - self.crypto.olm.tracked_users
+            ):
                 await self.keys_query(untracked)
-            if missing := self.crypto.olm.get_missing_sessions(users):
+            if missing := self.crypto.olm.get_missing_sessions(sorted(users)):
                 http_binding.check(self.client)
                 await self.keys_claim(missing)
             async with self.session._crypto_lock:
@@ -415,7 +430,7 @@ class OutboundCrypto:
                 shared_with: set[tuple[str, str]] = set()
                 chunks = olm.share_group_session_parallel(
                     room_id,
-                    users,
+                    sorted(users),
                     ignore_unverified_devices,
                     shared_history=shared_history,
                 )
@@ -423,21 +438,8 @@ class OutboundCrypto:
 
                 def check_recipients() -> None:
                     if (
-                        self.client.rooms.get(room_id) is not room
-                        or not room.encrypted
+                        current_recipients() != users
                         or self.client._room_shares_history(room_id) != shared_history
-                        or (shared_history and invited != set(room.invited_users))
-                        or (
-                            not room.members_synced
-                            and (
-                                cached is None
-                                or self.member_cache.get(room_id) is not cached
-                            )
-                        )
-                        or (
-                            room.members_synced
-                            and joined != set(room.users) - room.invited_users.keys()
-                        )
                         or (
                             group is not None
                             and olm.outbound_group_sessions.get(room_id) is not group

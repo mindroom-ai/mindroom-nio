@@ -1,10 +1,15 @@
-"""Durable acceptance and transfer of Matrix encrypted room history."""
+"""Receive Olm bundles, pair them with local join intents, and import room keys.
+
+Olm calls receive inside sync capture. The membership transaction calls accept;
+run and direct joins call kick after committing that state.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 from contextlib import suppress
+from sqlite3 import Error as DatabaseError
 from time import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -14,7 +19,7 @@ import vodozemac
 
 from ..api import Api
 from ..crypto import InboundGroupSession, Olm, decrypt_attachment, logger
-from ..exceptions import EncryptionError
+from ..exceptions import EncryptionError, LocalProtocolError
 from ..responses import KeysQueryResponse
 from .model import RecordKind, SyncRecord, decode_records, encode_json
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
@@ -22,7 +27,9 @@ from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 if TYPE_CHECKING:
     from .client import DurableSync
 
-DAY = 24 * 3600
+INVITE_AGE = 24 * 3600
+# Keep bundles for delayed invite acceptance, but not forever for strangers.
+BUNDLE_AGE = 30 * INVITE_AGE
 CHUNK = 128
 
 
@@ -61,7 +68,7 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
                 values[3],
                 values[1],
                 room,
-                [bundle["curve"]],
+                [bundle["sender_key"]],
                 shared_history=True,
                 shared_by=bundle["sender"],
             )
@@ -74,6 +81,8 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
 
 
 class History:
+    """Own the durable bundle inbox and its single background importer."""
+
     def __init__(self, session: DurableSync):
         self.session = session
         self.db = session._store.database
@@ -112,16 +121,17 @@ class History:
             )
 
     def receive(
-        self, room: str, sender: str, curve: str, device: dict, file: dict
+        self, room: str, sender: str, sender_key: str, device: dict, file: dict
     ) -> None:
+        """Keep the newest authenticated notice for this room and sender."""
         key = encode_json([room, sender])
         if old := self.bundles.get(key):
             self.retry.pop(old["id"], None)
         bundle = {
             "id": uuid4().hex,
-            "at": time(),
+            "received_at": time(),
             "sender": sender,
-            "curve": curve,
+            "sender_key": sender_key,
             "device": device,
             "file": file,
         }
@@ -129,7 +139,8 @@ class History:
         self.bundles[key] = bundle
 
     def accept(self, room: str, sender: str, *, direct: bool = False) -> None:
-        invite = {"sender": sender, "at": time(), "direct": direct}
+        """Record an invite this client accepted, in the membership transaction."""
+        invite = {"sender": sender, "accepted_at": time(), "direct": direct}
         self.write("history_invite", room, invite)
         self.invites[room] = invite
 
@@ -146,77 +157,87 @@ class History:
         self.session._changed.set()
 
     def due(self, room: str) -> tuple[str, dict] | None:
+        """Return a matching recent accepted invite and bundle, without disk I/O."""
         invite = self.invites.get(room)
         membership = self.session._metadata.get(room, {}).get("membership")
         if (
             not invite
-            or time() - invite["at"] >= DAY
+            or time() - invite["accepted_at"] >= INVITE_AGE
             or not (
                 membership == "join" or (membership == "invite" and invite["direct"])
             )
         ):
             return None
         key = encode_json([room, invite["sender"]])
-        if (bundle := self.bundles.get(key)) and time() - bundle["at"] < DAY:
+        if (bundle := self.bundles.get(key)) and time() - bundle[
+            "received_at"
+        ] < BUNDLE_AGE:
             return key, bundle
         return None
 
     def kick(self) -> None:
+        """Wake the importer without holding the sync poll open."""
         if self.session._running is not None and not self.session.closing:
             self.wake.set()
-            if self.task is None and (self.bundles or self.invites):
+            if (
+                self.task is None or self.task.done() and self.task.exception() is None
+            ) and (self.bundles or self.invites):
                 self.task = asyncio.create_task(self.run())
 
     async def run(self) -> None:
         session = self.session
-        try:
-            while True:
-                await session._make_durable()
-                now = time()
-                expired = [
-                    (kind, entries, key)
-                    for kind, entries in (
-                        ("history_invite", self.invites),
-                        ("history_bundle", self.bundles),
-                    )
-                    for key, value in entries.items()
-                    if now - value["at"] >= DAY
-                ]
-                if expired:
-                    async with session._store.async_transaction(
-                        phase="history", on_body_error=session._poison
-                    ):
-                        for kind, entries, key in expired:
-                            value = entries.get(key)
-                            if value and now - value["at"] >= DAY:
-                                self.write(kind, key, None)
-                                del entries[key]
-                                self.retry.pop(value.get("id", ""), None)
-                delays = []
-                for room in list(self.invites):
-                    if due := self.due(room):
-                        attempt, deadline = self.retry.get(due[1]["id"], (0, 0))
-                        if deadline <= now:
-                            await self.import_bundle(room, *due, attempt)
-                            break
-                        delays.append(deadline - now)
-                else:
-                    if not delays:
-                        return
-                    self.wake.clear()
-                    with suppress(TimeoutError):
-                        await asyncio.wait_for(self.wake.wait(), min(delays))
-        finally:
-            self.task = None
+        while True:
+            await session._make_durable()
+            now = time()
+            expired = [
+                (kind, entries, key, value)
+                for kind, entries, timestamp, age in (
+                    ("history_invite", self.invites, "accepted_at", INVITE_AGE),
+                    ("history_bundle", self.bundles, "received_at", BUNDLE_AGE),
+                )
+                for key, value in entries.items()
+                if now - value[timestamp] >= age
+            ]
+            if expired:
+                async with session._store.async_transaction(
+                    phase="history", on_body_error=session._poison
+                ):
+                    for kind, entries, key, value in expired:
+                        if entries.get(key) is value:
+                            self.write(kind, key, None)
+                            del entries[key]
+                            self.retry.pop(value.get("id", ""), None)
+            delays = []
+            for room in list(self.invites):
+                if due := self.due(room):
+                    attempt, deadline = self.retry.get(due[1]["id"], (0, 0))
+                    if deadline <= now:
+                        await self.import_bundle(room, *due, attempt)
+                        break
+                    delays.append(deadline - now)
+            else:
+                if not delays:
+                    return
+                self.wake.clear()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(self.wake.wait(), min(delays))
 
     async def fetch(self, room: str, bundle: dict) -> list[InboundGroupSession]:
+        """Check the inviter against current keys before fetching the attachment."""
         session = self.session
         user, stored = bundle["sender"], bundle["device"]
         method, path, data = Api.keys_query("", {user})
-        query = KeysQueryResponse.from_dict(
-            json.loads(await session._transport.request(method, path, data)), {user}
-        )
-        if not isinstance(query, KeysQueryResponse) or user not in query.device_keys:
+        response = await session._transport.request(method, path, data)
+        try:
+            payload = json.loads(response)
+            if not isinstance(payload, dict):
+                raise ValueError("expected a keys query object")
+            query = KeysQueryResponse.from_dict(payload, {user})
+        except (ValueError, TypeError, RecursionError) as error:
+            raise ConnectionRetriesExhausted from error
+        if not isinstance(query, KeysQueryResponse) or not isinstance(
+            query.device_keys.get(user), dict
+        ):
             raise ConnectionRetriesExhausted
         device_id = stored["device_id"]
         known = session._crypto.olm.device_store[user].get(device_id)
@@ -250,20 +271,21 @@ class History:
         try:
             async with asyncio.timeout(60):
                 keys = await self.fetch(room, bundle)
-        except (TimeoutError, ConnectionRetriesExhausted):
-            keys = None
+        except DatabaseError:
+            raise
         except HttpError as error:
             keys = None if error.status in (408, 429) or error.status >= 500 else []
             if keys is not None:
                 logger.warning("Could not download room history: %s", error)
-        except (
-            EncryptionError,
-            ValueError,
-            OverflowError,
-            RecursionError,
-            ResponseTooLarge,
-        ):
-            logger.warning("Ignoring invalid room history bundle for %s", room)
+        except ResponseTooLarge:
+            logger.warning("Room history bundle exceeds the size limit for %s", room)
+            keys = []
+        except (TimeoutError, LocalProtocolError):
+            keys = None
+        except Exception:
+            logger.warning(
+                "Ignoring invalid room history bundle for %s", room, exc_info=True
+            )
             keys = []
         if keys is None:
             if self.bundles.get(key) is bundle:
@@ -274,13 +296,13 @@ class History:
             session._changed.set()
             return
         saved = bundle.get("saved", False)
-        for first in range(0, len(keys), CHUNK):
+        for offset in range(0, len(keys), CHUNK):
             async with session._store.async_transaction(
                 phase="history_keys", on_body_error=session._poison
             ):
                 if self.invites.get(room) is not invite or not self.due(room):
                     break
-                for inbound in keys[first : first + CHUNK]:
+                for inbound in keys[offset : offset + CHUNK]:
                     saved |= (
                         session._crypto.olm.merge_inbound_group_session(inbound)
                         is not None

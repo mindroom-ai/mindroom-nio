@@ -14,7 +14,6 @@ from ..events import (
     AccountDataEvent,
     InviteMemberEvent,
     MegolmEvent,
-    RoomHistoryVisibilityEvent,
     RoomMemberEvent,
 )
 from ..exceptions import LocalProtocolError
@@ -58,7 +57,7 @@ class SlidingSource:
         self.generation = 0
         self.accepted_generation: int | None = None
         self.unknown_positions = 0
-        self.history_state: dict[str, bool] = {}
+        self.initial_rooms: set[str] = set()
         self.baselines: dict[str, dict[str, Any]] = {
             key: json.loads(body)
             for key, body in session._store.database.execute_sql(
@@ -116,7 +115,7 @@ class SlidingSource:
 
     def clear_room(self, room_id: str) -> None:
         self.baselines.pop(room_id, None)
-        self.history_state.pop(room_id, None)
+        self.initial_rooms.discard(room_id)
         self.session._store.database.execute_sql(
             "DELETE FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
             (room_id,),
@@ -270,12 +269,7 @@ class SlidingSource:
             prior = self.baselines.get(room_id, {})
             if proof is not None and self.session._metadata[room_id].get("baseline"):
                 if room.initial:
-                    self.history_state[room_id] = False
-                if room_id in self.history_state and any(
-                    isinstance(event, RoomHistoryVisibilityEvent)
-                    for event in room.required_state
-                ):
-                    self.history_state[room_id] = True
+                    self.initial_rooms.add(room_id)
                 prefix = state["sliding_history_prefixes"][room_id]
                 token = room.prev_batch
                 if (

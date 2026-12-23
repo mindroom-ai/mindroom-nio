@@ -66,7 +66,7 @@ async def test_history_visibility_rotates_when_used(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_sliding_requires_visibility_and_fresh_initial_state(tmp_path):
+async def test_sliding_default_visibility_requires_fresh_initial_state(tmp_path):
     config = settings(room_subscriptions={ROOM: {}})
     session = open_session(tmp_path, config=config)
     try:
@@ -76,7 +76,7 @@ async def test_sliding_requires_visibility_and_fresh_initial_state(tmp_path):
         joined = [member("$join", "join"), ENCRYPTION]
         await session._accept_response(window(state=joined))
         await settle(session)
-        assert not session.client._room_shares_history(ROOM)
+        assert session.client._room_shares_history(ROOM)
         await session._accept_response(
             window(pos="p2", initial=False, state=[visibility("world_readable")])
         )

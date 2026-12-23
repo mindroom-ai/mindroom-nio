@@ -437,6 +437,7 @@ class MatrixStore:
             if session.origin_trust <= trust:
                 return
 
+        # REPLACE deletes the old row; ON DELETE CASCADE clears its old chain.
         MegolmInboundSessions.replace(
             sender_key=session.sender_key,
             account=account,

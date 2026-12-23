@@ -24,7 +24,6 @@ of a user.
 
 from __future__ import annotations
 
-from base64 import b64decode
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -92,7 +91,8 @@ class ToDeviceEvent:
         elif event_dict["type"] == "m.room_key_request":
             return BaseRoomKeyRequest.parse_event(event_dict)
 
-        if event_dict["type"] == "m.room_key_bundle":
+        elif event_dict["type"] == "m.room_key_bundle":
+            # A bundle is only safe to accept from an authenticated Olm envelope.
             return None
         return UnknownToDeviceEvent.from_dict(event_dict)
 
@@ -444,38 +444,22 @@ class DummyEvent(ToDeviceEvent):
 
 def valid_bundle_file(file: Any) -> bool:
     try:
-        key = file["key"]
-        uri = urlsplit(file["url"])
+        url = file["url"]
+        if not all(
+            isinstance(value, str)
+            for value in (url, file["key"]["k"], file["iv"], file["hashes"]["sha256"])
+        ):
+            return False
+        uri = urlsplit(url)
         return (
-            file["v"] == "v2"
-            and key["kty"] == "oct"
-            and key["alg"] == "A256CTR"
-            and key["ext"] is True
-            and isinstance(key["key_ops"], list)
-            and all(isinstance(op, str) for op in key["key_ops"])
-            and "decrypt" in key["key_ops"]
-            and uri.scheme == "mxc"
+            uri.scheme == "mxc"
             and bool(uri.hostname)
             and uri.username is None
             and bool(uri.path[1:])
             and "/" not in uri.path[1:]
             and not (uri.query or uri.fragment)
-            and all(
-                isinstance(value, str)
-                and len(
-                    b64decode(
-                        value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
-                    )
-                )
-                == size
-                for value, size in (
-                    (key["k"], 32),
-                    (file["hashes"]["sha256"], 32),
-                    (file["iv"], 16),
-                )
-            )
         )
-    except (KeyError, TypeError, ValueError, AttributeError):
+    except (KeyError, TypeError, ValueError):
         return False
 
 

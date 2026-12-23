@@ -607,10 +607,7 @@ class Client:
             metadata.get("membership") == "join"
             and bool(metadata.get("baseline"))
             and room.history_visibility in ("shared", "world_readable")
-            and (
-                session._sliding is None
-                or session._sliding.history_state.get(room_id, False)
-            )
+            and (session._sliding is None or room_id in session._sliding.initial_rooms)
         )
 
     def _invalidate_session_for_member_event(self, room_id: str):
