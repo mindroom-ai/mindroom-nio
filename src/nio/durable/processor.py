@@ -78,6 +78,12 @@ class Processor:
             )
             if room is not None and room_id is not None:
                 if item.section == "invite":
+                    if (
+                        item.event is None
+                        and session._metadata.get(room_id, {}).get("membership")
+                        == "join"
+                    ):
+                        session._history.leave(room_id)
                     session.client.rooms.pop(room_id, None)
                 self.rooms[room_id] = room
                 if item.event is None:

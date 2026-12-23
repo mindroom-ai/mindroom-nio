@@ -398,9 +398,8 @@ class Recovery:
         processor.save()
         # Pre-boundary joined history must not restore a locally revoked room.
         for room_id in processor.rooms:
-            membership = session._metadata[room_id].get("membership")
-            session._history.observe_membership(room_id, membership)
-            if membership in ("leave", "ban"):
+            if session._metadata[room_id].get("membership") in ("leave", "ban"):
+                session._history.leave(room_id)
                 session.client.rooms.pop(room_id, None)
                 session.client.invited_rooms.pop(room_id, None)
         session._crypto.capture()
@@ -474,9 +473,8 @@ class Recovery:
         self._reconcile_absent_leave(response.rooms, state)
         processor.save()
         for room_id in processor.rooms:
-            membership = session._metadata[room_id].get("membership")
-            session._history.observe_membership(room_id, membership)
-            if membership in ("leave", "ban"):
+            if session._metadata[room_id].get("membership") in ("leave", "ban"):
+                session._history.leave(room_id)
                 session.client.rooms.pop(room_id, None)
         session._sliding.commit(response, state)
         for room_id in reset_rooms | self.resets:

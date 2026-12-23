@@ -58,6 +58,8 @@ class HistoryServer:
         self.invites = []
         self.invite_started = asyncio.Event()
         self.release_invite = asyncio.Event()
+        self.join_started = asyncio.Event()
+        self.release_join = asyncio.Event()
 
     def register(self, session):
         client = session.client
@@ -196,6 +198,9 @@ class HistoryServer:
             return web.json_response({})
         if "/join/" in request.path:
             self.events.append("join")
+            self.join_started.set()
+            if self.failure == "hold join":
+                await self.release_join.wait()
             if self.failure == "join":
                 return web.json_response(
                     {"errcode": "M_FORBIDDEN", "error": "Denied", "room_id": ROOM},
@@ -240,6 +245,7 @@ async def rig(tmp_path, request):
             server.release_upload.set()
             server.release_bundle.set()
             server.release_invite.set()
+            server.release_join.set()
             for session in reversed(sessions):
                 await session.close()
                 await session.client.close()
@@ -1431,17 +1437,38 @@ async def test_direct_rejoin_imports_history_after_sync(rig, leave_in_state):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fresh_invite_only", [False, True])
-async def test_membership_boundary_clears_history_acceptance(rig, fresh_invite_only):
+@pytest.mark.parametrize("sync_first", [False, True], ids=["reply-first", "sync-first"])
+async def test_membership_boundary_clears_history_acceptance(
+    rig, fresh_invite_only, sync_first
+):
     server, alice, bob, _ = rig
     await joined_state(alice, "shared", [ENCRYPTION])
     new_history(alice, 1)
     await alice.client.room_invite(ROOM, BOB)
     await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
-    assert isinstance(await bob.client.join(ROOM), JoinResponse)
-    payload = json.loads(response(token="joined", messages=0))
-    payload["rooms"]["join"][ROOM]["state"]["events"] = [member("$join", "join", BOB)]
-    await bob._accept_response(json.dumps(payload).encode())
-    await settle(bob)
+
+    async def sync_join():
+        payload = json.loads(response(token="joined", messages=0))
+        payload["rooms"]["join"][ROOM]["state"]["events"] = [
+            member("$join", "join", BOB)
+        ]
+        await bob._accept_response(json.dumps(payload).encode())
+        await settle(bob)
+
+    if sync_first:
+        server.failure = "hold join"
+        join = asyncio.create_task(bob.client.join(ROOM))
+        try:
+            await asyncio.wait_for(server.join_started.wait(), 5)
+            await sync_join()
+        finally:
+            server.release_join.set()
+            assert isinstance(await join, JoinResponse)
+    else:
+        assert isinstance(await bob.client.join(ROOM), JoinResponse)
+        await receive(bob, "invite-echo", invite=True)
+        assert bob._history.due(ROOM)
+        await sync_join()
     assert bob._history.due(ROOM)
 
     if not fresh_invite_only:
