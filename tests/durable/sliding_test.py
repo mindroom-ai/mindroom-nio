@@ -292,6 +292,7 @@ async def test_sliding_polls_cover_pending_local_membership(tmp_path, scenario):
                 ["m.room.create", ""],
                 ["m.room.power_levels", ""],
                 ["m.room.encryption", ""],
+                ["m.room.history_visibility", ""],
             ]
             assert await drain_sync(session) == []
             assert session._sliding.config.room_subscriptions == {}
