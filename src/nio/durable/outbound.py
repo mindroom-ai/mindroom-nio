@@ -369,11 +369,13 @@ class OutboundCrypto:
                 await self._joined_members(room_id)
 
     async def ensure_keys(self) -> None:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
+        async with self._locked() as http_binding:
             if self.client.should_query_keys:
-                http_binding.check(self.client)
-                await self._keys_query()
+                # A retained query may be for different users.
+                await self._finish_pending(http_binding)
+                if self.client.should_query_keys:
+                    http_binding.check(self.client)
+                    await self._keys_query()
 
     async def request_room_key(
         self, event: MegolmEvent, tx_id: str | None = None
@@ -406,13 +408,14 @@ class OutboundCrypto:
                 list(room.users) if room.members_synced else self.member_cache[room_id]
             )
             assert users is not None
-            if missing := self.crypto.olm.get_missing_sessions(users):
-                http_binding.check(self.client)
-                await self.keys_claim(missing)
             async with self.session._crypto_lock:
                 http_binding.check(self.client)
+                # A retained query may discover devices that need sessions.
                 await self._finish_pending(http_binding)
                 olm = self.crypto.olm
+                if missing := olm.get_missing_sessions(users):
+                    http_binding.check(self.client)
+                    await self._keys_claim(missing)
                 shared_with: set[tuple[str, str]] = set()
                 chunks = olm.share_group_session_parallel(
                     room_id, users, ignore_unverified_devices
