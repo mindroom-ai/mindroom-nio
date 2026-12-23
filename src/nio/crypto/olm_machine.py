@@ -90,6 +90,8 @@ from . import (
 from .key_export import decrypt_and_read, encrypt_and_save
 from .sas import Sas
 
+_EXPORT_SHARED_BY = "io.github.matrix-nio.shared_by"
+
 DecryptedOlmT = (
     RoomKeyBundleEvent
     | RoomKeyEvent
@@ -2186,6 +2188,8 @@ class Olm:
                 "session_id": session.id,
                 "session_key": session.export_session(session.first_known_index),
             }
+            if session.shared_by is not None:
+                payload[_EXPORT_SHARED_BY] = session.shared_by
             session_list.append(payload)
 
         data = json.dumps(session_list).encode()
@@ -2281,6 +2285,14 @@ class Olm:
                 missing = False
                 continue
 
+            shared_by = session_dict.get(_EXPORT_SHARED_BY)
+            if session.forwarding_chain and isinstance(shared_by, str) and shared_by:
+                try:
+                    shared_by.encode()
+                except UnicodeEncodeError:
+                    pass
+                else:
+                    session.shared_by = shared_by
             sessions.append(session)
 
         if missing:

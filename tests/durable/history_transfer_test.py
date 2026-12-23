@@ -56,6 +56,7 @@ class HistoryServer:
         self.query_answer = None
         self.claim_answer = None
         self.invites = []
+        self.joined = {USER: {}}
         self.invite_started = asyncio.Event()
         self.release_invite = asyncio.Event()
         self.join_started = asyncio.Event()
@@ -208,7 +209,7 @@ class HistoryServer:
                 )
             return web.json_response({"room_id": ROOM})
         if request.path.endswith("/joined_members"):
-            return web.json_response({"joined": {USER: {}}})
+            return web.json_response({"joined": self.joined})
         raise AssertionError(request.path)
 
 
@@ -1484,3 +1485,49 @@ async def test_membership_boundary_clears_history_acceptance(
     assert ROOM not in bob._history.invites
     assert not bob._history.due(ROOM)
     assert server.events.count("download") == 0
+
+
+@pytest.mark.asyncio
+async def test_classic_joined_roster_supersedes_stale_invite(rig):
+    server, alice, bob, _ = rig
+    await joined_state(
+        alice,
+        "invited",
+        [ENCRYPTION, visibility("joined"), member("$invited", "invite", BOB)],
+    )
+    assert BOB in alice.client.rooms[ROOM].invited_users
+    assert isinstance(await bob.client.join(ROOM), JoinResponse)
+    server.joined[BOB] = {}
+    content = await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "current"},
+        ignore_unverified_devices=True,
+    )
+    await joined_state(alice, "joined", [member("$bob-joined", "join", BOB)])
+    await receive(bob, "keys", server.inbox[BOB])
+    assert decrypt(bob, content).body == "current"
+
+
+@pytest.mark.asyncio
+async def test_bundle_key_export_reimport_keeps_shared_by(rig, tmp_path):
+    server, alice, bob, reopen = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    assert await accept(bob)
+    runner = asyncio.create_task(bob.run())
+    try:
+        await bob.ack(await history_batch(bob))
+        assert decrypt(bob, old).key_shared_by == USER
+        export = str(tmp_path / "keys.txt")
+        await bob.client.export_keys(export, "example-passphrase")
+        await bob.client.import_keys(export, "example-passphrase")
+        assert decrypt(bob, old).key_shared_by == USER
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+    bob = reopen(BOB)
+    event = decrypt(bob, old)
+    assert event.key_shared_by == USER and not event.verified
