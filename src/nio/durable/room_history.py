@@ -68,9 +68,9 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
         ):
             continue
         claimed = key.get("sender_claimed_keys")
-        signing = claimed.get("ed25519") if isinstance(claimed, dict) else None
+        signing = claimed.get("ed25519", "") if isinstance(claimed, dict) else ""
         session_key, sender_key, session_id = (
-            key.get(field) for field in ("session_key", "sender_key", "session_id")
+            key.get(field, "") for field in ("session_key", "sender_key", "session_id")
         )
         if not all(
             isinstance(value, str) and value.isascii() and value

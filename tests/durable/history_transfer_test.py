@@ -24,6 +24,7 @@ from nio import (
 from nio.crypto import OlmDevice, encrypt_attachment
 from nio.crypto.cross_signing import CrossSigningIdentity, cross_signing_sidecar_path
 from nio.durable import RecordKind
+from nio.durable.codec import restore_event
 from nio.durable.room_history import BUNDLE_AGE, make_bundle
 from nio.exceptions import EncryptionError
 
@@ -309,6 +310,25 @@ async def accept(session):
     )
 
 
+@asynccontextmanager
+async def running(session):
+    runner = asyncio.create_task(session.run())
+    try:
+        yield
+    finally:
+        await session.close()
+        with suppress(asyncio.CancelledError):
+            await runner
+
+
+async def send_history(server, alice, bob, count=1):
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, count)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    return old
+
+
 async def history_batch(session):
     async with asyncio.timeout(8):
         while True:
@@ -317,6 +337,17 @@ async def history_batch(session):
             if any(record.kind == RecordKind.ROOM_HISTORY for record in batch.records):
                 return batch
             await session.ack(batch)
+
+
+def sender_offline(server):
+    identity = server.keys[USER][1]
+    server.query_answer = lambda _: web.json_response(
+        {
+            "device_keys": {USER: {}},
+            "master_keys": {USER: identity.master_key_payload()},
+            "self_signing_keys": {USER: identity.self_signing_key_payload()},
+        }
+    )
 
 
 @pytest.mark.asyncio
@@ -332,16 +363,8 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
     await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
     assert await accept(bob)
     # A logged-out sender's notice must carry both signatures itself.
-    identity = server.keys[USER][1]
-    server.query_answer = lambda _: web.json_response(
-        {
-            "device_keys": {USER: {}},
-            "master_keys": {USER: identity.master_key_payload()},
-            "self_signing_keys": {USER: identity.self_signing_key_payload()},
-        }
-    )
-    runner = asyncio.create_task(bob.run())
-    try:
+    sender_offline(server)
+    async with running(bob):
         batch = await history_batch(bob)
         assert batch.records[0].source == {"sender": USER}
         assert len(list(bob.client.olm.inbound_group_store)) == count
@@ -351,10 +374,6 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
         )
         await bob.ack(batch)
         await bob.wait_for_room_history(ROOM)
-    finally:
-        await bob.close()
-        with suppress(asyncio.CancelledError):
-            await runner
 
 
 @pytest.mark.asyncio
@@ -494,8 +513,7 @@ async def test_history_wait_distinguishes_transient_definite_and_ignored(rig, fa
         )
     elif failure == "no chain":
         server.query_answer = lambda _: web.json_response({"device_keys": {USER: {}}})
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await asyncio.wait_for(bob.wait_for_room_history(ROOM), 5)
         assert not bob.poisoned and not bob._history.pending
         if failure in ("unavailable", "broken query", "missing inviter"):
@@ -508,18 +526,12 @@ async def test_history_wait_distinguishes_transient_definite_and_ignored(rig, fa
             assert bob._history.bundles and "download" not in server.events
         else:
             assert not bob._history.bundles and not bob._history.retry
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
 async def test_quiesce_owns_history_import_until_restart(rig, monkeypatch):
     server, alice, bob, reopen = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     server.failure = "hold download"
     cancelling, release = asyncio.Event(), asyncio.Event()
     starts = 0
@@ -556,24 +568,17 @@ async def test_quiesce_owns_history_import_until_restart(rig, monkeypatch):
         await asyncio.gather(runner, return_exceptions=True)
 
     bob = reopen(BOB)
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await bob.ack(await history_batch(bob))
         assert decrypt(bob, old).body == "old"
         assert server.events.count("download") == 2
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backlog", [True, False], ids=["full-queue", "tiny-limit"])
 async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, backlog):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     await bob.client.join(ROOM)
     if backlog:
         await bob._accept_response(response(token="pending", messages=1))
@@ -600,8 +605,7 @@ async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, ba
 
     monkeypatch.setattr(bob._history, "import_bundle", observe_import)
     monkeypatch.setattr(bob._changed, "wait", observe_wait)
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await asyncio.wait_for(ready.wait(), 5)
         assert decrypt(bob, old).body == "old"
         if backlog:
@@ -610,19 +614,13 @@ async def test_history_notice_waits_for_pending_queue_space(rig, monkeypatch, ba
             await bob.ack(pending)
         await bob.ack(await history_batch(bob))
         assert not bob.poisoned
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("age", [2 * 86_400, BUNDLE_AGE + 1])
 async def test_old_bundle_can_outlive_unaccepted_invite(rig, age):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    await send_history(server, alice, bob)
     (bundle,) = bob._history.bundles.values()
     bundle["received_at"] -= age
     assert await accept(bob)
@@ -636,10 +634,7 @@ async def test_history_survives_join_and_chunk_interruptions(
 ):
     server, alice, bob, reopen = rig
     count = 129 if checkpoint == "second chunk" else 1
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, count)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob, count)
     hit = asyncio.Event()
     original = bob._store.async_transaction
     chunks = 0
@@ -679,29 +674,21 @@ async def test_history_survives_join_and_chunk_interruptions(
     assert len(list(bob.client.olm.inbound_group_store)) == (
         128 if checkpoint == "second chunk" else 0
     )
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await bob.ack(await history_batch(bob))
         assert len(list(bob.client.olm.inbound_group_store)) == count
         assert decrypt(bob, old).body == "old"
         assert server.events.count("join") == (2 if checkpoint == "http join" else 1)
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
 async def test_newer_bundle_survives_older_import(rig):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "notice-1", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     assert await accept(bob)
     await settle(bob)
     server.failure = "hold download"
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await asyncio.wait_for(server.download.wait(), 5)
         new = new_history(alice, 1)
         await alice.client.room_invite(ROOM, BOB)
@@ -720,9 +707,6 @@ async def test_newer_bundle_survives_older_import(rig):
         assert (
             decrypt(bob, old).body == decrypt(bob, new, event_id="$new").body == "old"
         )
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 def make_notice(server, alice, bob):
@@ -788,6 +772,76 @@ def change_at(tree, path, value):
         target = target[field]
     target[path[-1]] = value
     return tree
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_join", [None, ROOM, "#room:example.org"])
+async def test_import_history_from_inviter_and_replace_with_later_direct_key(
+    rig, after_join
+):
+    server, alice, bob, reopen = rig
+    old = new_history(alice, 1)
+    olm = alice.client.olm
+    group = olm.outbound_group_sessions[ROOM]
+    sender_key = olm.account.identity_keys["curve25519"]
+    inbound = olm.inbound_group_store.get(ROOM, sender_key, group.id)
+    notice = make_notice(server, alice, bob)
+    bundle = notice(upload_fixture(server, {"room_keys": [exported(inbound)]}))
+
+    if after_join:
+        await receive(bob, "invite", invite=True)
+        assert isinstance(await bob.client.join(after_join), JoinResponse)
+    records = await receive(bob, "notice", [bundle], invite=not after_join)
+    record = next(record for record in records if record.codec == "room_key_bundle")
+    assert restore_event(record).room_id == ROOM
+    assert "file" not in json.dumps(record.clear)
+    sender_offline(server)
+    if not after_join:
+        assert not bob._history.due(ROOM)
+        server.sync_reply = b'{"next_batch":"before-join"}'
+    async with running(bob):
+        if not after_join:
+            await drain_sync(bob)
+            assert bob.cursor == "before-join" and not server.events
+            assert await accept(bob)
+        batch = await history_batch(bob)
+        assert batch.records[0].source == {"sender": USER}
+        event = decrypt(bob, old)
+        assert (
+            event.body == "old" and event.key_shared_by == USER and not event.verified
+        )
+
+    bob = reopen(BOB)
+    assert await bob.next_batch() == batch
+    await bob.ack(batch)
+    await bob.wait_for_room_history(ROOM)
+
+    def direct_payload(payload):
+        payload["type"] = "m.room_key"
+        del payload["sender_device_keys"]
+        return payload
+
+    key = notice(
+        {
+            "room_id": ROOM,
+            "algorithm": ALGORITHM,
+            "session_id": group.id,
+            "session_key": group.session_key,
+            "m.shared_history": True,
+        },
+        direct_payload,
+    )
+    await receive(bob, "direct", [key])
+    assert decrypt(bob, old).key_shared_by is None
+    new = olm.group_encrypt(
+        ROOM,
+        {"type": "m.room.message", "content": {"msgtype": "m.text", "body": "new"}},
+    )
+    assert decrypt(bob, new, event_id="$new").body == "new"
+    await bob.close()
+    bob = reopen(BOB)
+    assert decrypt(bob, old).body == "old"
+    assert decrypt(bob, new, event_id="$new").body == "new"
 
 
 @pytest.mark.asyncio
@@ -867,8 +921,7 @@ async def test_hostile_bundle_fields_do_not_poison_sync(rig, layer, path):
         ]
         await receive(bob, "malformed", events)
         assert not bob._history.bundles
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         if layer != "olm":
             for index, bad in enumerate(wrong_types):
                 candidate = deepcopy(root if layer == "attachment" else entry)
@@ -888,9 +941,6 @@ async def test_hostile_bundle_fields_do_not_poison_sync(rig, layer, path):
         await receive(bob, "valid", [notice(content)])
         await bob.ack(await history_batch(bob))
         assert decrypt(bob, old).body == "old" and not bob.poisoned
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -949,8 +999,7 @@ async def test_history_rejects_bad_origin_and_attachment(rig, problem):
         return payload
 
     await receive(bob, "bad", [notice(content, break_device)])
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await asyncio.wait_for(bob.wait_for_room_history(ROOM), 5)
         assert not bob._history.bundles and not bob.poisoned
         assert not list(bob.client.olm.inbound_group_store)
@@ -966,9 +1015,6 @@ async def test_history_rejects_bad_origin_and_attachment(rig, problem):
         await receive(bob, "good", [notice(valid)])
         await bob.ack(await history_batch(bob))
         assert decrypt(bob, old).body == "old"
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1014,8 +1060,7 @@ async def test_direct_ratchet_wins_over_disconnected_bundle(rig, direct_first):
     if direct_first:
         await receive(bob, "direct", [direct_key()])
     await receive(bob, "bad", [notice(upload_fixture(server, {"room_keys": [entry]}))])
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         if direct_first:
             await asyncio.wait_for(bob.wait_for_room_history(ROOM), 4)
         else:
@@ -1028,9 +1073,6 @@ async def test_direct_ratchet_wins_over_disconnected_bundle(rig, direct_first):
         assert decrypt(bob, old).body == "old"
         assert decrypt(bob, new, event_id="$new").body == "new"
         assert next(iter(bob.client.olm.inbound_group_store)).shared_by is None
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
     bob = reopen(BOB)
     assert decrypt(bob, new, event_id="$new").body == "new"
 
@@ -1074,17 +1116,8 @@ async def test_invite_bundle_failure_does_not_leave_pending_request(
     assert isinstance(result, RoomInviteResponse)
     assert server.events[-1] == "invite"
     assert alice._crypto._pending() is None
-    server.sync_reply = response(token="after-invite", messages=0)
-    runner = asyncio.create_task(alice.run())
-    try:
-        await drain_sync(alice)
-        assert alice.cursor == "after-invite"
-        assert alice._crypto._pending() is None
-        assert server.events.count("bundle") == attempts
-        assert not alice.poisoned
-    finally:
-        await alice.close()
-        await asyncio.gather(runner, return_exceptions=True)
+    await assert_sync_continues(server, alice)
+    assert server.events.count("bundle") == attempts
 
 
 @pytest.mark.asyncio
@@ -1136,14 +1169,10 @@ async def test_invite_upload_rechecks_recipient_after_crypto_lock_reacquisition(
 
 async def assert_sync_continues(server, session):
     server.sync_reply = response(token="after-invite", messages=0)
-    runner = asyncio.create_task(session.run())
-    try:
+    async with running(session):
         await drain_sync(session)
         assert session.cursor == "after-invite"
         assert not session.poisoned and session._crypto._pending() is None
-    finally:
-        await session.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1311,13 +1340,9 @@ async def test_visibility_change_rotates_when_recipients_differ(rig, initial):
 @pytest.mark.asyncio
 async def test_changed_accepted_invite_does_not_discard_inflight_bundle(rig):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     server.failure = "hold download"
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await bob.client.join(ROOM)
         await asyncio.wait_for(server.download.wait(), 5)
         await bob.client.join(ROOM)
@@ -1325,9 +1350,6 @@ async def test_changed_accepted_invite_does_not_discard_inflight_bundle(rig):
         await bob.ack(await history_batch(bob))
         assert decrypt(bob, old).body == "old"
         assert server.events.count("download") == 2
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1336,10 +1358,7 @@ async def test_replacement_bundle_keeps_saved_progress_after_reopen(
     rig, monkeypatch, during_download
 ):
     server, alice, bob, reopen = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     assert await accept(bob)
     await settle(bob)
     original = bob._store.async_transaction
@@ -1356,26 +1375,18 @@ async def test_replacement_bundle_keeps_saved_progress_after_reopen(
     monkeypatch.setattr(bob._store, "async_transaction", before_publish)
     if during_download:
         server.failure = "hold download"
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         checkpoint = server.download if during_download else saved
         await asyncio.wait_for(checkpoint.wait(), 5)
         await alice.client.room_invite(ROOM, BOB)
         await receive(bob, "replacement", server.inbox.pop(BOB))
         server.release_download.set()
         await asyncio.wait_for(saved.wait(), 5)
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
     bob = reopen(BOB)
     assert decrypt(bob, old).body == "old"
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await bob.ack(await history_batch(bob))
         await asyncio.wait_for(bob.wait_for_room_history(ROOM), 2)
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1383,13 +1394,9 @@ async def test_history_wait_uses_durable_ack_after_caller_cancellation(
     rig, monkeypatch
 ):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    await send_history(server, alice, bob)
     assert await accept(bob)
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         batch = await history_batch(bob)
         started, release, _ = held_commit(monkeypatch, bob._store)
         ack = asyncio.create_task(bob.ack(batch))
@@ -1402,9 +1409,6 @@ async def test_history_wait_uses_durable_ack_after_caller_cancellation(
             release.set()
         await asyncio.wait_for(bob.wait_for_room_history(ROOM), 2)
         assert bob._store.acked_sequence >= batch.sequence
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1506,10 +1510,7 @@ async def test_join_requires_http_success_to_accept_history(rig):
 @pytest.mark.parametrize("leave_in_state", [True, False], ids=["state", "timeline"])
 async def test_direct_rejoin_imports_history_after_sync(rig, leave_in_state):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     assert isinstance(await bob.client.join(ROOM), JoinResponse)
 
     payload = json.loads(response(token="joined", messages=0))
@@ -1525,14 +1526,10 @@ async def test_direct_rejoin_imports_history_after_sync(rig, leave_in_state):
     await settle(bob)
     assert bob._history.due(ROOM)
 
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         batch = await history_batch(bob)
         await bob.ack(batch)
         assert decrypt(bob, old).body == "old"
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -1542,10 +1539,7 @@ async def test_membership_boundary_clears_history_acceptance(
     rig, fresh_invite_only, order
 ):
     server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    await send_history(server, alice, bob)
 
     async def sync_join():
         await joined_state(bob, "joined", [member("$join", "join", BOB)])
@@ -1612,22 +1606,15 @@ async def test_classic_joined_roster_supersedes_stale_invite(rig):
 @pytest.mark.asyncio
 async def test_bundle_key_export_reimport_keeps_shared_by(rig, tmp_path):
     server, alice, bob, reopen = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    old = new_history(alice, 1)
-    await alice.client.room_invite(ROOM, BOB)
-    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    old = await send_history(server, alice, bob)
     assert await accept(bob)
-    runner = asyncio.create_task(bob.run())
-    try:
+    async with running(bob):
         await bob.ack(await history_batch(bob))
         assert decrypt(bob, old).key_shared_by == USER
         export = str(tmp_path / "keys.txt")
         await bob.client.export_keys(export, "example-passphrase")
         await bob.client.import_keys(export, "example-passphrase")
         assert decrypt(bob, old).key_shared_by == USER
-    finally:
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
     bob = reopen(BOB)
     event = decrypt(bob, old)
     assert event.key_shared_by == USER and not event.verified
