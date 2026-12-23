@@ -380,7 +380,6 @@ def test_waiting_share_and_signed_claim_survive_restart(tmp_path, trusted):
                 claim,
                 {
                     "one_time_keys": {
-                        "@other:example.org": [],
                         USER: {"OTHER": {f"signed_curve25519:{key_id}": signed_key}},
                     }
                 },
@@ -565,10 +564,11 @@ def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
                 request,
                 {
                     "one_time_keys": {
+                        "@other:example.org": [],
                         USER: {
                             "BAD": malformed_claim,
                             "OTHER": dict([next(iter(keys["one_time_keys"].items()))]),
-                        }
+                        },
                     }
                 },
             )

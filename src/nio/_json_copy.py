@@ -22,15 +22,21 @@ def decode_event_json(body: bytes) -> Any:
     """Keep event JSON encodable without changing valid surrogate pairs."""
     if b"\\ud" in body or b"\\uD" in body:
         body = _SURROGATE_ESCAPE.sub(_replace_surrogate, body)
-    options = {"parse_float": _finite_float, "parse_constant": lambda _: None}
     try:
-        return json.loads(body, **options)
+        return json.loads(
+            body, parse_float=_finite_float, parse_constant=lambda _: None
+        )
     except RecursionError:
         pass
     except ValueError as error:
         if "for integer string conversion" not in str(error):
             raise
-    return json.loads(_limit_depth(body), parse_int=_bounded_int, **options)
+    return json.loads(
+        _limit_depth(body),
+        parse_int=_bounded_int,
+        parse_float=_finite_float,
+        parse_constant=lambda _: None,
+    )
 
 
 def _bounded_int(value: str) -> int | None:

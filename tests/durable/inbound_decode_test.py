@@ -1,6 +1,7 @@
 """Unexpected event content must not interrupt the rest of a durable response."""
 
 import json
+from dataclasses import replace
 
 import pytest
 from aiohttp import web
@@ -86,16 +87,16 @@ def encrypted_payload(session, variation):
         ),
         ("timeline", {"content": None}),
         ("json-limit", {"value": "__large_integer__"}),
-        ("json-limit", {"value": "__deep_value__"}),
+        ("json-limit", {"value": "__deep_value__", "int": "__large_integer__"}),
         ("oversized-to-device", {"value": "x" * 3000}),
     ],
 )
 async def test_durable_sync_keeps_well_formed_siblings(
     tmp_path, sliding, kind, content
 ):
-    config = DurableSyncConfig(
-        max_batch_bytes=1024, sliding=settings().sliding if sliding else None
-    )
+    config = settings() if sliding else DurableSyncConfig()
+    if kind == "oversized-to-device":
+        config = replace(config, max_batch_bytes=1024)
     session = open_session(tmp_path, config=config)
     body = json.loads(window("$message-0") if sliding else response())
     if sliding:
