@@ -91,6 +91,14 @@ def encrypted_payload(session, variation):
         ("timeline", {"content": None}),
         ("m.sticker", None),
         ("account-data", {"value": "__deep_value__"}),
+        (
+            "m.tag",
+            {
+                "tags": {
+                    "m.favourite": {"order": 0.5, "org.example.extra": "__deep_value__"}
+                }
+            },
+        ),
         ("json-limit", {"value": "__large_integer__"}),
         ("json-limit", {"value": "__deep_value__", "int": "__large_integer__"}),
         ("oversized-to-device", {"value": "x" * 3000}),
@@ -122,9 +130,14 @@ async def test_durable_sync_keeps_well_formed_siblings(
         sticker = message("$other") | {"type": kind}
         del sticker["content"]
         timeline.insert(0, sticker)
-    elif kind == "account-data":
+    elif kind in ("account-data", "m.tag"):
         events = [{"type": kind, "content": content}]
-        if sliding:
+        if kind == "m.tag":
+            if sliding:
+                body["extensions"]["account_data"] = {"rooms": {ROOM: events}}
+            else:
+                body["rooms"]["join"][ROOM]["account_data"] = {"events": events}
+        elif sliding:
             body["extensions"]["account_data"] = {"global": events}
         else:
             body["account_data"] = {"events": events}
@@ -209,6 +222,13 @@ async def test_durable_sync_keeps_well_formed_siblings(
         if special_kind == "m.sticker":
             [record] = [r for r in records if r.source.get("type") == special_kind]
             assert isinstance(restore_event(record), BadEvent)
+        if special_kind == "m.tag":
+            [record] = [r for r in records if r.source.get("type") == special_kind]
+            assert record.kind == RecordKind.ROOM_ACCOUNT_DATA
+            for tags in (restore_event(record).tags, reopened.client.rooms[ROOM].tags):
+                assert (
+                    json.dumps(tags["m.favourite"]["org.example.extra"]) == NESTED_VALUE
+                )
         if special_kind in ("json-limit", "account-data"):
             [record] = [r for r in records if r.source.get("type") == special_kind]
             if special_kind == "account-data":

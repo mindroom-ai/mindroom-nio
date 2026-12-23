@@ -7,6 +7,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from typing import Any
 
+from .._json_copy import copy_json
 from ..events import DefaultLevels, PowerLevels
 from ..responses import RoomSummary
 from ..rooms import MatrixInvitedRoom, MatrixRoom
@@ -25,7 +26,6 @@ _ROOM_FIELDS = (
     "encrypted",
     "room_avatar_url",
     "fully_read_marker",
-    "tags",
     "unread_notifications",
     "unread_highlights",
     "replacement_room",
@@ -44,8 +44,9 @@ def encode_room(
     Set members_complete only when the caller has persisted the full member
     list. The live room's flag alone does not prove that disk has those rows.
     """
-    metadata = {field: deepcopy(getattr(room, field)) for field in _ROOM_FIELDS}
+    metadata = {field: getattr(room, field) for field in _ROOM_FIELDS}
     metadata.update(
+        tags=copy_json(room.tags),
         invited=isinstance(room, MatrixInvitedRoom),
         membership=membership,
         membership_epoch=membership_epoch,
@@ -84,7 +85,9 @@ def restore_room(
     room = cls(room_id, metadata["own_user_id"])
     for field in _ROOM_FIELDS:
         if field in metadata:
-            setattr(room, field, deepcopy(metadata[field]))
+            setattr(room, field, metadata[field])
+    if "tags" in metadata:
+        room.tags = copy_json(metadata["tags"])
     for field in ("parents", "children", "creators"):
         setattr(room, field, set(metadata.get(field, ())))
     levels = metadata.get("power_levels", {})
