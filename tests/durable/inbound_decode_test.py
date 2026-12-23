@@ -251,8 +251,9 @@ async def test_durable_sync_keeps_well_formed_siblings(
 
 
 def test_decode_recovers_from_recursion_limit():
-    # Exceed both the Python recursion limit and newer JSON decoder limits.
-    body = b'{"value":' + b"[" * 100_000 + b"0" + b"]" * 100_000 + b',"next":1}'
+    # Python 3.14 bounds JSON depth by stack size, so go far beyond common stacks.
+    depth = 1_000_000
+    body = b'{"value":' + b"[" * depth + b"0" + b"]" * depth + b',"next":1}'
     with pytest.raises(RecursionError):
         json.loads(body)
     decoded = decode_event_json(body)
