@@ -1,7 +1,7 @@
 """Receive Olm bundles, pair them with local join intents, and import room keys.
 
-Olm calls receive inside sync capture. The membership transaction calls accept;
-run and direct joins call kick after committing that state.
+Sync capture and accepted invites stage durable work; the sync runner owns
+one importer that wakes after those changes commit.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from contextlib import suppress
 from functools import partial
 from sqlite3 import Error as DatabaseError
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import vodozemac
@@ -64,23 +64,23 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
         if (
             not isinstance(key, dict)
             or key.get("room_id") != room
-            or key.get("algorithm") != "m.megolm.v1.aes-sha2"
+            or key.get("algorithm") != Olm._megolm_algorithm
         ):
             continue
         claimed = key.get("sender_claimed_keys")
         signing = claimed.get("ed25519") if isinstance(claimed, dict) else None
-        values: list[Any] = [
+        session_key, sender_key, session_id = (
             key.get(field) for field in ("session_key", "sender_key", "session_id")
-        ] + [signing]
+        )
         if not all(
-            isinstance(value, str) and value.isascii() and value for value in values
+            isinstance(value, str) and value.isascii() and value for value in (session_key, signing, sender_key, session_id)
         ):
             continue
         try:
             session = InboundGroupSession.import_session(
-                values[0],
-                values[3],
-                values[1],
+                session_key,
+                signing,
+                sender_key,
                 room,
                 [bundle["sender_key"]],
                 shared_history=True,
@@ -88,7 +88,7 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
             )
         except vodozemac.SessionKeyDecodeException:
             continue
-        if session.id == values[2]:
+        if session.id == session_id:
             keys.append(session)
     logger.debug("Room history bundle withheld %d keys", len(root.get("withheld", [])))
     return keys
@@ -135,7 +135,6 @@ class History:
             for record in decode_records(body)
             if record.kind == RecordKind.ROOM_HISTORY
         }
-        self.task: asyncio.Task[None] | None = None
         self.retry: dict[str, tuple[int, float]] = {}
         self.wake = asyncio.Event()
         session._crypto.olm.on_key_bundle = self.receive
@@ -187,12 +186,15 @@ class History:
         if self.invites.pop(room, None) is not None:
             self.write("history_invite", room, None)
 
+    def transaction(self, phase: str = "history"):
+        return self.session._store.async_transaction(
+            phase=phase, on_body_error=self.session._poison
+        )
+
     async def accept_direct(self, room: str, sender: str) -> None:
-        async with self.session._store.async_transaction(
-            phase="history", on_body_error=self.session._poison
-        ):
+        async with self.transaction():
             self.accept(room, sender, direct=True)
-        self.kick()
+        self.wake.set()
         self.session._changed.set()
 
     def due(self, room: str) -> tuple[str, dict] | None:
@@ -223,32 +225,16 @@ class History:
                 if now - value[timestamp] >= age:
                     yield kind, entries, key, value
 
-    def kick(self) -> None:
-        """Wake the importer without holding the sync poll open."""
-        if self.session._running is None or self.session.closing:
-            return
-        if self.task is not None:
-            if not self.task.done():
-                self.wake.set()
-                return
-            if self.task.exception() is not None:
-                return  # The runner owns reporting and teardown.
-        if any(self.due(room) for room in self.invites) or next(
-            self.expired(time()), None
-        ):
-            self.task = asyncio.create_task(self.run())
-
     async def run(self) -> None:
-        """Process due bundles until idle, backing off on transient errors."""
+        """Process due bundles serially, sleeping when idle or backing off."""
         session = self.session
         while not session.closing:
             await session._make_durable()
+            self.wake.clear()
             now = time()
             expired = list(self.expired(now))
             if expired:
-                async with session._store.async_transaction(
-                    phase="history", on_body_error=session._poison
-                ):
+                async with self.transaction():
                     for kind, entries, key, value in expired:
                         if entries.get(key) is value:
                             self.write(kind, key, None)
@@ -258,17 +244,16 @@ class History:
             delays = []
             for room in list(self.invites):
                 if due := self.due(room):
-                    attempt, deadline = self.retry.get(due[0], (0, 0))
+                    key, bundle = due
+                    attempt, deadline = self.retry.get(key, (0, 0))
                     if deadline <= now:
-                        await self.import_bundle(room, *due, attempt)
+                        await self.import_bundle(room, key, bundle, attempt)
                         break
                     delays.append(deadline - now)
             else:
-                if not delays:
-                    return
-                self.wake.clear()
                 with suppress(TimeoutError):
-                    await asyncio.wait_for(self.wake.wait(), min(delays))
+                    async with asyncio.timeout(min(delays, default=None)):
+                        await self.wake.wait()
 
     async def query_devices(self, user: str) -> KeysQueryResponse:
         """Read fresh device keys without retaining an HTTP request."""
@@ -351,13 +336,11 @@ class History:
             session._changed.set()
             return
         saved = bundle.get("saved", False)
-        for offset in range(0, len(keys), CHUNK):
-            async with session._store.async_transaction(
-                phase="history_keys", on_body_error=session._poison
-            ):
+        for chunk in chunks(keys, CHUNK):
+            async with self.transaction("history_keys"):
                 if self.invites.get(room) is not invite or not self.due(room):
                     break
-                for inbound in keys[offset : offset + CHUNK]:
+                for inbound in chunk:
                     saved |= (
                         session._crypto.olm.merge_inbound_group_session(inbound)
                         is not None
@@ -367,9 +350,7 @@ class History:
                     current["saved"] = True
                     self.write("history_bundle", key, current)
             await asyncio.sleep(0)
-        async with session._store.async_transaction(
-            phase="history", on_body_error=session._poison
-        ):
+        async with self.transaction():
             if (
                 self.bundles.get(key) is bundle
                 and self.invites.get(room) is invite

@@ -270,7 +270,7 @@ async def receive(session, token, events=(), *, invite=False, inviter=USER):
     await session._accept_response(json.dumps(payload).encode())
     records = await settle(session)
     # This fixture injects the poll response without returning to the runner.
-    session._history.kick()
+    session._history.wake.set()
     return records
 
 
@@ -511,6 +511,59 @@ async def test_history_wait_distinguishes_transient_definite_and_ignored(rig, fa
             assert bob._history.bundles and "download" not in server.events
         else:
             assert not bob._history.bundles and not bob._history.retry
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_quiesce_owns_history_import_until_restart(rig, monkeypatch):
+    server, alice, bob, reopen = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    server.failure = "hold download"
+    cancelling, release = asyncio.Event(), asyncio.Event()
+    starts = 0
+    original = bob._history.run
+
+    async def observe_importer():
+        nonlocal starts
+        starts += 1
+        try:
+            await original()
+        except asyncio.CancelledError:
+            cancelling.set()
+            await release.wait()
+            raise
+
+    monkeypatch.setattr(bob._history, "run", observe_importer)
+    runner = asyncio.create_task(bob.run())
+    stopping = None
+    try:
+        async with asyncio.timeout(5):
+            await bob.client.join(ROOM)
+            await server.download.wait()
+            stopping = asyncio.create_task(bob.quiesce())
+            await cancelling.wait()
+            await bob.client.join(ROOM)
+            await asyncio.sleep(0)
+            assert starts == 1
+    finally:
+        release.set()
+        server.release_download.set()
+        if stopping is not None:
+            await stopping
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+    bob = reopen(BOB)
+    runner = asyncio.create_task(bob.run())
+    try:
+        await bob.ack(await history_batch(bob))
+        assert decrypt(bob, old).body == "old"
+        assert server.events.count("download") == 2
     finally:
         await bob.close()
         await asyncio.gather(runner, return_exceptions=True)

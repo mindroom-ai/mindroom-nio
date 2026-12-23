@@ -501,6 +501,7 @@ class DurableSync:
         self._running = running
         self._run_done = run_done
         self._history.retry.clear()
+        importer = asyncio.create_task(self._history.run())
         # Polls use timeout 0 until this run accepts a response, so a started
         # or restarted client is ready without waiting out a quiet long poll.
         accepted = False
@@ -508,7 +509,7 @@ class DurableSync:
             while not self._closing:
                 # Wait here rather than in the poll, which _poison() cancels.
                 await self._make_durable()
-                self._history.kick()
+                self._history.wake.set()
                 if self._store.has_batches():
                     self._changed.clear()
                     await self._changed.wait()
@@ -638,12 +639,10 @@ class DurableSync:
                 accepted = True
         finally:
             try:
-                if task := self._history.task:
-                    self._history.task = None
-                    task.cancel()
-                    (result,) = await asyncio.gather(task, return_exceptions=True)
-                    if isinstance(result, Exception):
-                        logger.error("Room history task failed", exc_info=result)
+                importer.cancel()
+                (result,) = await asyncio.gather(importer, return_exceptions=True)
+                if isinstance(result, Exception):
+                    logger.error("Room history task failed", exc_info=result)
             finally:
                 self._running = None
                 self._run_done = None
@@ -924,7 +923,7 @@ class DurableSync:
             )
             intent["sequence"] = batch.sequence
             self._store.save_local_intent(intent)
-        self._history.kick()
+        self._history.wake.set()
         self._changed.set()
         return True
 
