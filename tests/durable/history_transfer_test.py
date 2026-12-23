@@ -23,7 +23,7 @@ from .client_test import ROOM, USER, open_session, response
 from .history_test import visibility
 from .recipient_send_test import ENCRYPTION
 from .recovery_test import member
-from .runner_test import homeserver
+from .runner_test import drain_sync, homeserver
 from .sliding_test import settle
 
 BOB = "@bob:example.org"
@@ -38,6 +38,9 @@ class HistoryServer:
         self.events = []
         self.failure = None
         self.stop = asyncio.Event()
+        self.sync_reply = None
+        self.bundle_started = asyncio.Event()
+        self.release_bundle = asyncio.Event()
         self.upload = asyncio.Event()
         self.release_upload = asyncio.Event()
         self.download = asyncio.Event()
@@ -62,6 +65,9 @@ class HistoryServer:
         self.keys[user] = (keys, identity)
 
     async def sync(self, request):
+        if self.sync_reply is not None:
+            reply, self.sync_reply = self.sync_reply, None
+            return web.Response(body=reply)
         await self.stop.wait()
         return web.json_response({"next_batch": "unused"})
 
@@ -135,6 +141,10 @@ class HistoryServer:
             return web.Response(body=self.media[int(request.path.split("/")[-1]) - 1])
         if "/sendToDevice/" in request.path:
             self.events.append("bundle")
+            self.bundle_started.set()
+            if self.failure == "hold bundle":
+                await self.release_bundle.wait()
+                return web.json_response({})
             if self.failure == "bundle":
                 return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
             if self.failure == "bundle retry":
@@ -188,6 +198,7 @@ async def rig(tmp_path):
             server.stop.set()
             server.release_download.set()
             server.release_upload.set()
+            server.release_bundle.set()
             for session in reversed(sessions):
                 await session.close()
                 await session.client.close()
@@ -307,7 +318,6 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
         "not signed",
         "unsigned recipient",
         "upload",
-        "bundle",
         "invite",
     ],
 )
@@ -874,48 +884,55 @@ async def test_direct_ratchet_wins_over_disconnected_bundle(rig, direct_first):
 
 
 @pytest.mark.asyncio
-async def test_refused_retained_bundle_is_not_replayed_again(rig):
-    server, alice, _, reopen = rig
+@pytest.mark.parametrize(
+    "failure, attempts",
+    [("bundle", 1), ("bundle retry", 5), ("hold bundle", 1)],
+    ids=["refused", "retries-exhausted", "deadline"],
+)
+async def test_invite_bundle_failure_does_not_leave_pending_request(
+    rig, monkeypatch, failure, attempts
+):
+    server, alice, _, _ = rig
     await joined_state(alice, "shared", [ENCRYPTION])
     new_history(alice, 1)
-    server.failure = "bundle retry"
-    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
-    assert alice._crypto._pending()[0].kind == "history_bundle"
-    await alice.close()
-    alice = reopen(USER)
-    server.failure = "bundle"
-    await alice._outbound.maintain()
+    server.failure = failure
+    if failure == "hold bundle":
+        original_timeout = asyncio.timeout
+        deadlines = []
+
+        def capture_timeout(delay):
+            deadline = original_timeout(delay)
+            if delay == 60:
+                deadlines.append(deadline)
+            return deadline
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "timeout", capture_timeout)
+            invite = asyncio.create_task(alice.client.room_invite(ROOM, BOB))
+            try:
+                await asyncio.wait_for(server.bundle_started.wait(), 5)
+                (deadline,) = deadlines
+                deadline.reschedule(asyncio.get_running_loop().time())
+                result = await asyncio.wait_for(invite, 5)
+                assert deadline.expired()
+            finally:
+                server.release_bundle.set()
+    else:
+        result = await alice.client.room_invite(ROOM, BOB)
+    assert isinstance(result, RoomInviteResponse)
+    assert server.events[-1] == "invite"
     assert alice._crypto._pending() is None
-    events = server.events[:]
-    await alice._outbound.maintain()
-    assert server.events == events
-
-
-@pytest.mark.asyncio
-async def test_joined_visibility_rotates_even_without_history_mark_change(rig):
-    server, alice, _, _ = rig
-    await joined_state(
-        alice,
-        "invited",
-        [ENCRYPTION, visibility("invited"), member("$invite", "invite", BOB)],
-    )
-    first = await alice.client.room_encrypt(
-        ROOM,
-        "m.room.message",
-        {"msgtype": "m.text", "body": "invited"},
-        ignore_unverified_devices=True,
-    )
-    assert len(server.inbox[BOB]) == 1
-    # Same shareable mark ('false'), but invitees must lose access immediately.
-    await joined_state(alice, "joined", [visibility("joined")])
-    second = await alice.client.room_encrypt(
-        ROOM,
-        "m.room.message",
-        {"msgtype": "m.text", "body": "joined"},
-        ignore_unverified_devices=True,
-    )
-    assert first["session_id"] != second["session_id"]
-    assert len(server.inbox[BOB]) == 1
+    server.sync_reply = response(token="after-invite", messages=0)
+    runner = asyncio.create_task(alice.run())
+    try:
+        await drain_sync(alice)
+        assert alice.cursor == "after-invite"
+        assert alice._crypto._pending() is None
+        assert server.events.count("bundle") == attempts
+        assert not alice.poisoned
+    finally:
+        await alice.close()
+        await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.asyncio

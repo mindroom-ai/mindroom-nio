@@ -2420,8 +2420,6 @@ class AsyncClient(Client):
                 while self.olm.should_share_group_session(
                     room_id,
                     self._room_shares_history(room_id),
-                    invited_recipients=durable is None
-                    or room.history_visibility != "joined",
                 ):
                     awaited = True
                     if durable is not None:
@@ -2448,8 +2446,6 @@ class AsyncClient(Client):
                         or self.olm.should_share_group_session(
                             room_id,
                             self._room_shares_history(room_id),
-                            invited_recipients=durable is None
-                            or room.history_visibility != "joined",
                         )
                         or (
                             not room.members_synced

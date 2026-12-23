@@ -1807,11 +1807,7 @@ class Olm:
         self.create_outbound_group_session(room_id)
 
     def should_share_group_session(
-        self,
-        room_id: str,
-        shared_history: bool = False,
-        *,
-        invited_recipients: bool = True,
+        self, room_id: str, shared_history: bool = False
     ) -> bool:
         """Should the client share a group session.
 
@@ -1827,7 +1823,6 @@ class Olm:
             bool(session.expired)
             or not session.shared
             or session.shared_history != shared_history
-            or session.invited_recipients != invited_recipients
         )
 
     def group_encrypt(
@@ -1869,7 +1864,6 @@ class Olm:
         ignore_unverified_devices: bool = False,
         *,
         shared_history: bool = False,
-        invited_recipients: bool = True,
     ) -> Iterator[tuple[set[tuple[str, str]], dict[str, Any]]]:
         logger.info(f"Sharing group session for room {room_id}")
 
@@ -1878,11 +1872,9 @@ class Olm:
             group_session is None
             or group_session.shared
             or group_session.shared_history != shared_history
-            or group_session.invited_recipients != invited_recipients
         ):
             self.create_outbound_group_session(room_id, shared_history)
             group_session = self.outbound_group_sessions[room_id]
-            group_session.invited_recipients = invited_recipients
 
         key_content = {
             "algorithm": self._megolm_algorithm,

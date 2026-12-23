@@ -30,7 +30,6 @@ from ..responses import (
 )
 from .codec import freeze_event
 from .crypto import CryptoRequest
-from .transport import HttpError
 
 if TYPE_CHECKING:
     from ..client.async_client import _HttpBinding
@@ -131,25 +130,14 @@ class OutboundCrypto:
         if self._unsent_check is not None and self._unsent_check[0] == request:
             # From the first attempt on, retries use the exact retained request.
             self._unsent_check = None
-        try:
-            body = await self.session._transport.request(
-                request.method, request.path, request.body
-            )
-        except HttpError as error:
-            if (
-                request.kind != "history_bundle"
-                or error.status in (408, 429)
-                or error.status >= 500
-            ):
-                raise
-            async with self.async_transaction():
-                self.crypto.discard_unsent_to_device(request)
-            return ErrorResponse(str(error), error.errcode, http_status=error.status)
+        body = await self.session._transport.request(
+            request.method, request.path, request.body
+        )
         decoded = json.loads(body)
-        if not isinstance(decoded, dict):
-            raise LocalProtocolError("invalid durable crypto response")
         async with self.async_transaction():
             response, observations = self.crypto.apply(request, decoded)
+            if isinstance(response, ErrorResponse):
+                raise LocalProtocolError("invalid durable crypto response")
             if observations:
                 self.session._publish_records(
                     tuple(
@@ -157,8 +145,6 @@ class OutboundCrypto:
                         for event in observations
                     )
                 )
-        if isinstance(response, ErrorResponse):
-            raise LocalProtocolError("invalid durable crypto response")
         self.session._changed.set()
         return response
 
@@ -429,7 +415,6 @@ class OutboundCrypto:
                     "room membership changed before sharing"
                 )
             shared_history = self.client._room_shares_history(room_id)
-            invited_recipients = room.history_visibility != "joined"
             if (
                 untracked := users
                 & room.invited_users.keys() - self.crypto.olm.tracked_users
@@ -448,14 +433,12 @@ class OutboundCrypto:
                     sorted(users),
                     ignore_unverified_devices,
                     shared_history=shared_history,
-                    invited_recipients=invited_recipients,
                 )
                 group = None
 
                 def check_recipients() -> None:
                     if (
                         current_recipients() != users
-                        or (room.history_visibility != "joined") != invited_recipients
                         or self.client._room_shares_history(room_id) != shared_history
                         or (
                             group is not None
