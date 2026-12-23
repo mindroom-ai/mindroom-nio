@@ -38,6 +38,8 @@ class HistoryServer:
         self.events = []
         self.failure = None
         self.stop = asyncio.Event()
+        self.upload = asyncio.Event()
+        self.release_upload = asyncio.Event()
         self.download = asyncio.Event()
         self.release_download = asyncio.Event()
         self.query_answer = None
@@ -112,6 +114,9 @@ class HistoryServer:
         if request.path.endswith("/upload"):
             self.events.append("upload")
             assert request.content_type == "application/octet-stream"
+            self.upload.set()
+            if self.failure == "hold upload":
+                await self.release_upload.wait()
             if self.failure == "upload":
                 return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
             self.media.append(await request.read())
@@ -141,6 +146,9 @@ class HistoryServer:
                     for value in devices.values()
                 )
             return web.json_response({})
+        if "/send/m.room.encrypted/" in request.path:
+            self.events.append("send")
+            return web.json_response({"event_id": "$sent"})
         if request.path.endswith("/invite"):
             self.events.append("invite")
             self.invite = await request.json()
@@ -179,14 +187,17 @@ async def rig(tmp_path):
         finally:
             server.stop.set()
             server.release_download.set()
+            server.release_upload.set()
             for session in reversed(sessions):
                 await session.close()
                 await session.client.close()
 
 
-async def joined_state(session, token, state):
+async def joined_state(session, token, state, room_id=ROOM):
     payload = json.loads(response(token=token, messages=0))
-    payload["rooms"]["join"][ROOM]["state"]["events"].extend(state)
+    room = payload["rooms"]["join"].pop(ROOM)
+    room["state"]["events"].extend(state)
+    payload["rooms"]["join"][room_id] = room
     await session._accept_response(json.dumps(payload).encode())
     await settle(session)
 
@@ -905,3 +916,50 @@ async def test_joined_visibility_rotates_even_without_history_mark_change(rig):
     )
     assert first["session_id"] != second["session_id"]
     assert len(server.inbox[BOB]) == 1
+
+
+@pytest.mark.asyncio
+async def test_invite_upload_does_not_block_encrypted_send_to_another_room(rig):
+    server, alice, _, _ = rig
+    other_room = "!other:example.org"
+    await joined_state(alice, "shared", [ENCRYPTION])
+    await joined_state(alice, "other", [ENCRYPTION], room_id=other_room)
+    new_history(alice, 1)
+    server.failure = "hold upload"
+    invite = asyncio.create_task(alice.client.room_invite(ROOM, BOB))
+    try:
+        await asyncio.wait_for(server.upload.wait(), 5)
+        result = await asyncio.wait_for(
+            alice.client.room_send(
+                other_room,
+                "m.room.message",
+                {"msgtype": "m.text", "body": "not blocked"},
+            ),
+            4,
+        )
+        assert result.event_id == "$sent"
+        assert not invite.done()
+    finally:
+        server.release_upload.set()
+        assert isinstance(await invite, RoomInviteResponse)
+    assert (
+        server.events.index("upload")
+        < server.events.index("send")
+        < server.events.index("bundle")
+    )
+
+
+@pytest.mark.asyncio
+async def test_invite_upload_rechecks_recipient_after_crypto_lock_reacquisition(rig):
+    server, alice, _, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    server.failure = "hold upload"
+    invite = asyncio.create_task(alice.client.room_invite(ROOM, BOB))
+    try:
+        await asyncio.wait_for(server.upload.wait(), 5)
+        assert alice.client.blacklist_device(alice.client.device_store[BOB]["BOB"])
+    finally:
+        server.release_upload.set()
+        assert isinstance(await invite, RoomInviteResponse)
+    assert server.events == ["query", "upload", "invite"]
