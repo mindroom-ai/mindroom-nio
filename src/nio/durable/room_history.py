@@ -193,7 +193,7 @@ class History:
         )
 
     async def accept_direct(
-        self, invite: MatrixInvitedRoom, previous: dict | None
+        self, invite: MatrixInvitedRoom, sender: str, previous: dict | None
     ) -> None:
         room = invite.room_id
         async with self.transaction():
@@ -201,18 +201,18 @@ class History:
             # Sync may confirm the join before the HTTP reply. An invite still
             # showing in sync must be the same one this request accepted.
             if (
-                not invite.inviter
-                or self.invites.get(room) is not previous
+                self.invites.get(room) is not previous
                 or not (
                     membership == "join"
                     or (
                         membership == "invite"
+                        and invite.inviter == sender
                         and self.session.client.invited_rooms.get(room) is invite
                     )
                 )
             ):
                 return
-            self.accept(room, invite.inviter, direct=True)
+            self.accept(room, sender, direct=True)
         self.wake.set()
         self.session._changed.set()
 

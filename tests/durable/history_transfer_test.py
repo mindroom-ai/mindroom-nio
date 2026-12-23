@@ -1584,6 +1584,21 @@ async def test_membership_boundary_clears_history_acceptance(
 
 
 @pytest.mark.asyncio
+async def test_direct_join_does_not_adopt_another_inviter_while_waiting(rig):
+    server, _, bob, _ = rig
+    await receive(bob, "first-invite", invite=True)
+    server.failure = "hold join"
+    join = asyncio.create_task(bob.client.join(ROOM))
+    try:
+        await asyncio.wait_for(server.join_started.wait(), 5)
+        await receive(bob, "second-invite", invite=True, inviter="@carol:example.org")
+    finally:
+        server.release_join.set()
+        assert isinstance(await join, JoinResponse)
+    assert ROOM not in bob._history.invites
+
+
+@pytest.mark.asyncio
 async def test_classic_joined_roster_supersedes_stale_invite(rig):
     server, alice, bob, _ = rig
     await joined_state(
