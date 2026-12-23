@@ -314,6 +314,8 @@ async def accept(session):
 async def running(session):
     runner = asyncio.create_task(session.run())
     try:
+        # Let run register before the body can finish without suspending.
+        await asyncio.sleep(0)
         yield
     finally:
         await session.close()
