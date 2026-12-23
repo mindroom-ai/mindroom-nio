@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from copy import copy
 from datetime import datetime, timedelta
 from json.decoder import JSONDecodeError
@@ -47,6 +47,7 @@ from ..events import (
     KeyVerificationStart,
     MegolmEvent,
     OlmEvent,
+    RoomKeyBundleEvent,
     RoomKeyEvent,
     RoomKeyRequest,
     RoomKeyRequestCancellation,
@@ -54,6 +55,7 @@ from ..events import (
     UnknownToDeviceEvent,
     validate_or_badevent,
 )
+from ..events.to_device import valid_bundle_file
 from ..exceptions import (
     EncryptionError,
     GroupEncryptionError,
@@ -85,11 +87,17 @@ from . import (
     TrustState,
     logger,
 )
-from .cross_signing import verify_json
 from .key_export import decrypt_and_read, encrypt_and_save
 from .sas import Sas
 
-DecryptedOlmT = RoomKeyEvent | BadEvent | UnknownBadEvent | UnknownToDeviceEvent | None
+DecryptedOlmT = (
+    RoomKeyBundleEvent
+    | RoomKeyEvent
+    | BadEvent
+    | UnknownBadEvent
+    | UnknownToDeviceEvent
+    | None
+)
 
 
 def chunks(lst, n):
@@ -144,6 +152,7 @@ class KeyShareError(Exception):
 
 
 class Olm:
+    on_key_bundle: Callable[[str, str, str, dict, dict], None] | None = None
     _olm_algorithm = "m.olm.v1.curve25519-aes-sha2"
     _megolm_algorithm = "m.megolm.v1.aes-sha2"
     _algorithms = [_olm_algorithm, _megolm_algorithm]
@@ -341,25 +350,6 @@ class Olm:
 
         return True
 
-    def own_device_keys(self) -> dict[str, Any]:
-        device_keys = {
-            "algorithms": self._algorithms,
-            "device_id": self.device_id,
-            "user_id": self.user_id,
-            "keys": {
-                "curve25519:"
-                + self.device_id: self.account.identity_keys["curve25519"],
-                "ed25519:" + self.device_id: self.account.identity_keys["ed25519"],
-            },
-        }
-
-        signature = self.sign_json(device_keys)
-
-        device_keys["signatures"] = {
-            self.user_id: {"ed25519:" + self.device_id: signature}
-        }
-        return device_keys
-
     def share_keys(self) -> dict[str, Any]:
         def generate_one_time_keys(current_key_count: int) -> None:
             key_count = self.account.max_one_time_keys - current_key_count
@@ -370,6 +360,25 @@ class Olm:
                 )
 
             self.account.generate_one_time_keys(key_count)
+
+        def device_keys():
+            device_keys = {
+                "algorithms": self._algorithms,
+                "device_id": self.device_id,
+                "user_id": self.user_id,
+                "keys": {
+                    "curve25519:"
+                    + self.device_id: self.account.identity_keys["curve25519"],
+                    "ed25519:" + self.device_id: self.account.identity_keys["ed25519"],
+                },
+            }
+
+            signature = self.sign_json(device_keys)
+
+            device_keys["signatures"] = {
+                self.user_id: {"ed25519:" + self.device_id: signature}
+            }
+            return device_keys
 
         def one_time_keys():
             one_time_key_dict = {}
@@ -394,7 +403,7 @@ class Olm:
         # We're sharing our account for the first time, upload the identity
         # keys and one-time keys as well.
         if not self.account.shared:
-            content["device_keys"] = self.own_device_keys()
+            content["device_keys"] = device_keys()
             generate_one_time_keys(0)
             content["one_time_keys"] = one_time_keys()
 
@@ -1240,7 +1249,7 @@ class Olm:
                 or not isinstance(ed25519, str)
                 or keys.get(f"ed25519:{device_id}") != ed25519
                 or keys.get(f"curve25519:{device_id}") != sender_key
-                or not verify_json(device, ed25519, sender, device_id)
+                or not self.verify_json(device, ed25519, sender, device_id)
             ):
                 raise VerificationError("Invalid Olm sender device keys")
 
@@ -1386,6 +1395,26 @@ class Olm:
 
         elif payload["type"] == "m.forwarded_room_key":
             return self._handle_forwarded_room_key_event(sender, sender_key, payload)
+
+        elif payload["type"] == "m.room_key_bundle":
+            device = payload.get("sender_device_keys")
+            room = payload["content"].get("room_id")
+            file = payload["content"].get("file")
+            if (
+                device is None
+                or not isinstance(room, str)
+                or not room.startswith("!")
+                or not valid_bundle_file(file)
+            ):
+                return None
+            if self.on_key_bundle:
+                self.on_key_bundle(room, sender, sender_key, device, file)
+            source = {
+                "type": "m.room_key_bundle",
+                "sender": sender,
+                "content": {"room_id": room},
+            }
+            return RoomKeyBundleEvent(source, sender, sender_key, room)
 
         elif payload["type"] == "m.dummy":
             return DummyEvent.from_dict(payload, sender, sender_key)
@@ -1631,7 +1660,8 @@ class Olm:
         new_event.verified = verified
         new_event.sender_key = event.sender_key
         new_event.session_id = event.session_id
-        new_event.key_shared_by = session.shared_by
+        if isinstance(new_event, Event):
+            new_event.key_shared_by = session.shared_by
         setattr(new_event, "room_id", room_id)
 
         return new_event
@@ -1640,7 +1670,14 @@ class Olm:
         self,
         event: EncryptedToDeviceEvent | MegolmEvent,
         room_id: str | None = None,
-    ) -> Event | RoomKeyEvent | UnknownToDeviceEvent | BadEventType | None:
+    ) -> (
+        Event
+        | RoomKeyBundleEvent
+        | RoomKeyEvent
+        | UnknownToDeviceEvent
+        | BadEventType
+        | None
+    ):
         logger.debug(f"Decrypting event of type {type(event).__name__}")
         if isinstance(event, OlmEvent):
             try:
@@ -2060,7 +2097,72 @@ class Olm:
         signature = self.account.sign(Api.to_canonical_json(json_dict))
         return signature
 
-    verify_json = staticmethod(verify_json)
+    # This function is copyrighted under the Apache 2.0 license Zil0
+    @staticmethod
+    def verify_json(json, user_key, user_id, device_id):
+        """Verifies a signed key object's signature.
+        The object must have a 'signatures' key associated with an object of
+        the form `user_id: {key_id: signature}`.
+        Args:
+            json (dict): The JSON object to verify.
+            user_key (str): The public ed25519 key which was used to sign
+                the object.
+            user_id (str): The user who owns the device.
+            device_id (str): The device who owns the key.
+        Returns:
+            True if the verification was successful, False if not.
+        """
+        try:
+            signature_base64 = json["signatures"][user_id][f"ed25519:{device_id}"]
+            user_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
+            signature = vodozemac.Ed25519Signature.from_base64(signature_base64)
+            message = Api.to_canonical_json(
+                {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
+            ).encode()
+            user_key.verify_signature(message, signature)
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            vodozemac.SignatureException,
+            vodozemac.KeyException,
+        ):
+            return False
+        return True
+
+    @staticmethod
+    def is_cross_signed_device(
+        user: str, device: dict, master_keys: dict, self_signing_keys: dict
+    ) -> bool:
+        """Check the two links against the identity presented by this query."""
+
+        def key(obj: Any, usage: str) -> str | None:
+            if (
+                not isinstance(obj, dict)
+                or obj.get("user_id") != user
+                or obj.get("usage") != [usage]
+            ):
+                return None
+            keys = obj.get("keys")
+            if not isinstance(keys, dict) or len(keys) != 1:
+                return None
+            key_id, public = next(iter(keys.items()))
+            return (
+                public
+                if isinstance(public, str) and key_id == f"ed25519:{public}"
+                else None
+            )
+
+        master_obj, self_obj = master_keys.get(user), self_signing_keys.get(user)
+        master, signing = key(master_obj, "master"), key(self_obj, "self_signing")
+        return bool(
+            master
+            and signing
+            and device.get("user_id") == user
+            and Olm.verify_json(self_obj, master, user, master)
+            and Olm.verify_json(device, signing, user, signing)
+        )
 
     def mark_keys_as_published(self) -> None:
         self.account.mark_keys_as_published()

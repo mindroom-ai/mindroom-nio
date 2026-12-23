@@ -19,6 +19,7 @@ class RecordKind(StrEnum):
     GLOBAL_ACCOUNT_DATA = "global_account_data"
     TO_DEVICE = "to_device"
     ROOM_LIFECYCLE = "room_lifecycle"
+    ROOM_HISTORY = "room_history"
     LOSS = "loss"
 
 
@@ -28,6 +29,7 @@ class CryptoEvidence:
     sender_key: str
     session_id: str | None = None
     authenticated_sender: AuthenticatedDevice | None = None
+    key_shared_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

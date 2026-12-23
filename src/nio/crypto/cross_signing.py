@@ -19,7 +19,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import vodozemac
 from Crypto.PublicKey import ECC
 from Crypto.Signature import eddsa
 
@@ -63,64 +62,6 @@ def sign_json(seed: bytes, json_dict: dict[str, Any]) -> str:
     message = Api.to_canonical_json(unsigned_dict).encode("utf-8")
     signer = eddsa.new(_signing_key(seed), "rfc8032")
     return _unpadded_b64(signer.sign(message))
-
-
-# This function is copyrighted under the Apache 2.0 license Zil0.
-def verify_json(value: dict, user_key: str, user_id: str, device_id: str) -> bool:
-    """Verify a Matrix canonical JSON signature without mutating the input."""
-    try:
-        encoded = value["signatures"][user_id][f"ed25519:{device_id}"]
-        if not isinstance(encoded, str) or not isinstance(user_key, str):
-            return False
-        key = vodozemac.Ed25519PublicKey.from_base64(user_key)
-        signature = vodozemac.Ed25519Signature.from_base64(encoded)
-        message = Api.to_canonical_json(
-            {k: v for k, v in value.items() if k not in ("signatures", "unsigned")}
-        ).encode()
-        key.verify_signature(message, signature)
-    except (
-        KeyError,
-        TypeError,
-        ValueError,
-        RecursionError,
-        vodozemac.SignatureException,
-        vodozemac.KeyException,
-    ):
-        return False
-    return True
-
-
-def is_cross_signed_device(
-    user: str, device: dict, master_keys: dict, self_signing_keys: dict
-) -> bool:
-    """Check the two links against the identity presented by this query."""
-
-    def key(obj: Any, usage: str) -> str | None:
-        if (
-            not isinstance(obj, dict)
-            or obj.get("user_id") != user
-            or obj.get("usage") != [usage]
-        ):
-            return None
-        keys = obj.get("keys")
-        if not isinstance(keys, dict) or len(keys) != 1:
-            return None
-        key_id, public = next(iter(keys.items()))
-        return (
-            public
-            if isinstance(public, str) and key_id == f"ed25519:{public}"
-            else None
-        )
-
-    master_obj, self_obj = master_keys.get(user), self_signing_keys.get(user)
-    master, signing = key(master_obj, "master"), key(self_obj, "self_signing")
-    return bool(
-        master
-        and signing
-        and device.get("user_id") == user
-        and verify_json(self_obj, master, user, master)
-        and verify_json(device, signing, user, signing)
-    )
 
 
 @dataclass

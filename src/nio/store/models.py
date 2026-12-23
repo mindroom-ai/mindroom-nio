@@ -15,6 +15,7 @@ from datetime import datetime
 
 from peewee import (
     SQL,
+    AutoField,
     BlobField,
     BooleanField,
     ForeignKeyField,
@@ -162,6 +163,7 @@ class MegolmInboundSessions(Model):
 
 
 class ForwardedChains(Model):
+    id = AutoField()
     sender_key = TextField()
     session = ForeignKeyField(
         model=MegolmInboundSessions,

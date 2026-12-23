@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
@@ -22,6 +23,7 @@ from ..store import MatrixStore, SqliteStore
 from ._wal import _drain_close, _start_close
 from .codec import restore_event
 from .crypto import CryptoMaintenance
+from .history import History
 from .model import (
     OwnMembership,
     RecordKind,
@@ -106,6 +108,7 @@ class DurableSync:
         self._outbound = OutboundCrypto(self)
         self._metadata: dict[str, dict[str, Any]] = {}
         self._restore_rooms()
+        self._history = History(self)
         mode = (
             "to_device"
             if config.to_device_only
@@ -298,6 +301,8 @@ class DurableSync:
         next_epoch = epoch + (previous == "join" and membership != "join")
         change = OwnMembership(previous, membership, epoch, next_epoch)
         metadata.update(membership=membership, membership_epoch=next_epoch)
+        if membership in ("leave", "ban"):
+            self._history.leave(room_id)
         return change
 
     def _publish_records(
@@ -488,6 +493,7 @@ class DurableSync:
         run_done = running.get_loop().create_future()
         self._running = running
         self._run_done = run_done
+        self._history.retry.clear()
         # Polls use timeout 0 until this run accepts a response, so a started
         # or restarted client is ready without waiting out a quiet long poll.
         accepted = False
@@ -495,6 +501,7 @@ class DurableSync:
             while not self._closing:
                 # Wait here rather than in the poll, which _poison() cancels.
                 await self._make_durable()
+                self._history.kick()
                 if self._store.has_batches():
                     self._changed.clear()
                     await self._changed.wait()
@@ -623,6 +630,10 @@ class DurableSync:
                 )
                 accepted = True
         finally:
+            if task := self._history.task:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             self._running = None
             self._run_done = None
             if not run_done.done():
@@ -738,6 +749,18 @@ class DurableSync:
             self._changed.clear()
             await self._changed.wait()
 
+    async def wait_for_room_history(self, room_id: str) -> None:
+        """Wait for due history and its acknowledgement, or a transient failure."""
+        while True:
+            await self._make_durable()
+            due = self._history.due(room_id)
+            if room_id not in self._history.pending and (
+                not due or due[1]["id"] in self._history.retry
+            ):
+                return
+            self._changed.clear()
+            await self._changed.wait()
+
     async def change_membership(
         self,
         *,
@@ -787,6 +810,10 @@ class DurableSync:
                         raise LocalProtocolError(
                             "another local membership command is pending"
                         )
+                    if current_membership == "join" and (
+                        invited := self.client.invited_rooms.get(room_id)
+                    ):
+                        intent["inviter"] = invited.inviter
                     self._store.save_local_intent(intent, create=True)
                 while self._store.has_input():
                     self._changed.clear()
@@ -861,10 +888,13 @@ class DurableSync:
             )
             self._outbound.member_cache.pop(room_id, None)
             if target == "join":
+                if inviter := intent.get("inviter"):
+                    self._history.accept(room_id, inviter)
                 room = self._reset_joined_room(room_id)
                 if self._sliding is not None:
                     self._sliding.forget_room(room_id)
             else:
+                self._history.leave(room_id)
                 self.client.rooms.pop(room_id, None)
                 if self.client.olm:
                     self.client.olm.outbound_group_sessions.pop(room_id, None)
@@ -883,6 +913,7 @@ class DurableSync:
             )
             intent["sequence"] = batch.sequence
             self._store.save_local_intent(intent)
+        self._history.kick()
         self._changed.set()
         return True
 
@@ -916,6 +947,9 @@ class DurableSync:
                 store._ack_in_transaction(batch)
                 if complete:
                     self._complete_input()
+        for room_id, sequence in list(self._history.pending.items()):
+            if sequence <= batch.sequence:
+                del self._history.pending[room_id]
         self._changed.set()
 
     async def wait_for_work(self) -> None:

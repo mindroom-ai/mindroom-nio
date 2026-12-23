@@ -138,7 +138,7 @@ class TestCrossSigning:
 )
 def test_device_cross_signing_chain(change):
     from nio.crypto import Olm
-    from nio.crypto.cross_signing import CrossSigningIdentity, is_cross_signed_device
+    from nio.crypto.cross_signing import CrossSigningIdentity
     from nio.store import SqliteMemoryStore
 
     user = "@alice:example.org"
@@ -160,6 +160,6 @@ def test_device_cross_signing_chain(change):
         master["keys"] = {"ed25519:other": key}
     elif change == "wrong_owner":
         master["user_id"] = "@mallory:example.org"
-    assert is_cross_signed_device(
+    assert Olm.is_cross_signed_device(
         user, device, {user: master}, {user: self_signing}
     ) == (change is None)

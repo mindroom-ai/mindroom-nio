@@ -24,8 +24,10 @@ of a user.
 
 from __future__ import annotations
 
+from base64 import b64decode
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from .._json_copy import copy_json
 from ..schemas import Schemas
@@ -90,6 +92,8 @@ class ToDeviceEvent:
         elif event_dict["type"] == "m.room_key_request":
             return BaseRoomKeyRequest.parse_event(event_dict)
 
+        if event_dict["type"] == "m.room_key_bundle":
+            return None
         return UnknownToDeviceEvent.from_dict(event_dict)
 
     @classmethod
@@ -436,6 +440,51 @@ class DummyEvent(ToDeviceEvent):
     @verify(Schemas.dummy_event)
     def from_dict(cls, event_dict, sender, sender_key):
         return cls(event_dict, sender, sender_key, event_dict["sender_device"])
+
+
+def valid_bundle_file(file: Any) -> bool:
+    try:
+        key = file["key"]
+        uri = urlsplit(file["url"])
+        return (
+            file["v"] == "v2"
+            and key["kty"] == "oct"
+            and key["alg"] == "A256CTR"
+            and key["ext"] is True
+            and isinstance(key["key_ops"], list)
+            and all(isinstance(op, str) for op in key["key_ops"])
+            and "decrypt" in key["key_ops"]
+            and uri.scheme == "mxc"
+            and bool(uri.hostname)
+            and uri.username is None
+            and bool(uri.path[1:])
+            and "/" not in uri.path[1:]
+            and not (uri.query or uri.fragment)
+            and all(
+                isinstance(value, str)
+                and len(
+                    b64decode(
+                        value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
+                    )
+                )
+                == size
+                for value, size in (
+                    (key["k"], 32),
+                    (file["hashes"]["sha256"], 32),
+                    (file["iv"], 16),
+                )
+            )
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+@dataclass
+class RoomKeyBundleEvent(ToDeviceEvent):
+    """A received history bundle notice. Attachment decryption keys are private."""
+
+    sender_key: str
+    room_id: str
 
 
 @dataclass
