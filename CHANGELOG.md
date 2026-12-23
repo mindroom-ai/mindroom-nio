@@ -4,6 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+- Claim keys for devices discovered during durable room sharing before sending the encrypted event.
 - Let durable room sends and encryption proceed when background key maintenance has already refreshed device keys.
 - Keep Classic and Sliding durable sync moving past malformed events and key answers. Apply valid membership despite malformed optional fields, and require encryption even when room encryption state is malformed or redacted.
 
