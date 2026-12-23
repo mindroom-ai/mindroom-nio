@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Keep Classic and Sliding durable sync moving past malformed events and key answers. Apply valid membership despite malformed optional fields, and require encryption even when room encryption state is malformed or redacted.
+
 ## 1.4.13
 
 - Reconcile unobserved local joins and leaves omitted by Sliding Sync and local leaves omitted by filtered Classic Sync. Clear stale `sliding_room` checkpoints and unblock `wait_for_membership_idle()` (#128).

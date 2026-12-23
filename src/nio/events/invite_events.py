@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..schemas import Schemas
-from .misc import BadEventType, verify
+from .misc import BadEventType, membership_content, previous_membership_content, verify
 
 
 @dataclass
@@ -69,19 +69,23 @@ class InviteEvent:
 
         The event structure is checked for correctness and the event fields are
         type-checked. Validation failures return a BadEvent or UnknownBadEvent.
-        Valid unknown or redacted events return None.
+        Unknown or redacted events without membership or encryption information
+        return None.
 
         Args:
             event_dict (dict): The dictionary representation of the event.
 
         """
-        if "unsigned" in event_dict:
-            if "redacted_because" in event_dict["unsigned"]:
-                return None
-
         if event_dict["type"] == "m.room.member":
             return InviteMemberEvent.from_dict(event_dict)
-        elif event_dict["type"] == "m.room.canonical_alias":
+        if event_dict["type"] == "m.room.encryption":
+            sender = event_dict.get("sender")
+            return InviteEvent(event_dict, sender if isinstance(sender, str) else "")
+        unsigned = event_dict.get("unsigned")
+        if isinstance(unsigned, dict) and "redacted_because" in unsigned:
+            return None
+
+        if event_dict["type"] == "m.room.canonical_alias":
             return InviteAliasEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.name":
             return InviteNameEvent.from_dict(event_dict)
@@ -122,23 +126,20 @@ class InviteMemberEvent(InviteEvent):
     membership: str = field()
     prev_membership: str | None = field()
     content: dict = field()
-    prev_content: dict = field(default_factory=dict)
+    prev_content: dict | None = None
 
     @classmethod
     @verify(Schemas.room_membership)
     def from_dict(cls, parsed_dict: dict[Any, Any]) -> InviteMemberEvent | BadEventType:
-        content = parsed_dict.pop("content")
-        unsigned = parsed_dict.get("unsigned", {})
-        prev_content = unsigned.get("prev_content", None)
-
-        membership = content["membership"]
-        prev_membership = prev_content.get("membership") if prev_content else None
-
+        content = membership_content(parsed_dict["content"])
+        assert content is not None
+        prev_membership, prev_content = previous_membership_content(parsed_dict)
+        sender = parsed_dict.get("sender")
         return cls(
             parsed_dict,
-            parsed_dict["sender"],
+            sender if isinstance(sender, str) else "",
             parsed_dict["state_key"],
-            membership,
+            content["membership"],
             prev_membership,
             content,
             prev_content,

@@ -35,12 +35,36 @@ def validate_or_badevent(
         validate_json(parsed_dict, schema)
     except (ValidationError, SchemaError) as e:
         logger.warning("Error validating event: %s", type(e).__name__)
+        if not isinstance(parsed_dict, dict):
+            return UnknownBadEvent({})
         try:
             return BadEvent.from_dict(parsed_dict)
         except KeyError:
             return UnknownBadEvent(parsed_dict)
 
     return None
+
+
+def membership_content(value: object) -> dict[str, Any] | None:
+    if not isinstance(value, dict):
+        return None
+    return {
+        key: field
+        for key, field in value.items()
+        if key not in ("reason", "displayname", "avatar_url")
+        or field is None
+        or isinstance(field, str)
+    }
+
+
+def previous_membership_content(source: dict) -> tuple[str | None, dict | None]:
+    unsigned = source.get("unsigned")
+    previous = unsigned.get("prev_content") if isinstance(unsigned, dict) else None
+    content = membership_content(previous)
+    membership = content.get("membership") if content is not None else None
+    if membership in ("invite", "join", "knock", "leave", "ban"):
+        return membership, content
+    return None, None
 
 
 def verify(schema):
@@ -201,6 +225,14 @@ class BadEvent(BaseEvent):
     def from_dict(cls, parsed_dict: dict[Any, Any]) -> BadEvent:
         timestamp = parsed_dict["origin_server_ts"]
 
+        if (
+            not all(
+                isinstance(parsed_dict[key], str)
+                for key in ("event_id", "sender", "type")
+            )
+            or type(timestamp) is not int
+        ):
+            raise KeyError("Invalid event envelope")
         timestamp = max(0, timestamp)
         return cls(
             parsed_dict,

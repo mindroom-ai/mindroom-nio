@@ -26,6 +26,7 @@ from cachetools import LRUCache
 from jsonschema import SchemaError, ValidationError
 from unpaddedbase64 import decode_base64, encode_base64
 
+from .._json_copy import validate_json_text
 from ..api import Api
 from ..crypto.sessions import Session
 from ..event_builders import DummyMessage, RoomKeyRequestMessage, ToDeviceMessage
@@ -722,6 +723,7 @@ class Olm:
                     not device
                     or not isinstance(key_object, dict)
                     or not isinstance(key_object.get("key"), str)
+                    or not validate_json_text(key_object)
                     or not self.verify_json(
                         key_object, device.ed25519, user_id, device_id
                     )
@@ -793,10 +795,6 @@ class Olm:
                     continue
 
                 if not isinstance(display_name, str):
-                    display_name = ""
-                try:
-                    display_name.encode()
-                except UnicodeEncodeError:
                     display_name = ""
 
                 verified = self.verify_json(payload, signing_key, user_id, device_id)
@@ -1039,7 +1037,10 @@ class Olm:
                     "Mismatched session id while creating " "inbound group session"
                 )
 
-        except vodozemac.SessionCreationException as e:
+        except (
+            vodozemac.SessionCreationException,
+            vodozemac.SessionKeyDecodeException,
+        ) as e:
             logger.warning(e)
             return
 
@@ -1195,9 +1196,8 @@ class Olm:
             raise VerificationError("Mismatched recipient in Olm " "payload")
 
         # Verify that the recipient fingerprint key matches our own
-        if (
-            self.account.identity_keys["ed25519"]
-            != payload["recipient_keys"]["ed25519"]
+        if self.account.identity_keys["ed25519"] != payload["recipient_keys"].get(
+            "ed25519"
         ):
             raise VerificationError("Mismatched recipient key in " "Olm payload")
 
@@ -1481,8 +1481,8 @@ class Olm:
 
         verified = False
 
-        assert event.sender_key
-        assert event.session_id
+        if not event.sender_key or not event.session_id:
+            raise EncryptionError("Megolm event is missing a sender key or session ID")
         session = self.inbound_group_store.get(
             room_id, event.sender_key, event.session_id
         )
@@ -1597,26 +1597,24 @@ class Olm:
     ) -> Event | RoomKeyEvent | UnknownToDeviceEvent | BadEventType | None:
         logger.debug(f"Decrypting event of type {type(event).__name__}")
         if isinstance(event, OlmEvent):
-            try:
-                own_key = self.account.identity_keys["curve25519"]
-                own_ciphertext = event.ciphertext[own_key]
-            except KeyError:
-                logger.warning("Olm event doesn't contain ciphertext for our key")
-                return None
-
+            own_key = self.account.identity_keys["curve25519"]
             message: vodozemac.PreKeyMessage | vodozemac.AnyOlmMessage
-            if own_ciphertext["type"] == 0:
-                message = vodozemac.PreKeyMessage.from_base64(own_ciphertext["body"])
-            elif own_ciphertext["type"] == 1:
-                message = vodozemac.AnyOlmMessage.normal(
-                    decode_base64(own_ciphertext["body"])
-                )
-            else:
+            try:
+                own_ciphertext = event.ciphertext[own_key]
+                kind, body = own_ciphertext["type"], own_ciphertext["body"]
+                if type(kind) is not int or not isinstance(body, str):
+                    raise TypeError("Invalid Olm ciphertext fields")
+                if kind == 0:
+                    message = vodozemac.PreKeyMessage.from_base64(body)
+                elif kind == 1:
+                    message = vodozemac.AnyOlmMessage.normal(decode_base64(body))
+                else:
+                    raise ValueError("Unknown Olm message type")
+            except (KeyError, TypeError, ValueError) as error:
                 logger.warning(
-                    f"Unsupported olm message type: {own_ciphertext['type']}"
+                    "Ignoring malformed Olm ciphertext: %s", type(error).__name__
                 )
                 return None
-            assert message
 
             return self.decrypt(event.sender, event.sender_key, message)
 
@@ -1667,6 +1665,7 @@ class Olm:
             except (
                 vodozemac.OlmDecryptionException,
                 vodozemac.DecodeException,
+                vodozemac.KeyException,
                 vodozemac.SessionCreationException,
             ) as e:
                 logger.exception(

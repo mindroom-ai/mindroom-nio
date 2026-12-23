@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Mapping
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from ..event_provenance import TimelineEventProvenance
 from ..events import BadEventType, EphemeralEvent, Event, PowerLevels, RoomMemberEvent
@@ -142,6 +142,9 @@ def _room_state(
         _reset_snapshot(client, room)
     for event in info.required_state:
         if isinstance(event, SlidingSyncStateStub):
+            if event.type == "m.room.encryption":
+                room.encrypted = True
+                encrypted_rooms.add(room.room_id)
             _state_stub(client, room, event)
         else:
             client._handle_joined_state_event(
@@ -189,11 +192,9 @@ def iter_sliding_sync(
             and info.membership not in ("join", "leave", "ban")
         )
         if invited:
-            invited_room = client._get_invited_room(room_id)
-            yield _SyncItem(room=invited_room, section="invite")
-            for invite_event in info.stripped_state:
-                invited_room.handle_event(cast(Event | BadEventType, invite_event))
-                yield _SyncItem("invite", invite_event, invited_room, "invite")
+            yield from client._iter_invited_state(
+                room_id, info.stripped_state, encrypted_rooms
+            )
             continue
         leaving = info.membership in ("leave", "ban")
         if leaving and not include_left:

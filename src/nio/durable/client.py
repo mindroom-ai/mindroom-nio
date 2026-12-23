@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
+from .._json_copy import decode_event_json
 from ..api import Api
 from ..client.base_client import _SyncItem
 from ..crypto import Olm
@@ -186,7 +187,7 @@ class DurableSync:
         if len(body) > self.config.max_response_bytes:
             raise LocalProtocolError("sync response exceeds the durable input bound")
         try:
-            root = json.loads(body)
+            root = decode_event_json(body)
             if not isinstance(root, dict):
                 raise ValueError("response is not an object")
             if self.config.to_device_only:

@@ -560,18 +560,8 @@ class Schemas:
             "initial": {"type": "boolean"},
             "expanded_timeline": {"type": "boolean"},
             "unstable_expanded_timeline": {"type": "boolean"},
-            "required_state": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "type": {"type": "string"},
-                        "state_key": {"type": "string"},
-                    },
-                    "required": ["type", "state_key"],
-                },
-            },
-            "timeline": {"type": "array", "items": {"type": "object"}},
+            "required_state": {"type": "array"},
+            "timeline": {"type": "array"},
             "prev_batch": {"type": ["string", "null"]},
             "limited": {"type": "boolean"},
             "num_live": {"type": ["integer", "null"]},
@@ -579,8 +569,8 @@ class Schemas:
             "invited_count": {"type": ["integer", "null"]},
             "notification_count": {"type": ["integer", "null"]},
             "highlight_count": {"type": ["integer", "null"]},
-            "stripped_state": {"type": "array", "items": {"type": "object"}},
-            "invite_state": {"type": "array", "items": {"type": "object"}},
+            "stripped_state": {"type": "array"},
+            "invite_state": {"type": "array"},
         },
     }
 
@@ -1223,21 +1213,8 @@ class Schemas:
     room_membership = {
         "type": "object",
         "properties": {
-            "sender": {"type": "string", "format": "user_id"},
             "state_key": {"type": "string", "format": "user_id"},
             "type": {"type": "string", "enum": ["m.room.member"]},
-            "prev_content": {
-                "type": "object",
-                "properties": {
-                    "membership": {
-                        "type": "string",
-                        "enum": ["invite", "join", "knock", "leave", "ban"],
-                    },
-                    "avatar_url": {"type": ["string", "null"]},
-                    "displayname": {"type": ["string", "null"]},
-                },
-                "required": ["membership"],
-            },
             "content": {
                 "type": "object",
                 "properties": {
@@ -1245,14 +1222,11 @@ class Schemas:
                         "type": "string",
                         "enum": ["invite", "join", "knock", "leave", "ban"],
                     },
-                    "reason": {"type": ["string", "null"]},
-                    "avatar_url": {"type": ["string", "null"]},
-                    "displayname": {"type": ["string", "null"]},
                 },
                 "required": ["membership"],
             },
         },
-        "required": ["type", "sender", "state_key", "content"],
+        "required": ["type", "state_key", "content"],
     }
 
     room_redaction = {
@@ -1997,9 +1971,10 @@ class Schemas:
             "content": {
                 "type": "object",
                 "properties": {
+                    "transaction_id": {"type": "string"},
                     "mac": {
                         "type": "object",
-                        "patternProperties": {r".+": {"type": "string"}},
+                        "additionalProperties": {"type": "string"},
                     },
                     "keys": {"type": "string"},
                 },

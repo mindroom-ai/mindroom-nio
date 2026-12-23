@@ -26,6 +26,7 @@ from .events import (
     Event,
     FullyReadEvent,
     InviteAliasEvent,
+    InviteEvent,
     InviteMemberEvent,
     InviteNameEvent,
     PowerLevels,
@@ -535,7 +536,7 @@ class MatrixInvitedRoom(MatrixRoom):
 
         return super().handle_membership(event)
 
-    def handle_event(self, event: Event | BadEventType) -> None:
+    def handle_event(self, event: Event | InviteEvent | BadEventType) -> None:
         logger.info(
             f"Room {self.room_id} handling event of type {type(event).__name__}"
         )

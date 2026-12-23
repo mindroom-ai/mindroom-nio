@@ -407,11 +407,10 @@ class OlmEvent(EncryptedToDeviceEvent):
         ciphertext = content["ciphertext"]
         sender_key = content["sender_key"]
 
-        tx_id = (
-            event_dict["unsigned"].get("transaction_id", None)
-            if "unsigned" in event_dict
-            else None
-        )
+        unsigned = event_dict.get("unsigned")
+        tx_id = unsigned.get("transaction_id") if isinstance(unsigned, dict) else None
+        if not isinstance(tx_id, str):
+            tx_id = None
 
         return cls(event_dict, event_dict["sender"], sender_key, ciphertext, tx_id)
 

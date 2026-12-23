@@ -664,7 +664,12 @@ class Sas:
                 ) = self._commitment_mismatch_error
                 return
 
-        self.establish_sas(event.key)
+        try:
+            self.establish_sas(event.key)
+        except (vodozemac.KeyException, vodozemac.SasException):
+            self.state = SasState.canceled
+            self.cancel_code, self.cancel_reason = self._invalid_message_error
+            return
         self.state = SasState.key_received
 
     def receive_mac_event(self, event):

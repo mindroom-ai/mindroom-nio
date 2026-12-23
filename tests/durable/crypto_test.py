@@ -1,6 +1,7 @@
 """Durable crypto retries retain private material and exact encrypted output."""
 
 import json
+from copy import deepcopy
 from uuid import UUID
 
 import pytest
@@ -522,7 +523,13 @@ def test_unknown_device_cancellation_does_not_block_restart(
 
 @pytest.mark.parametrize(
     "malformed_claim",
-    [[], {}, {"signed_curve25519:k": {"key": "invalid", "signatures": []}}, "invalid"],
+    [
+        [],
+        {},
+        {"signed_curve25519:k": {"key": "invalid", "signatures": []}},
+        "invalid",
+        "surrogate",
+    ],
 )
 def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
     store, olm, maintenance = open_crypto(tmp_path)
@@ -530,10 +537,15 @@ def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
     bad_peer = Olm(USER, "BAD", SqliteMemoryStore(USER, "BAD"))
     keys = peer.share_keys()
     bad_keys = bad_peer.share_keys()
+    surrogate = malformed_claim == "surrogate"
     if malformed_claim == "invalid":
         key = {"key": "invalid"}
         key["signatures"] = {USER: {"ed25519:BAD": bad_peer.sign_json(key)}}
         malformed_claim = {"signed_curve25519:k": key}
+    elif malformed_claim == "surrogate":
+        # Unsigned data is outside the signature, but the entry is still unusable.
+        key = next(iter(bad_keys["one_time_keys"].values()))
+        malformed_claim = {"signed_curve25519:k": key | {"unsigned": "\ud800"}}
     try:
         with store.transaction():
             request = maintenance.enqueue_query({USER})
@@ -551,6 +563,19 @@ def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
             )
             assert isinstance(response, KeysQueryResponse)
             assert set(olm.device_store[USER]) == {"BAD", "OTHER"}
+            if surrogate:
+                invalid_device = deepcopy(bad_keys["device_keys"])
+                invalid_device["unsigned"] = {"device_display_name": "\ud800"}
+                request = maintenance.enqueue_query({USER})
+                response, _ = maintenance.apply(
+                    request,
+                    {
+                        "device_keys": {
+                            USER: {"BAD": invalid_device, "OTHER": keys["device_keys"]}
+                        }
+                    },
+                )
+                assert set(response.device_keys[USER]) == {"OTHER"}
             request = maintenance.enqueue_claim({USER: ["BAD", "OTHER"]})
             response, _ = maintenance.apply(
                 request,

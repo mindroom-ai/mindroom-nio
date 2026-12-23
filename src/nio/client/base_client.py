@@ -37,10 +37,10 @@ from ..events import (
     BadEventType,
     EphemeralEvent,
     Event,
+    InviteEvent,
     MegolmEvent,
     OlmEvent,
     PresenceEvent,
-    RoomEncryptionEvent,
     RoomKeyRequest,
     RoomKeyRequestCancellation,
     RoomMemberEvent,
@@ -838,17 +838,34 @@ class Client:
         if room_id not in self.invited_rooms:
             logger.info(f"New invited room {room_id}")
             self.invited_rooms[room_id] = MatrixInvitedRoom(room_id, self.user_id)
+            self.invited_rooms[room_id].encrypted = room_id in self.encrypted_rooms
 
         return self.invited_rooms[room_id]
 
     def _iter_invited_rooms(self, response: SyncResponse) -> Iterator[_SyncItem]:
+        encrypted_rooms: set[str] = set()
         for room_id, info in response.rooms.invite.items():
-            room = self._get_invited_room(room_id)
-            yield _SyncItem(room=room, section="invite")
+            yield from self._iter_invited_state(
+                room_id, info.invite_state, encrypted_rooms
+            )
+        self.encrypted_rooms.update(encrypted_rooms)
+        if encrypted_rooms and self.store:
+            yield _SyncItem("encrypted_rooms", encrypted_rooms)
 
-            for event in info.invite_state:
-                room.handle_event(event)
-                yield _SyncItem("invite", event, room, "invite")
+    def _iter_invited_state(
+        self,
+        room_id: str,
+        events: Iterable[InviteEvent | BadEventType],
+        encrypted_rooms: set[str],
+    ) -> Iterator[_SyncItem]:
+        room = self._get_invited_room(room_id)
+        yield _SyncItem(room=room, section="invite")
+        for event in events:
+            if event.source.get("type") == "m.room.encryption":
+                room.encrypted = True
+                encrypted_rooms.add(room_id)
+            room.handle_event(event)
+            yield _SyncItem("invite", event, room, "invite")
 
     def _iter_joined_state(
         self,
@@ -897,7 +914,8 @@ class Client:
         event: Event | BadEventType,
         encrypted_rooms: set[str],
     ) -> None:
-        if isinstance(event, RoomEncryptionEvent):
+        if event.source.get("type") == "m.room.encryption":
+            room.encrypted = True
             encrypted_rooms.add(room_id)
 
         if isinstance(event, RoomMemberEvent):
@@ -919,7 +937,11 @@ class Client:
             # levels or other room state is the sender's word and never changes the room.
             return decrypted_event
 
-        if isinstance(event, RoomEncryptionEvent):
+        if (
+            event.source.get("type") == "m.room.encryption"
+            and "state_key" in event.source
+        ):
+            room.encrypted = True
             encrypted_rooms.add(room_id)
 
         if isinstance(event, RoomMemberEvent):
