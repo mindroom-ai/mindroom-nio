@@ -200,15 +200,12 @@ class History:
             membership = self.session._metadata.get(room, {}).get("membership")
             # Sync may confirm the join before the HTTP reply. An invite still
             # showing in sync must be the same one this request accepted.
-            if (
-                self.invites.get(room) is not previous
-                or not (
-                    membership == "join"
-                    or (
-                        membership == "invite"
-                        and invite.inviter == sender
-                        and self.session.client.invited_rooms.get(room) is invite
-                    )
+            if self.invites.get(room) is not previous or not (
+                membership == "join"
+                or (
+                    membership == "invite"
+                    and invite.inviter == sender
+                    and self.session.client.invited_rooms.get(room) is invite
                 )
             ):
                 return
