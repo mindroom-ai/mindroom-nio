@@ -100,6 +100,9 @@ async def test_durable_sync_keeps_well_formed_siblings(
         to_device = body["to_device"] = {"events": []}
         to_device = to_device["events"]
 
+    envelope_dropped = kind == "olm" or (
+        kind == "olm-clear" and content == "sender-key"
+    )
     odd_json = kind == "json"
     if kind == "timeline":
         timeline.insert(0, message("$other") | content)
@@ -162,6 +165,8 @@ async def test_durable_sync_keeps_well_formed_siblings(
             record.kind == RecordKind.TO_DEVICE and record.source == good
             for record in records
         )
+        if envelope_dropped:
+            assert not any(r.source.get("type") == "m.room.encrypted" for r in records)
         if odd_json:
             [odd] = [
                 r.source["content"] for r in records if r.source.get("type") == "json"

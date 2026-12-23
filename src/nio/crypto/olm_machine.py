@@ -1662,10 +1662,14 @@ class Olm:
                 self.save_session(sender_key, s)
                 # Save the account after vodozemac consumed the one-time key.
                 self.save_account()
+            except vodozemac.KeyException as error:
+                logger.warning(
+                    "Ignoring malformed Olm sender key: %s", type(error).__name__
+                )
+                return None
             except (
                 vodozemac.OlmDecryptionException,
                 vodozemac.DecodeException,
-                vodozemac.KeyException,
                 vodozemac.SessionCreationException,
             ) as e:
                 logger.exception(
