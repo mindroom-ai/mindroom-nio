@@ -31,7 +31,7 @@ from ..crypto import (
 from ..crypto.olm_machine import chunks
 from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
 from ..responses import KeysClaimResponse, KeysQueryResponse, UploadResponse
-from ..rooms import MatrixRoom
+from ..rooms import MatrixInvitedRoom, MatrixRoom
 from ._wal import _drain_close, _start_close
 from .model import RecordKind, SyncRecord, decode_records, encode_json
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
@@ -191,9 +191,22 @@ class History:
             phase=phase, on_body_error=self.session._poison
         )
 
-    async def accept_direct(self, room: str, sender: str) -> None:
+    async def accept_direct(self, invite: MatrixInvitedRoom, previous: dict | None) -> None:
+        room = invite.room_id
         async with self.transaction():
-            self.accept(room, sender, direct=True)
+            membership = self.session._metadata.get(room, {}).get("membership")
+            # Sync may confirm the join before the HTTP reply. An invite still
+            # showing in sync must be the same one this request accepted.
+            if (
+                not invite.inviter
+                or self.invites.get(room) is not previous
+                or not (
+                    membership == "join"
+                    or (membership == "invite" and self.session.client.invited_rooms.get(room) is invite)
+                )
+            ):
+                return
+            self.accept(room, invite.inviter, direct=True)
         self.wake.set()
         self.session._changed.set()
 

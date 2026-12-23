@@ -1491,9 +1491,9 @@ async def test_direct_rejoin_imports_history_after_sync(rig, leave_in_state):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fresh_invite_only", [False, True])
-@pytest.mark.parametrize("sync_first", [False, True], ids=["reply-first", "sync-first"])
+@pytest.mark.parametrize("order", ["reply-first", "sync-first", "late-reply"])
 async def test_membership_boundary_clears_history_acceptance(
-    rig, fresh_invite_only, sync_first
+    rig, fresh_invite_only, order
 ):
     server, alice, bob, _ = rig
     await joined_state(alice, "shared", [ENCRYPTION])
@@ -1502,19 +1502,28 @@ async def test_membership_boundary_clears_history_acceptance(
     await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
 
     async def sync_join():
-        payload = json.loads(response(token="joined", messages=0))
-        payload["rooms"]["join"][ROOM]["state"]["events"] = [
-            member("$join", "join", BOB)
-        ]
-        await bob._accept_response(json.dumps(payload).encode())
-        await settle(bob)
+        await joined_state(bob, "joined", [member("$join", "join", BOB)])
 
-    if sync_first:
+    async def sync_departure_and_invite():
+        if not fresh_invite_only:
+            room = {"timeline": {"events": [member("$leave", "leave", BOB)]}}
+            await bob._accept_response(
+                json.dumps(
+                    {"next_batch": "left", "rooms": {"leave": {ROOM: room}}}
+                ).encode()
+            )
+            await settle(bob)
+            assert ROOM not in bob._history.invites
+        await receive(bob, "fresh-invite", invite=True)
+
+    if order != "reply-first":
         server.failure = "hold join"
-        join = asyncio.create_task(bob.client.join(ROOM))
+        join = asyncio.create_task(bob.client.join("#room:example.org"))
         try:
             await asyncio.wait_for(server.join_started.wait(), 5)
             await sync_join()
+            if order == "late-reply":
+                await sync_departure_and_invite()
         finally:
             server.release_join.set()
             assert isinstance(await join, JoinResponse)
@@ -1523,18 +1532,10 @@ async def test_membership_boundary_clears_history_acceptance(
         await receive(bob, "invite-echo", invite=True)
         assert bob._history.due(ROOM)
         await sync_join()
-    assert bob._history.due(ROOM)
 
-    if not fresh_invite_only:
-        room = {"timeline": {"events": [member("$leave", "leave", BOB)]}}
-        await bob._accept_response(
-            json.dumps(
-                {"next_batch": "left", "rooms": {"leave": {ROOM: room}}}
-            ).encode()
-        )
-        await settle(bob)
-        assert ROOM not in bob._history.invites
-    await receive(bob, "fresh-invite", invite=True)
+    if order != "late-reply":
+        assert bob._history.due(ROOM)
+        await sync_departure_and_invite()
     assert ROOM not in bob._history.invites
     assert not bob._history.due(ROOM)
     assert server.events.count("download") == 0
