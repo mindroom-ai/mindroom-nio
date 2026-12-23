@@ -12,7 +12,6 @@ from ..events import (
     Event,
     ForwardedRoomKeyEvent,
     InviteEvent,
-    InviteMemberEvent,
     KeyVerificationCancel,
     MegolmEvent,
     RoomKeyEvent,
@@ -45,8 +44,6 @@ def freeze_event(item: _SyncItem) -> SyncRecord:
         payload = {"type": event.type, "state_key": event.state_key}
     elif isinstance(event, InviteEvent):
         codec = "invite"
-        if isinstance(event, InviteMemberEvent):
-            payload["content"] = copy_json(event.content)
     elif isinstance(event, ForwardedRoomKeyEvent):
         codec = "forwarded_room_key"
     elif isinstance(event, RoomKeyEvent):
