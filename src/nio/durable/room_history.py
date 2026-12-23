@@ -10,11 +10,11 @@ import asyncio
 import json
 from collections.abc import Iterator
 from contextlib import suppress
-from functools import partial
 from sqlite3 import Error as DatabaseError
 from time import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import vodozemac
 
@@ -32,14 +32,12 @@ from ..crypto.olm_machine import chunks
 from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
 from ..responses import KeysClaimResponse, KeysQueryResponse, UploadResponse
 from ..rooms import MatrixInvitedRoom, MatrixRoom
-from ._wal import _drain_close, _start_close
 from .model import RecordKind, SyncRecord, decode_records, encode_json, encode_records
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
 if TYPE_CHECKING:
     from ..client.async_client import _HttpBinding
     from .client import DurableSync
-    from .crypto import CryptoRequest
 
 INVITE_AGE = 24 * 3600
 # Keep bundles for delayed invite acceptance, but not forever for strangers.
@@ -444,7 +442,7 @@ class History:
         http_binding: _HttpBinding,
         attempted: set[str],
     ) -> None:
-        """Under the crypto lock, claim once and retain each encrypted request."""
+        """Under the crypto lock, claim once and durably advance Olm before sending."""
         client = self.session.client
         outbound = self.session._outbound
         olm = outbound.crypto.olm
@@ -480,43 +478,30 @@ class History:
             ):
                 raise RoomRecipientsChangedError("room history recipients changed")
 
-        async def discard_bundle(request: CryptoRequest) -> None:
-            async with outbound.async_transaction():
-                outbound.crypto.discard_unsent_to_device(request)
-                outbound.clear_unsent_check()
-
         for chunk in chunks(devices, olm._maxToDeviceMessagesPerRequest):
             check_recipients(chunk)
-            request = None
-            try:
-                async with outbound.async_transaction():
-                    messages = {}
-                    for device in chunk:
-                        if olm_session := olm.session_store.get(device.curve25519):
-                            messages[device.id] = olm._olm_encrypt(
-                                olm_session,
-                                device,
-                                "m.room_key_bundle",
-                                {"room_id": room_id, "file": file},
-                                sender_device_keys=sender_keys,
-                            )
-                    if not messages:
-                        continue
-                    request = outbound.crypto.enqueue_to_device(
-                        "m.room.encrypted", {"messages": {user_id: messages}}
-                    )
-                    outbound._unsent_check = (request, partial(check_recipients, chunk))
-                await outbound._revalidate_unsent(request, reraise=True)
-                attempted.update(messages)
-                await outbound._send(request, http_binding=http_binding)
-            finally:
-                if (
-                    request is not None
-                    and (pending := outbound.crypto._pending())
-                    and pending[0] == request
-                ):
-                    # Keep the crypto lock until the failed attempt is durably discarded.
-                    await _drain_close(_start_close(discard_bundle(request)))
+            async with outbound.async_transaction():
+                messages = {}
+                for device in chunk:
+                    if olm_session := olm.session_store.get(device.curve25519):
+                        messages[device.id] = olm._olm_encrypt(
+                            olm_session,
+                            device,
+                            "m.room_key_bundle",
+                            {"room_id": room_id, "file": file},
+                            sender_device_keys=sender_keys,
+                        )
+            if not messages:
+                continue
+            await self.session._make_durable()
+            check_recipients(chunk)
+            http_binding.check(client)
+            attempted.update(messages)
+            await self.session._transport.request(
+                *Api.to_device(
+                    "", "m.room.encrypted", {"messages": {user_id: messages}}, uuid4()
+                )
+            )
 
     async def share(self, room_id: str, user_id: str, attempted: set[str]) -> None:
         """Try one invite-time share, recording devices whose send was attempted."""

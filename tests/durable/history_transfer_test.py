@@ -49,6 +49,7 @@ class HistoryServer:
         self.stop = asyncio.Event()
         self.sync_reply = None
         self.bundle_started = asyncio.Event()
+        self.bundle_paths = []
         self.release_bundle = asyncio.Event()
         self.upload = asyncio.Event()
         self.release_upload = asyncio.Event()
@@ -163,6 +164,7 @@ class HistoryServer:
             return web.Response(body=self.media[int(request.path.split("/")[-1]) - 1])
         if "/sendToDevice/" in request.path:
             self.events.append("bundle")
+            self.bundle_paths.append(request.path)
             self.bundle_started.set()
             if self.failure == "hold bundle":
                 await self.release_bundle.wait()
@@ -171,6 +173,8 @@ class HistoryServer:
                 return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
             if self.failure == "bundle retry":
                 return web.json_response({}, status=503, headers={"Retry-After": "0"})
+            if self.failure == "bundle extra response":
+                return web.json_response({"unexpected": True})
             messages = (await request.json())["messages"]
             for user, devices in messages.items():
                 self.inbox[user].extend(
@@ -1094,10 +1098,15 @@ async def test_direct_ratchet_wins_over_disconnected_bundle(rig, direct_first):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "failure, attempts",
-    [("bundle", 1), ("bundle retry", 5), ("hold bundle", 1)],
-    ids=["refused", "retries-exhausted", "deadline"],
+    [
+        ("bundle", 1),
+        ("bundle retry", 5),
+        ("hold bundle", 1),
+        ("bundle extra response", 1),
+    ],
+    ids=["refused", "retries-exhausted", "deadline", "extra-response"],
 )
-async def test_invite_bundle_failure_does_not_leave_pending_request(
+async def test_optional_invite_bundle_does_not_retain_a_request(
     rig, monkeypatch, failure, attempts
 ):
     server, alice, _, _ = rig
@@ -1119,19 +1128,23 @@ async def test_invite_bundle_failure_does_not_leave_pending_request(
             invite = asyncio.create_task(alice.client.room_invite(ROOM, BOB))
             try:
                 await asyncio.wait_for(server.bundle_started.wait(), 5)
+                await alice._make_durable()
+                pending_at_send = alice._crypto._pending()
                 (deadline,) = deadlines
                 deadline.reschedule(asyncio.get_running_loop().time())
                 result = await asyncio.wait_for(invite, 5)
                 assert deadline.expired()
             finally:
                 server.release_bundle.set()
+        assert pending_at_send is None
     else:
         result = await alice.client.room_invite(ROOM, BOB)
     assert isinstance(result, RoomInviteResponse)
     assert server.events[-1] == "invite"
     assert alice._crypto._pending() is None
     await assert_sync_continues(server, alice)
-    assert server.events.count("bundle") == attempts
+    assert len(server.bundle_paths) == attempts
+    assert len(set(server.bundle_paths)) == 1
 
 
 @pytest.mark.asyncio
