@@ -274,6 +274,7 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
                 and not event.verified
             )
             await alice.close()
+            await alice.client.close()
             alice = open_session(tmp_path / "alice", client())
             assert await alice.next_batch() == batch
             await alice.ack(batch)
@@ -296,11 +297,13 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
             await settle(alice)
             assert clear_message(alice.client.olm).key_shared_by is None
             await alice.close()
+            await alice.client.close()
             alice = open_session(tmp_path / "alice", client())
             assert clear_message(alice.client.olm).body == "old"
         finally:
             stopped.set()
             await alice.close()
+            await alice.client.close()
             await asyncio.gather(runner, return_exceptions=True)
             await bob_sync.close()
             await sender.close()
