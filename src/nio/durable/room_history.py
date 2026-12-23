@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from contextlib import suppress
 from sqlite3 import Error as DatabaseError
 from time import time
@@ -210,29 +211,37 @@ class History:
             return key, bundle
         return None
 
+    def expired(self, now: float) -> Iterator[tuple[str, dict[str, dict], str, dict]]:
+        for kind, entries, timestamp, age in (
+            ("history_invite", self.invites, "accepted_at", INVITE_AGE),
+            ("history_bundle", self.bundles, "received_at", BUNDLE_AGE),
+        ):
+            for key, value in entries.items():
+                if now - value[timestamp] >= age:
+                    yield kind, entries, key, value
+
     def kick(self) -> None:
         """Wake the importer without holding the sync poll open."""
-        if self.session._running is not None and not self.session.closing:
-            self.wake.set()
-            if (
-                self.task is None or self.task.done() and self.task.exception() is None
-            ) and (self.bundles or self.invites):
-                self.task = asyncio.create_task(self.run())
+        if self.session._running is None or self.session.closing:
+            return
+        if self.task is not None:
+            if not self.task.done():
+                self.wake.set()
+                return
+            if self.task.exception() is not None:
+                return  # The runner owns reporting and teardown.
+        if any(self.due(room) for room in self.invites) or next(
+            self.expired(time()), None
+        ):
+            self.task = asyncio.create_task(self.run())
 
     async def run(self) -> None:
+        """Process due bundles until idle, backing off on transient errors."""
         session = self.session
         while not session.closing:
             await session._make_durable()
             now = time()
-            expired = [
-                (kind, entries, key, value)
-                for kind, entries, timestamp, age in (
-                    ("history_invite", self.invites, "accepted_at", INVITE_AGE),
-                    ("history_bundle", self.bundles, "received_at", BUNDLE_AGE),
-                )
-                for key, value in entries.items()
-                if now - value[timestamp] >= age
-            ]
+            expired = list(self.expired(now))
             if expired:
                 async with session._store.async_transaction(
                     phase="history", on_body_error=session._poison
@@ -268,7 +277,8 @@ class History:
             if not isinstance(payload, dict):
                 raise ValueError("expected a keys query object")
             query = KeysQueryResponse.from_dict(payload, {user})
-        except (ValueError, TypeError, RecursionError) as error:
+        except Exception as error:
+            # No usable key query answer; leave the bundle eligible for retry.
             raise ConnectionRetriesExhausted from error
         if not isinstance(query, KeysQueryResponse) or not isinstance(
             query.device_keys.get(user), dict
@@ -491,12 +501,7 @@ class History:
                         "Not sharing room history: local device is not cross-signed"
                     )
                     return False
-                sessions = [
-                    session
-                    for by_id in olm.inbound_group_store[room_id].values()
-                    for session in by_id.values()
-                ]
-                if not sessions:
+                if not any(olm.inbound_group_store[room_id].values()):
                     return False
                 query = await outbound.keys_query({user_id})
                 original = self.choose_invite_devices(user_id, query)
@@ -505,6 +510,11 @@ class History:
                         "Not sharing room history: no eligible recipient device"
                     )
                     return False
+                sessions = [
+                    session
+                    for by_id in olm.inbound_group_store[room_id].values()
+                    for session in by_id.values()
+                ]
                 file = await self.upload_invite_bundle(
                     make_bundle(sessions, olm.device_id), http_binding
                 )

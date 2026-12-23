@@ -369,7 +369,9 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 return
             if same_lookup:
                 assert isinstance(await send_notice("first"), RoomSendResponse)
-                assert not nio_client.olm.should_share_group_session(ROOM)
+                assert not nio_client.olm.should_share_group_session(
+                    ROOM, nio_client._room_shares_history(ROOM)
+                )
                 nio_client.olm.users_for_key_query.add(recipient)
                 async with session._crypto_lock:
                     sending = await start_task(send_notice())
