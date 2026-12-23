@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 
+from .._json_copy import decode_event_json
 from ..api import Api
 from ..client.base_client import _SyncItem
 from ..event_builders import ToDeviceMessage
@@ -133,7 +134,7 @@ class OutboundCrypto:
         body = await self.session._transport.request(
             request.method, request.path, request.body
         )
-        decoded = json.loads(body)
+        decoded = decode_event_json(body)
         async with self.async_transaction():
             response, observations = self.crypto.apply(request, decoded)
             if isinstance(response, ErrorResponse):

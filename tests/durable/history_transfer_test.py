@@ -1127,7 +1127,8 @@ async def test_hostile_invitee_keys_do_not_break_send_or_restart(
         assert isinstance(result, RoomSendResponse)
     assert not alice.poisoned
     if problem in bad_names:
-        assert alice.client.device_store[BOB]["BOB"].display_name == ""
+        expected = "�" if problem == "surrogate name" else ""
+        assert alice.client.device_store[BOB]["BOB"].display_name == expected
     await alice.close()
     await assert_sync_continues(server, reopen(USER))
 
@@ -1334,9 +1335,7 @@ async def test_invite_shares_with_device_that_returns_with_same_keys(rig):
     new_history(alice, 1)
     await alice.client.keys_query({BOB})
     assert not alice.client.device_store[BOB]["BOB"].deleted
-    server.query_answer = lambda _: web.json_response(
-        {"device_keys": {BOB: {"BOB": []}}}
-    )
+    server.query_answer = lambda _: web.json_response({"device_keys": {BOB: {}}})
     await alice.client.keys_query({BOB})
     assert alice.client.device_store[BOB]["BOB"].deleted
     server.query_answer = None

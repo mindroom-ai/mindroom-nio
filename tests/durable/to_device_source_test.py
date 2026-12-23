@@ -111,7 +111,11 @@ def test_to_device_source_rejects_custom_filter():
 @pytest.mark.parametrize("sliding", [False, True], ids=["classic", "sliding"])
 @pytest.mark.parametrize(
     "event_type,content",
-    [("m.room_key_bundle", {"room_id": ROOM}), ("org.example.notice", {})],
+    [
+        ("m.room.encrypted", {"algorithm": "org.example.algorithm", "sender_key": "k"}),
+        ("org.example.notice", {}),
+        ("m.room_key_bundle", {"room_id": ROOM}),
+    ],
 )
 async def test_sync_skips_to_device_events_that_parse_to_nothing(
     tmp_path, sliding, event_type, content

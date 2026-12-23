@@ -26,6 +26,7 @@ from .misc import (
     BadEventType,
     BaseEvent,
     UnknownBadEvent,
+    _membership_content,
     validate_or_badevent,
     verify,
 )
@@ -76,7 +77,7 @@ class Event(BaseEvent):
     def __post_init__(self):
         self.event_id = self.source["event_id"]
         self.sender = self.source["sender"]
-        self.server_timestamp = self.source["origin_server_ts"]
+        self.server_timestamp = min(2**53 - 1, max(0, self.source["origin_server_ts"]))
 
     @classmethod
     def from_dict(cls, parsed_dict: dict[Any, Any]) -> Event | BadEventType:
@@ -106,6 +107,9 @@ class Event(BaseEvent):
             event_dict (dict): The dictionary representation of the event.
 
         """
+        if event_dict["type"] == "m.room.member":
+            return RoomMemberEvent.from_dict(event_dict)
+
         if "unsigned" in event_dict:
             if "redacted_because" in event_dict["unsigned"]:
                 return RedactedEvent.from_dict(event_dict)
@@ -120,8 +124,6 @@ class Event(BaseEvent):
             return RoomJoinRulesEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.history_visibility":
             return RoomHistoryVisibilityEvent.from_dict(event_dict)
-        elif event_dict["type"] == "m.room.member":
-            return RoomMemberEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.canonical_alias":
             return RoomAliasEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.name":
@@ -1467,19 +1469,13 @@ class RoomMemberEvent(Event):
     prev_content: dict[str, Any] | None = None
 
     @classmethod
-    @verify(Schemas.room_membership)
+    @verify(Schemas.joined_room_membership)
     def from_dict(cls, parsed_dict: dict[Any, Any]) -> RoomMemberEvent | BadEventType:
-        content = parsed_dict.get("content", {})
-        unsigned = parsed_dict.get("unsigned", {})
-        prev_content = unsigned.get("prev_content", None)
-
-        membership = content["membership"]
-        prev_membership = prev_content.get("membership") if prev_content else None
-
+        content, prev_membership, prev_content = _membership_content(parsed_dict)
         return cls(
             parsed_dict,
             parsed_dict["state_key"],
-            membership,
+            content["membership"],
             prev_membership,
             content,
             prev_content,

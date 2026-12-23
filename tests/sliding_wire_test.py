@@ -316,7 +316,6 @@ def test_malformed_response_shapes_return_errors(payload) -> None:
         {"expanded_timeline": []},
         {"unstable_expanded_timeline": 1},
         {"stripped_state": {}},
-        {"invite_state": [42]},
         {"lists": [1]},
         {"joined_count": "2"},
         {"membership": []},
@@ -328,6 +327,18 @@ def test_malformed_room_shapes_return_errors(room) -> None:
         {"pos": "p", "rooms": {"!r:x": room}}
     )
     assert isinstance(response, nio.SlidingSyncError)
+
+
+@pytest.mark.parametrize("section", ["invite_state", "stripped_state"])
+def test_malformed_sliding_event_is_not_a_response_error(section):
+    response = responses.SlidingSyncResponse.from_dict(
+        {"pos": "p", "rooms": {"!r:x": {section: [42, {"type": "m.room.name"}]}}}
+    )
+    assert isinstance(response, nio.SlidingSyncResponse)
+    first, second = response.rooms["!r:x"].stripped_state
+    assert isinstance(first, nio.UnknownBadEvent)
+    assert isinstance(second, nio.UnknownBadEvent)
+    assert second.source["type"] == "m.room.name"
 
 
 @pytest.mark.parametrize(
@@ -435,6 +446,12 @@ def test_server_error_preserves_retry_and_logout_fields() -> None:
         },
     ],
 )
-def test_nested_event_parse_failures_return_errors(payload) -> None:
+def test_nested_event_parse_failures_are_retained(payload) -> None:
     response = responses.SlidingSyncResponse.from_dict(payload)
-    assert isinstance(response, nio.SlidingSyncError)
+    assert isinstance(response, nio.SlidingSyncResponse)
+    if response.rooms:
+        room = response.rooms["!r:x"]
+        [event] = room.timeline or room.required_state
+    else:
+        [event] = response.to_device_events or response.account_data_events
+    assert isinstance(event, (nio.BadEvent, nio.UnknownBadEvent))

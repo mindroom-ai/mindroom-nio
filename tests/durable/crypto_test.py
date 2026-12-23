@@ -5,6 +5,7 @@ from uuid import UUID
 
 import pytest
 import vodozemac
+from aiohttp import web
 from unpaddedbase64 import decode_base64
 
 from nio import AsyncClient
@@ -14,7 +15,15 @@ from nio.events import MegolmEvent, RoomKeyRequest, RoomKeyRequestCancellation
 from nio.durable.crypto import CryptoMaintenance
 from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.responses import ErrorResponse, KeysUploadResponse
+from nio.responses import (
+    ErrorResponse,
+    KeysClaimResponse,
+    KeysQueryResponse,
+    KeysUploadResponse,
+)
+from nio.store import SqliteMemoryStore
+
+from .client_test import open_session
 
 USER = "@alice:example.org"
 CONSUMER = UUID("6a45b5a6-906d-4aeb-8aa1-494b3ef9b5fd")
@@ -131,6 +140,40 @@ def test_query_response_preserves_newer_invalidation_after_restart(tmp_path):
         assert following.kind == "query"
         assert following.request_id != request.request_id
         assert json.loads(following.body)["device_keys"] == {USER: []}
+    finally:
+        store.close()
+
+
+def test_query_does_not_delete_a_known_device_with_an_unusable_entry(tmp_path):
+    devices = {
+        dev: Olm(USER, dev, SqliteMemoryStore(USER, dev)).share_keys()["device_keys"]
+        for dev in ("PRESENT", "ABSENT")
+    }
+    store, olm, maintenance = open_crypto(tmp_path)
+    try:
+        with store.transaction():
+            request = maintenance.enqueue_query({USER})
+            maintenance.apply(request, {"device_keys": {USER: devices}})
+            assert set(olm.device_store[USER]) == set(devices)
+            request = maintenance.enqueue_query({USER})
+            response, _ = maintenance.apply(
+                request, {"device_keys": {USER: {"PRESENT": {}}}}
+            )
+            assert isinstance(response, KeysQueryResponse)
+            assert response.device_keys == {USER: {}}
+    finally:
+        store.close()
+
+    store, olm, maintenance = open_crypto(tmp_path)
+    try:
+        assert olm.device_store[USER]["ABSENT"].deleted
+        assert not olm.device_store[USER]["PRESENT"].deleted
+        with store.transaction():
+            request = maintenance.enqueue_query({USER})
+            maintenance.apply(
+                request, {"device_keys": {USER: {"PRESENT": devices["PRESENT"]}}}
+            )
+        assert not olm.device_store[USER]["PRESENT"].deleted
     finally:
         store.close()
 
@@ -371,7 +414,7 @@ def test_waiting_share_and_signed_claim_survive_restart(tmp_path, trusted):
                 claim,
                 {
                     "one_time_keys": {
-                        USER: {"OTHER": {f"signed_curve25519:{key_id}": signed_key}}
+                        USER: {"OTHER": {f"signed_curve25519:{key_id}": signed_key}},
                     }
                 },
             )
@@ -512,3 +555,101 @@ def test_unknown_device_cancellation_does_not_block_restart(
             assert maintenance.next_request() is None
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    "malformed_claim",
+    [
+        [],
+        {},
+        {"signed_curve25519:k": {"key": "invalid", "signatures": []}},
+        "invalid",
+    ],
+)
+def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
+    store, olm, maintenance = open_crypto(tmp_path)
+    peer = Olm(USER, "OTHER", SqliteMemoryStore(USER, "OTHER"))
+    bad_peer = Olm(USER, "BAD", SqliteMemoryStore(USER, "BAD"))
+    keys = peer.share_keys()
+    bad_keys = bad_peer.share_keys()
+    if malformed_claim == "invalid":
+        key = {"key": "invalid"}
+        key["signatures"] = {USER: {"ed25519:BAD": bad_peer.sign_json(key)}}
+        malformed_claim = {"signed_curve25519:k": key}
+    try:
+        with store.transaction():
+            request = maintenance.enqueue_query({USER})
+            response, _ = maintenance.apply(
+                request,
+                {
+                    "device_keys": {
+                        USER: {
+                            "MALFORMED": [],
+                            "BAD": bad_keys["device_keys"],
+                            "OTHER": keys["device_keys"],
+                        }
+                    }
+                },
+            )
+            assert isinstance(response, KeysQueryResponse)
+            assert set(olm.device_store[USER]) == {"BAD", "OTHER"}
+            request = maintenance.enqueue_claim({USER: ["BAD", "OTHER"]})
+            response, _ = maintenance.apply(
+                request,
+                {
+                    "one_time_keys": {
+                        "@other:example.org": [],
+                        USER: {
+                            "BAD": malformed_claim,
+                            "OTHER": dict([next(iter(keys["one_time_keys"].items()))]),
+                        },
+                    }
+                },
+            )
+            assert isinstance(response, KeysClaimResponse)
+        assert olm.session_store.get(peer.account.identity_keys["curve25519"])
+        assert not olm.session_store.get(bad_peer.account.identity_keys["curve25519"])
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_durable_keys_clean_unsigned_display_name_without_accepting_changed_signature(
+    tmp_path,
+):
+    from .runner_test import homeserver
+
+    peers = {
+        dev: Olm(USER, dev, SqliteMemoryStore(USER, dev)) for dev in ("GOOD", "BAD")
+    }
+    keys = {dev: peer.share_keys() for dev, peer in peers.items()}
+    devices = {dev: key["device_keys"] for dev, key in keys.items()}
+    devices["GOOD"]["unsigned"] = {"device_display_name": "bad \ud800 name"}
+    claims = {
+        dev: dict([next(iter(key["one_time_keys"].items()))])
+        for dev, key in keys.items()
+    }
+    next(iter(claims["BAD"].values()))["key"] += "\ud800"
+
+    async def query(_):
+        return web.json_response({"device_keys": {USER: devices}})
+
+    async def claim(_):
+        return web.json_response({"one_time_keys": {USER: claims}})
+
+    async with homeserver(None, query=query, claim=claim) as (url, _):
+        session = open_session(tmp_path)
+        session.client.homeserver = url
+        try:
+            await session.client.keys_query({USER})
+            assert (
+                session.client.device_store[USER]["GOOD"].display_name == "bad � name"
+            )
+            await session.client.keys_claim({USER: list(peers)})
+            sessions = session.client.olm.session_store
+            assert sessions.get(peers["GOOD"].account.identity_keys["curve25519"])
+            assert not sessions.get(peers["BAD"].account.identity_keys["curve25519"])
+            assert not session.poisoned
+        finally:
+            await session.close()
+            await session.client.close()

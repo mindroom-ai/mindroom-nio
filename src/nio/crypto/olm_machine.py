@@ -910,11 +910,12 @@ class Olm:
 
                 changed[user_id][device_id] = user_devices[device_id]
 
-            current_devices = set(device_dict.keys())
             stored_devices = {
                 device.id for device in self.device_store.active_user_devices(user_id)
             }
-            deleted_devices = stored_devices - current_devices
+            deleted_devices = stored_devices.difference(
+                device_dict, response.dropped_device_ids.get(user_id, ())
+            )
 
             for device_id in deleted_devices:
                 device = self.device_store[user_id][device_id]
@@ -1067,7 +1068,10 @@ class Olm:
                     "Mismatched session id while creating " "inbound group session"
                 )
 
-        except vodozemac.SessionCreationException as e:
+        except (
+            vodozemac.SessionCreationException,
+            vodozemac.SessionKeyDecodeException,
+        ) as e:
             logger.warning(e)
             return
 
@@ -1553,8 +1557,8 @@ class Olm:
 
         verified = False
 
-        assert event.sender_key
-        assert event.session_id
+        if not event.sender_key or not event.session_id:
+            raise EncryptionError("Megolm event is missing a sender key or session ID")
         session = self.inbound_group_store.get(
             room_id, event.sender_key, event.session_id
         )
@@ -1679,26 +1683,24 @@ class Olm:
     ):
         logger.debug(f"Decrypting event of type {type(event).__name__}")
         if isinstance(event, OlmEvent):
-            try:
-                own_key = self.account.identity_keys["curve25519"]
-                own_ciphertext = event.ciphertext[own_key]
-            except KeyError:
-                logger.warning("Olm event doesn't contain ciphertext for our key")
-                return None
-
+            own_key = self.account.identity_keys["curve25519"]
             message: vodozemac.PreKeyMessage | vodozemac.AnyOlmMessage
-            if own_ciphertext["type"] == 0:
-                message = vodozemac.PreKeyMessage.from_base64(own_ciphertext["body"])
-            elif own_ciphertext["type"] == 1:
-                message = vodozemac.AnyOlmMessage.normal(
-                    decode_base64(own_ciphertext["body"])
-                )
-            else:
+            try:
+                own_ciphertext = event.ciphertext[own_key]
+                kind, body = own_ciphertext["type"], own_ciphertext["body"]
+                if type(kind) is not int or not isinstance(body, str):
+                    raise TypeError("Invalid Olm ciphertext fields")
+                if kind == 0:
+                    message = vodozemac.PreKeyMessage.from_base64(body)
+                elif kind == 1:
+                    message = vodozemac.AnyOlmMessage.normal(decode_base64(body))
+                else:
+                    raise ValueError("Unknown Olm message type")
+            except (KeyError, TypeError, ValueError) as error:
                 logger.warning(
-                    f"Unsupported olm message type: {own_ciphertext['type']}"
+                    "Ignoring malformed Olm ciphertext: %s", type(error).__name__
                 )
                 return None
-            assert message
 
             return self.decrypt(event.sender, event.sender_key, message)
 
@@ -1746,6 +1748,11 @@ class Olm:
                 self.save_session(sender_key, s)
                 # Save the account after vodozemac consumed the one-time key.
                 self.save_account()
+            except vodozemac.KeyException as error:
+                logger.warning(
+                    "Ignoring malformed Olm sender key: %s", type(error).__name__
+                )
+                return None
             except (
                 vodozemac.OlmDecryptionException,
                 vodozemac.DecodeException,
@@ -2113,15 +2120,18 @@ class Olm:
         """
         try:
             signature_base64 = json["signatures"][user_id][f"ed25519:{device_id}"]
-            user_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
+        except (KeyError, TypeError):
+            return False
+        if not isinstance(user_key, str) or not isinstance(signature_base64, str):
+            return False
+        try:
+            public_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
             signature = vodozemac.Ed25519Signature.from_base64(signature_base64)
             message = Api.to_canonical_json(
                 {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
             ).encode()
-            user_key.verify_signature(message, signature)
+            public_key.verify_signature(message, signature)
         except (
-            KeyError,
-            TypeError,
             ValueError,
             RecursionError,
             vodozemac.SignatureException,

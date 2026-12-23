@@ -634,6 +634,32 @@ class TestClass:
 
         assert client.users_for_key_query == {BOB_ID}
 
+    def test_key_query_ignores_undecodable_key_before_serializing(self, client):
+        client.receive_response(self.login_response)
+        good = self.keys_query_response.device_keys[ALICE_ID][ALICE_DEVICE_ID]
+        unusable = good | {
+            "device_id": "UNUSABLE",
+            "keys": {
+                "curve25519:UNUSABLE": good["keys"][f"curve25519:{ALICE_DEVICE_ID}"],
+                "ed25519:UNUSABLE": "!",
+            },
+            "signatures": {
+                ALICE_ID: {
+                    "ed25519:UNUSABLE": good["signatures"][ALICE_ID][
+                        f"ed25519:{ALICE_DEVICE_ID}"
+                    ]
+                }
+            },
+            "org.example.extra": "\ud800",
+        }
+        response = KeysQueryResponse.from_dict(
+            {"device_keys": {ALICE_ID: {"UNUSABLE": unusable, ALICE_DEVICE_ID: good}}}
+        )
+        assert isinstance(response, KeysQueryResponse)
+        assert set(response.device_keys[ALICE_ID]) == {"UNUSABLE", ALICE_DEVICE_ID}
+        client.receive_response(response)
+        assert set(client.device_store[ALICE_ID]) == {ALICE_DEVICE_ID}
+
     def test_query_rule(self, tempdir):
         client = Client("ephemeral", "DEVICEID", tempdir)
         client.receive_response(self.login_response)

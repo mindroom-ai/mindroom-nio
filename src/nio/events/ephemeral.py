@@ -23,9 +23,9 @@ Ephemeral events are used for typing notifications and read receipts.
 
 from __future__ import annotations
 
-import copy
 from dataclasses import dataclass, field
 
+from .._json_copy import copy_json
 from ..api import ReceiptType
 from ..schemas import Schemas
 from .misc import verify_or_none
@@ -55,7 +55,7 @@ class EphemeralEvent:
             event_dict (dict): The dictionary representation of the event.
 
         """
-        source = copy.deepcopy(event_dict)
+        source = copy_json(event_dict)
         event = None
         if event_dict["type"] == "m.typing":
             event = TypingNoticeEvent.from_dict(event_dict)

@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import vodozemac
 
+from .._json_copy import decode_event_json
 from ..api import Api
 from ..crypto import (
     InboundGroupSession,
@@ -274,7 +275,7 @@ class History:
         method, path, data = Api.keys_query("", {user})
         response = await self.session._transport.request(method, path, data)
         try:
-            payload = json.loads(response)
+            payload = decode_event_json(response)
             if not isinstance(payload, dict):
                 raise ValueError("expected a keys query object")
             query = KeysQueryResponse.from_dict(payload, {user})
@@ -446,7 +447,7 @@ class History:
             body = await self.session._transport.request(
                 *Api.keys_claim("", {user_id: missing})
             )
-            claimed = KeysClaimResponse.from_dict(json.loads(body))
+            claimed = KeysClaimResponse.from_dict(decode_event_json(body))
             if not isinstance(claimed, KeysClaimResponse):
                 raise LocalProtocolError("invalid invitee keys claim response")
             async with outbound.async_transaction():

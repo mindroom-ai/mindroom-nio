@@ -23,12 +23,12 @@ across installations on a particular device.
 
 from __future__ import annotations
 
-import copy
 import re
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any
 
+from .._json_copy import copy_json
 from ..api import PushRuleKind
 from ..schemas import Schemas
 from .misc import verify, verify_or_none
@@ -52,7 +52,7 @@ class AccountDataEvent:
         cls,
         event_dict: dict[Any, Any],
     ):
-        source = copy.deepcopy(event_dict)
+        source = copy_json(event_dict)
         if event_dict["type"] == "m.fully_read":
             event = FullyReadEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.tag":
