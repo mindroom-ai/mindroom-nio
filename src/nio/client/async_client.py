@@ -3391,9 +3391,11 @@ class AsyncClient(Client):
         user_id: str,
         *,
         reason: str | None = None,
-        share_history: bool = True,
     ) -> RoomInviteResponse | RoomInviteError:
         """Invite a user to a room.
+
+        With durable sync, nio tries to send shareable encrypted history first.
+        A failed history share does not stop the invite.
 
         Calls receive_response() to update the client state if necessary.
 
@@ -3405,14 +3407,12 @@ class AsyncClient(Client):
                 invited to.
             user_id (str): The user id of the user that should be invited.
             reason: Optional reason sent with the invite.
-            share_history: Try to send shareable encrypted history first when
-                using durable sync. A failed history share does not stop the invite.
         """
         durable = self._durable_session
         attempted: set[str] = set()
         success = False
         try:
-            if durable and share_history:
+            if durable:
                 await durable._history.share(room_id, user_id, attempted)
             method, path, data = Api.room_invite(
                 self.access_token, room_id, user_id, reason=reason

@@ -361,7 +361,6 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
 @pytest.mark.parametrize(
     "condition",
     [
-        "disabled",
         "unencrypted",
         "not signed",
         "unsigned recipient",
@@ -386,9 +385,7 @@ async def test_invite_falls_back_and_only_refusal_rotates(rig, condition):
     await joined_state(alice, "shared", state)
     new_history(alice, 1)
     old_group = alice.client.olm.outbound_group_sessions[ROOM]
-    result = await alice.client.room_invite(
-        ROOM, BOB, share_history=condition != "disabled"
-    )
+    result = await alice.client.room_invite(ROOM, BOB)
     assert server.events[-1] == "invite"
     if condition == "invite":
         assert isinstance(result, RoomInviteError)
@@ -402,7 +399,7 @@ async def test_invite_falls_back_and_only_refusal_rotates(rig, condition):
         assert isinstance(result, RoomInviteResponse)
         assert not server.inbox[BOB]
         assert alice.client.olm.outbound_group_sessions[ROOM] is old_group
-    if condition in ("disabled", "unencrypted", "not signed"):
+    if condition in ("unencrypted", "not signed"):
         assert server.events == ["invite"]
     elif condition == "unsigned recipient":
         assert server.events == ["query", "invite"]
