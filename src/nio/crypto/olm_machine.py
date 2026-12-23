@@ -707,56 +707,47 @@ class Olm:
         return events_for_users
 
     def _handle_key_claiming(self, response):
-        keys = response.one_time_keys
-
-        for user_id, user_devices in keys.items():
-            for device_id, one_time_key in user_devices.items():
-                # We need to find the device curve key for the wanted
-                # user and his device.
-                try:
-                    device = self.device_store[user_id][device_id]
-                except KeyError:
+        for user_id, user_devices in response.one_time_keys.items():
+            if not isinstance(user_devices, dict):
+                logger.warning("Ignoring malformed user in keys claim response")
+                continue
+            for device_id, one_time_keys in user_devices.items():
+                device = self.device_store[user_id].get(device_id)
+                key_object = (
+                    next(iter(one_time_keys.values()), None)
+                    if isinstance(one_time_keys, dict)
+                    else None
+                )
+                if (
+                    not device
+                    or not isinstance(key_object, dict)
+                    or not isinstance(key_object.get("key"), str)
+                    or not self.verify_json(
+                        key_object, device.ed25519, user_id, device_id
+                    )
+                ):
                     logger.warning(
-                        f"Curve key for user {user_id} and device {device_id} not found, failed to start Olm session"
+                        "Ignoring unusable one-time key for %s %s", user_id, device_id
+                    )
+                    continue
+                try:
+                    session = self.create_session(key_object["key"], device.curve25519)
+                except (vodozemac.KeyException, vodozemac.SessionCreationException):
+                    logger.warning(
+                        "Ignoring undecodable Olm key for %s %s", user_id, device_id
                     )
                     continue
 
-                logger.info(
-                    f"Found curve key for user {user_id} and device {device_id}"
-                )
+                if device in self.wedged_devices:
+                    self.wedged_devices.remove(device)
+                    self._queue_dummy_message(session, device)
 
-                key_object = next(iter(one_time_key.values()))
-
-                verified = self.verify_json(
-                    key_object, device.ed25519, user_id, device_id
-                )
-                if verified:
-                    logger.info(
-                        f"Successfully verified signature for one-time key of device {device_id} of user {user_id}."
+                if device in self.key_request_devices_no_session:
+                    self.key_request_devices_no_session.remove(device)
+                    events = self.key_requests_waiting_for_session.pop(
+                        (user_id, device_id), {}
                     )
-                    logger.info(
-                        f"Creating Outbound Session for device {device_id} of user {user_id}"
-                    )
-                    session = self.create_session(key_object["key"], device.curve25519)
-
-                    if device in self.wedged_devices:
-                        self.wedged_devices.remove(device)
-                        self._queue_dummy_message(session, device)
-
-                    if device in self.key_request_devices_no_session:
-                        self.key_request_devices_no_session.remove(device)
-
-                        events = self.key_requests_waiting_for_session.pop(
-                            (device.user_id, device.device_id), {}
-                        )
-                        self.received_key_requests.update(events)
-
-                else:
-                    logger.warning(
-                        "Signature verification for one-time key of "
-                        f"device {device_id} of user {user_id} failed, could not start "
-                        "Olm session."
-                    )
+                    self.received_key_requests.update(events)
 
     # This function is copyrighted under the Apache 2.0 license Zil0
     def _handle_key_query(self, response: KeysQueryResponse) -> None:
@@ -772,11 +763,14 @@ class Olm:
                 if user_id == self.user_id and device_id == self.device_id:
                     continue
 
-                if payload["user_id"] != user_id or payload["device_id"] != device_id:
+                if (
+                    payload.get("user_id") != user_id
+                    or payload["device_id"] != device_id
+                ):
                     logger.warning(
                         "Mismatch in keys payload of device "
                         f"{payload['device_id']} "
-                        f"({device_id}) of user {payload['user_id']} "
+                        f"({device_id}) of user {payload.get('user_id')} "
                         f"({user_id}).",
                     )
                     continue
@@ -785,18 +779,25 @@ class Olm:
                     key_dict = payload["keys"]
                     signing_key = key_dict[f"ed25519:{device_id}"]
                     curve_key = key_dict[f"curve25519:{device_id}"]
-                    if "unsigned" in payload:
-                        display_name = payload["unsigned"].get(
-                            "device_display_name", ""
-                        )
-                    else:
-                        display_name = ""
+                    unsigned = payload.get("unsigned")
+                    display_name = (
+                        unsigned.get("device_display_name", "")
+                        if isinstance(unsigned, dict)
+                        else ""
+                    )
                 except KeyError as e:
                     logger.warning(
                         f"Invalid identity keys payload from device {device_id} of"
                         f" user {user_id}: {e}."
                     )
                     continue
+
+                if not isinstance(display_name, str):
+                    display_name = ""
+                try:
+                    display_name.encode()
+                except UnicodeEncodeError:
+                    display_name = ""
 
                 verified = self.verify_json(payload, signing_key, user_id, device_id)
 
@@ -1970,7 +1971,8 @@ class Olm:
         return signature
 
     # This function is copyrighted under the Apache 2.0 license Zil0
-    def verify_json(self, json, user_key, user_id, device_id):
+    @staticmethod
+    def verify_json(json, user_key, user_id, device_id):
         """Verifies a signed key object's signature.
         The object must have a 'signatures' key associated with an object of
         the form `user_id: {key_id: signature}`.
@@ -1984,33 +1986,23 @@ class Olm:
             True if the verification was successful, False if not.
         """
         try:
-            signatures = json.pop("signatures")
-        except (KeyError, ValueError):
-            return False
-
-        key_id = f"ed25519:{device_id}"
-        try:
-            signature_base64 = signatures[user_id][key_id]
-        except KeyError:
-            json["signatures"] = signatures
-            return False
-
-        unsigned = json.pop("unsigned", None)
-
-        try:
+            signature_base64 = json["signatures"][user_id][f"ed25519:{device_id}"]
             user_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
             signature = vodozemac.Ed25519Signature.from_base64(signature_base64)
-            message = Api.to_canonical_json(json).encode()
+            message = Api.to_canonical_json(
+                {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
+            ).encode()
             user_key.verify_signature(message, signature)
-            success = True
-        except (vodozemac.SignatureException, vodozemac.KeyException):
-            success = False
-
-        json["signatures"] = signatures
-        if unsigned:
-            json["unsigned"] = unsigned
-
-        return success
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            RecursionError,
+            vodozemac.SignatureException,
+            vodozemac.KeyException,
+        ):
+            return False
+        return True
 
     def mark_keys_as_published(self) -> None:
         self.account.mark_keys_as_published()

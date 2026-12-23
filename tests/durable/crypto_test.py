@@ -14,7 +14,13 @@ from nio.events import MegolmEvent, RoomKeyRequest, RoomKeyRequestCancellation
 from nio.durable.crypto import CryptoMaintenance
 from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.responses import ErrorResponse, KeysUploadResponse
+from nio.responses import (
+    ErrorResponse,
+    KeysClaimResponse,
+    KeysQueryResponse,
+    KeysUploadResponse,
+)
+from nio.store import SqliteMemoryStore
 
 USER = "@alice:example.org"
 CONSUMER = UUID("6a45b5a6-906d-4aeb-8aa1-494b3ef9b5fd")
@@ -510,5 +516,55 @@ def test_unknown_device_cancellation_does_not_block_restart(
         assert not olm.key_request_devices_no_session
         with store.transaction():
             assert maintenance.next_request() is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "malformed_claim",
+    [[], {}, {"signed_curve25519:k": {"key": "invalid", "signatures": []}}, "invalid"],
+)
+def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
+    store, olm, maintenance = open_crypto(tmp_path)
+    peer = Olm(USER, "OTHER", SqliteMemoryStore(USER, "OTHER"))
+    bad_peer = Olm(USER, "BAD", SqliteMemoryStore(USER, "BAD"))
+    keys = peer.share_keys()
+    bad_keys = bad_peer.share_keys()
+    if malformed_claim == "invalid":
+        key = {"key": "invalid"}
+        key["signatures"] = {USER: {"ed25519:BAD": bad_peer.sign_json(key)}}
+        malformed_claim = {"signed_curve25519:k": key}
+    try:
+        with store.transaction():
+            request = maintenance.enqueue_query({USER})
+            response, _ = maintenance.apply(
+                request,
+                {
+                    "device_keys": {
+                        USER: {
+                            "MALFORMED": [],
+                            "BAD": bad_keys["device_keys"],
+                            "OTHER": keys["device_keys"],
+                        }
+                    }
+                },
+            )
+            assert isinstance(response, KeysQueryResponse)
+            assert set(olm.device_store[USER]) == {"BAD", "OTHER"}
+            request = maintenance.enqueue_claim({USER: ["BAD", "OTHER"]})
+            response, _ = maintenance.apply(
+                request,
+                {
+                    "one_time_keys": {
+                        USER: {
+                            "BAD": malformed_claim,
+                            "OTHER": dict([next(iter(keys["one_time_keys"].items()))]),
+                        }
+                    }
+                },
+            )
+            assert isinstance(response, KeysClaimResponse)
+        assert olm.session_store.get(peer.account.identity_keys["curve25519"])
+        assert not olm.session_store.get(bad_peer.account.identity_keys["curve25519"])
     finally:
         store.close()
