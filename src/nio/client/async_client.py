@@ -314,6 +314,11 @@ AsyncFileType = AsyncBufferedReader | AsyncTextIOWrapper
 logger = logging.getLogger(__name__)
 
 
+def _http_succeeded(response: Response) -> bool:
+    transport = response.transport_response
+    return isinstance(transport, ClientResponse) and transport.status in range(200, 300)
+
+
 @dataclass
 class _CallbackScope:
     active: bool = True
@@ -3332,6 +3337,7 @@ class AsyncClient(Client):
         if (
             durable
             and isinstance(response, JoinResponse)
+            and _http_succeeded(response)
             and (inviter := inviters.get(response.room_id))
         ):
             await durable._history.accept_direct(response.room_id, inviter)
@@ -3415,11 +3421,8 @@ class AsyncClient(Client):
                 self.access_token, room_id, user_id, reason=reason
             )
             response = await self._send(RoomInviteResponse, method, path, data)
-            transport = response.transport_response
-            success = (
-                isinstance(response, RoomInviteResponse)
-                and isinstance(transport, ClientResponse)
-                and transport.status in range(200, 300)
+            success = isinstance(response, RoomInviteResponse) and _http_succeeded(
+                response
             )
             return response
         finally:

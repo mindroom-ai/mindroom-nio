@@ -16,6 +16,7 @@ from unpaddedbase64 import decode_base64, encode_base64
 from nio import (
     AsyncClient,
     Event,
+    JoinResponse,
     RoomInviteError,
     RoomInviteResponse,
     RoomSendResponse,
@@ -195,6 +196,11 @@ class HistoryServer:
             return web.json_response({})
         if "/join/" in request.path:
             self.events.append("join")
+            if self.failure == "join":
+                return web.json_response(
+                    {"errcode": "M_FORBIDDEN", "error": "Denied", "room_id": ROOM},
+                    status=403,
+                )
             return web.json_response({"room_id": ROOM})
         if request.path.endswith("/joined_members"):
             return web.json_response({"joined": {USER: {}}})
@@ -1377,3 +1383,15 @@ async def test_sliding_recipient_lookup_excludes_stale_local_invites(rig):
     )
     assert "invited members" in server.events
     assert not server.inbox[BOB]
+
+
+@pytest.mark.asyncio
+async def test_join_requires_http_success_to_accept_history(rig):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
+    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
+    server.failure = "join"
+    assert isinstance(await bob.client.join("#room:example.org"), JoinResponse)
+    assert ROOM not in bob._history.invites
