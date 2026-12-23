@@ -2413,7 +2413,9 @@ class AsyncClient(Client):
                     if self.should_query_keys:
                         if durable is not None:
                             http_binding.check(self)
-                        await self.keys_query()
+                            await durable._outbound.ensure_keys()
+                        else:
+                            await self.keys_query()
 
                 # A share another caller started may end without sharing, for
                 # example when that caller is cancelled, so check again after it.

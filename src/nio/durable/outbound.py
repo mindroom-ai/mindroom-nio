@@ -368,6 +368,14 @@ class OutboundCrypto:
                 http_binding.check(self.client)
                 await self._joined_members(room_id)
 
+    async def ensure_keys(self) -> None:
+        """Refresh keys the caller found due, unless maintenance already did."""
+        async with self._locked() as http_binding:
+            await self._finish_pending(http_binding)
+            if self.client.should_query_keys:
+                http_binding.check(self.client)
+                await self._keys_query()
+
     async def request_room_key(
         self, event: MegolmEvent, tx_id: str | None = None
     ) -> RoomKeyRequestResponse:
