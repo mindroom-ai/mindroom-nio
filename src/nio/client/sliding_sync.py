@@ -22,6 +22,18 @@ from .base_client import _SyncItem
 if TYPE_CHECKING:
     from .base_client import Client
 
+_STATE_ATTRIBUTES = {
+    "m.room.name": ("name", None),
+    "m.room.canonical_alias": ("canonical_alias", None),
+    "m.room.topic": ("topic", None),
+    "m.room.avatar": ("room_avatar_url", None),
+    "m.room.join_rules": ("join_rule", "invite"),
+    "m.room.guest_access": ("guest_access", "forbidden"),
+    "m.room.history_visibility": ("history_visibility", "shared"),
+    "m.room.tombstone": ("replacement_room", None),
+    "m.room.power_levels": ("power_levels", None),
+}
+
 
 def live_event_count(room: SlidingSyncRoom) -> int:
     """Return the live suffix length, clamped to the supplied window."""
@@ -49,7 +61,7 @@ def timeline_provenance(
     )
 
 
-def _reset_snapshot(client: Client, room: MatrixRoom) -> None:
+def _reset_snapshot(client: Client, room: MatrixRoom, info: SlidingSyncRoom) -> None:
     fresh = MatrixRoom(room.room_id, room.own_user_id, room.encrypted)
     for name in (
         "tags",
@@ -62,6 +74,12 @@ def _reset_snapshot(client: Client, room: MatrixRoom) -> None:
         "unread_highlights",
     ):
         setattr(fresh, name, getattr(room, name))
+    for event in info.required_state:
+        if isinstance(event, BadEventType):
+            kind = event.source.get("type")
+            if isinstance(kind, str) and kind in _STATE_ATTRIBUTES:
+                name, _ = _STATE_ATTRIBUTES[kind]
+                setattr(fresh, name, getattr(room, name))
     if client.olm and room.encrypted:
         client.invalidate_outbound_session(room.room_id)
     room.__dict__.update(fresh.__dict__)
@@ -75,25 +93,15 @@ def _state_stub(client: Client, room: MatrixRoom, stub: SlidingSyncStateStub) ->
         room.parents.discard(stub.state_key)
     elif stub.type == "m.space.child":
         room.children.discard(stub.state_key)
-    elif stub.state_key == "":
-        attributes = {
-            "m.room.name": ("name", None),
-            "m.room.canonical_alias": ("canonical_alias", None),
-            "m.room.topic": ("topic", None),
-            "m.room.avatar": ("room_avatar_url", None),
-            "m.room.join_rules": ("join_rule", "invite"),
-            "m.room.guest_access": ("guest_access", "forbidden"),
-            "m.room.history_visibility": ("history_visibility", "shared"),
-            "m.room.tombstone": ("replacement_room", None),
-        }
-        if stub.type in attributes:
-            name, value = attributes[stub.type]
-            setattr(room, name, value)
-        elif stub.type == "m.room.power_levels":
+    elif stub.state_key == "" and stub.type in _STATE_ATTRIBUTES:
+        if stub.type == "m.room.power_levels":
             room.power_levels = PowerLevels()
             room.power_levels.creators = dict.fromkeys(room.creators, True)
             for user in room.users.values():
                 user.power_level = room.power_levels.defaults.users_default
+        else:
+            name, value = _STATE_ATTRIBUTES[stub.type]
+            setattr(room, name, value)
 
 
 def _summary(room: MatrixRoom, info: SlidingSyncRoom, departed: set[str]) -> None:
@@ -139,7 +147,7 @@ def _room_state(
     timeline_state: list[Event | BadEventType],
 ) -> Iterator[_SyncItem]:
     if reset:
-        _reset_snapshot(client, room)
+        _reset_snapshot(client, room, info)
     for event in info.required_state:
         if isinstance(event, SlidingSyncStateStub):
             if event.type == "m.room.encryption":
