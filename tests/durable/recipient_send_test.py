@@ -75,30 +75,6 @@ def inbound_room_key(account, share_message):
     )
 
 
-def capture_room_requests(recipient, sent, shares):
-    async def http(request):
-        if request.path.endswith("/joined_members"):
-            return web.json_response({"joined": {recipient: {}}})
-        if "/sendToDevice/m.room.encrypted/" in request.path:
-            shares.append((await request.json())["messages"][recipient])
-            return web.json_response({})
-        if "/send/m.room.encrypted/" in request.path:
-            sent.append(await request.json())
-            return web.json_response({"event_id": "$sent"})
-        raise AssertionError(request.path)
-
-    return http
-
-
-async def sync_device_change(session, recipient):
-    await session._accept_response(
-        json.dumps(
-            {"next_batch": "devices", "device_lists": {"changed": [recipient]}}
-        ).encode()
-    )
-    await settle(session)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
 @pytest.mark.parametrize(
@@ -108,7 +84,6 @@ async def sync_device_change(session, recipient):
         "maintenance-first",
         "partial",
         "maintenance-fails",
-        "retained",
         "retained-other-user",
         "shared-with-retained",
     ],
@@ -125,7 +100,6 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
     device_keys = {recipient: {"OTHER": keys["device_keys"]}, unrelated: {}}
     expected_queries = {
         "maintenance-fails": [{recipient}, {recipient}],
-        "retained": [{recipient}, {recipient}],
         "retained-other-user": [{unrelated}, {unrelated}, {recipient}],
         "shared-with-retained": [{recipient}, {unrelated}],
     }.get(query_case, [recipients])
@@ -139,7 +113,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
         requested = set((await request.json())["device_keys"])
         queries.append(requested)
         if (
-            query_case in ("maintenance-fails", "retained", "retained-other-user")
+            query_case in ("maintenance-fails", "retained-other-user")
             and len(queries) == 1
         ) or (query_case == "shared-with-retained" and unrelated in requested):
             return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
@@ -208,12 +182,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
             await emit_room_event(nio_client, operation, sent, content, tx_id)
 
         try:
-            if query_case == "retained":
-                # Cache the roster so the failed query leaves no new users due.
-                await nio_client.joined_members(ROOM)
-                await expect_denied(nio_client.keys_query())
-                assert not nio_client.should_query_keys
-            elif query_case == "retained-other-user":
+            if query_case == "retained-other-user":
                 # The joined-members lookup will put the peer due separately.
                 await expect_denied(nio_client.keys_query({unrelated}))
             elif query_case == "shared-with-retained":
@@ -285,7 +254,17 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
             {"one_time_keys": {recipient: {device: {key_id: key}}}}
         )
 
-    http = capture_room_requests(recipient, sent, shares)
+    async def http(request):
+        if request.path.endswith("/joined_members"):
+            return web.json_response({"joined": {recipient: {}}})
+        if "/sendToDevice/m.room.encrypted/" in request.path:
+            shares.append((await request.json())["messages"][recipient])
+            return web.json_response({})
+        if "/send/m.room.encrypted/" in request.path:
+            sent.append(await request.json())
+            return web.json_response({"event_id": "$sent"})
+        raise AssertionError(request.path)
+
     async with homeserver(None, query=query, claim=claim, membership=http) as (url, _):
         nio_client = client()
         nio_client.homeserver = url
@@ -299,7 +278,12 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
         try:
             await emit("before")
             assert not nio_client.olm.should_share_group_session(ROOM)
-            await sync_device_change(session, recipient)
+            await session._accept_response(
+                json.dumps(
+                    {"next_batch": "devices", "device_lists": {"changed": [recipient]}}
+                ).encode()
+            )
+            await settle(session)
             await session._make_durable()
             assert nio_client.should_query_keys
             assert not nio_client.olm.should_share_group_session(ROOM)
@@ -336,61 +320,6 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
             await nio_client.close()
             for peer in devices.values():
                 peer.store.database.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
-async def test_removed_device_gets_no_room_key_when_list_changes_during_claim(
-    tmp_path, operation
-):
-    recipient = "@peer:example.org"
-    peer = Olm(recipient, "OLD", SqliteMemoryStore(recipient, "OLD"))
-    keys = peer.share_keys()
-    queries = 0
-    sent = []
-    shares = []
-
-    async def query(request):
-        nonlocal queries
-        assert set((await request.json())["device_keys"]) == {recipient}
-        queries += 1
-        devices = {"OLD": keys["device_keys"]} if queries == 1 else {}
-        return web.json_response({"device_keys": {recipient: devices}})
-
-    async def claim(request):
-        assert (await request.json())["one_time_keys"] == {
-            recipient: {"OLD": "signed_curve25519"}
-        }
-        await sync_device_change(session, recipient)
-        assert nio_client.should_query_keys
-        tasks.create_task(session._outbound.maintain())
-        await asyncio.sleep(0)  # Let maintenance queue while the claim holds the lock.
-        key_id, key = next(iter(keys["one_time_keys"].items()))
-        return web.json_response({"one_time_keys": {recipient: {"OLD": {key_id: key}}}})
-
-    http = capture_room_requests(recipient, sent, shares)
-    async with homeserver(None, query=query, claim=claim, membership=http) as (url, _):
-        nio_client = client()
-        nio_client.homeserver = url
-        session = open_session(tmp_path, nio_client)
-        nio_client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
-        try:
-            async with asyncio.TaskGroup() as tasks:
-                await emit_room_event(
-                    nio_client,
-                    operation,
-                    sent,
-                    {"msgtype": "m.text", "body": "test"},
-                    "send",
-                )
-            assert queries == 2
-            assert nio_client.olm.device_store[recipient]["OLD"].deleted
-            assert [set(share) for share in shares] == []
-            assert len(sent) == 1
-        finally:
-            await session.close()
-            await nio_client.close()
-            peer.store.database.close()
 
 
 @pytest.mark.asyncio

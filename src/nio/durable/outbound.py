@@ -407,12 +407,7 @@ class OutboundCrypto:
                 list(room.users) if room.members_synced else self.member_cache[room_id]
             )
             assert users is not None
-            async with self.session._crypto_lock:
-                http_binding.check(self.client)
-                # A retained query may discover devices that need sessions.
-                await self._finish_pending(http_binding)
-                missing = self.crypto.olm.get_missing_sessions(users)
-            if missing:
+            if missing := self.crypto.olm.get_missing_sessions(users):
                 http_binding.check(self.client)
                 await self.keys_claim(missing)
             async with self.session._crypto_lock:
