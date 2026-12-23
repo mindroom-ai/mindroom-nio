@@ -105,3 +105,68 @@ async def test_to_device_source_cannot_change_existing_stream_ownership(
 def test_to_device_source_rejects_custom_filter():
     with pytest.raises(ValueError, match="to-device"):
         DurableSyncConfig(to_device_only=True, sync_filter="saved-filter")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sliding", [False, True], ids=["classic", "sliding"])
+@pytest.mark.parametrize(
+    "event_type,content",
+    [("m.room_key_bundle", {"room_id": ROOM}), ("org.example.notice", {})],
+)
+async def test_sync_skips_to_device_events_that_parse_to_nothing(
+    tmp_path, sliding, event_type, content
+):
+    from nio.durable import RecordKind
+
+    from .runner_test import drain_sync, held_polls
+    from .sliding_test import settings
+
+    def payload(cursor, event):
+        to_device = {"events": [event]}
+        if sliding:
+            to_device["next_batch"] = cursor
+            return {"pos": cursor, "extensions": {"to_device": to_device}}
+        return {"next_batch": cursor, "to_device": to_device}
+
+    sender = "@bob:example.org"
+    sync, next_poll, answers = held_polls("pos" if sliding else "since")
+    async with homeserver(sync) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client, settings() if sliding else None)
+        runner = asyncio.create_task(session.run())
+        try:
+            first = {"sender": sender, "type": event_type, "content": content}
+            (await next_poll(None)).set_result(web.json_response(payload("s1", first)))
+            consumer = asyncio.create_task(drain_sync(session))
+            try:
+                await asyncio.wait(
+                    (consumer, runner), return_when=asyncio.FIRST_COMPLETED
+                )
+                if runner.done():
+                    await runner
+                assert not await consumer
+            finally:
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
+            good = {
+                "sender": sender,
+                "type": "org.example.notice",
+                "content": {"value": 1},
+            }
+            (await next_poll("s1")).set_result(web.json_response(payload("s2", good)))
+            records = await drain_sync(session)
+            assert [
+                record.source
+                for record in records
+                if record.kind == RecordKind.TO_DEVICE
+            ] == [good]
+            await next_poll("s2")
+            assert not session.poisoned
+        finally:
+            for answer in answers:
+                if not answer.done():
+                    answer.set_result(web.json_response(payload("unused", first)))
+            await session.close()
+            await nio_client.close()
+            await asyncio.gather(runner, return_exceptions=True)

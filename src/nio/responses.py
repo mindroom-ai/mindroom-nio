@@ -2173,8 +2173,9 @@ class SyncResponse(Response):
         parsed_dict: dict[Any, Any],
     ) -> list[ToDeviceEvent | BadEventType]:
         return [
-            ToDeviceEvent.parse_event(event_dict)
+            event
             for event_dict in parsed_dict.get("events", [])
+            if (event := ToDeviceEvent.parse_event(event_dict)) is not None
         ]
 
     @staticmethod
