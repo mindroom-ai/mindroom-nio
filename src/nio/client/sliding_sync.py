@@ -75,7 +75,7 @@ def _reset_snapshot(client: Client, room: MatrixRoom, info: SlidingSyncRoom) -> 
     ):
         setattr(fresh, name, getattr(room, name))
     for event in info.required_state:
-        if isinstance(event, BadEventType):
+        if isinstance(event, BadEventType) and event.source.get("state_key") == "":
             kind = event.source.get("type")
             if isinstance(kind, str) and kind in _STATE_ATTRIBUTES:
                 name, _ = _STATE_ATTRIBUTES[kind]

@@ -1993,12 +1993,12 @@ class Olm:
             return False
         if not isinstance(user_key, str) or not isinstance(signature_base64, str):
             return False
-        message = Api.to_canonical_json(
-            {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
-        ).encode()
         try:
             public_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
             signature = vodozemac.Ed25519Signature.from_base64(signature_base64)
+            message = Api.to_canonical_json(
+                {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
+            ).encode()
             public_key.verify_signature(message, signature)
         except (vodozemac.SignatureException, vodozemac.KeyException):
             return False

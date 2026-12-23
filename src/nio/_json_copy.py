@@ -45,7 +45,7 @@ def _bounded_int(value: str) -> int | None:
         return None
 
 
-_JSON_CONTAINER = re.compile(rb'"(?:[^"\\]|\\[\s\S])*"|["{}\[\]]')
+_JSON_CONTAINER = re.compile(rb'"(?:[^"\\]++|\\[\s\S])*+"|["{}\[\]]')
 _MAX_FALLBACK_DEPTH = 64
 
 

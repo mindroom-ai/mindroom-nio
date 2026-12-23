@@ -8,7 +8,7 @@ from aiohttp import web
 from unpaddedbase64 import encode_base64
 
 from nio import BadEvent, OlmEvent, RoomMemberEvent
-from nio._json_copy import decode_event_json
+from nio._json_copy import _limit_depth, decode_event_json
 from nio.api import Api
 from nio.crypto import OlmAccount
 from nio.durable import DurableSyncConfig
@@ -253,15 +253,37 @@ async def test_durable_sync_keeps_well_formed_siblings(
 def test_decode_recovers_from_recursion_limit():
     # Python 3.14 bounds JSON depth by stack size, so go far beyond common stacks.
     depth = 1_000_000
-    body = b'{"value":' + b"[" * depth + b"0" + b"]" * depth + b',"next":1}'
+    text = 'Brackets []{} and quotes " with backslashes \\ and newlines \n'
+    quoted = json.dumps(text).encode()
+    body = (
+        b'{"value":'
+        + b"[" * depth
+        + quoted
+        + b"]" * depth
+        + b',"next":'
+        + quoted
+        + b"}"
+    )
     with pytest.raises(RecursionError):
         json.loads(body)
     decoded = decode_event_json(body)
-    assert decoded["next"] == 1
+    assert decoded["next"] == text
     value = decoded["value"]
     while isinstance(value, list):
         [value] = value
     assert value is None
+
+
+@pytest.mark.parametrize(
+    "body,match",
+    [
+        (b'{"value":[}', "unbalanced JSON container"),
+        (rb'{"value":"unfinished \"', "unterminated JSON string"),
+    ],
+)
+def test_depth_limiter_rejects_incomplete_json(body, match):
+    with pytest.raises(ValueError, match=match):
+        _limit_depth(body)
 
 
 @pytest.mark.asyncio
