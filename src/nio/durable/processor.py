@@ -138,18 +138,19 @@ class Processor:
                         != room.history_visibility
                     )
                     metadata["history_visibility"] = room.history_visibility
-                if visibility_changed or (
-                    member
-                    and isinstance(item.event, RoomMemberEvent)
-                    and item.event.membership != "join"
-                ):
-                    session.client.invalidate_outbound_session(room_id)
-                    session._outbound.member_cache.pop(room_id, None)
-                elif not historical and (
-                    member_deleted or change is not None or member
+                if not (historical or decrypted) and (
+                    visibility_changed or member_deleted or change is not None or member
                 ):
                     cache = session._outbound.member_cache
-                    invalidate = evict = member_deleted or change is not None
+                    invalidate = evict = (
+                        visibility_changed
+                        or member_deleted
+                        or change is not None
+                        or (
+                            isinstance(item.event, RoomMemberEvent)
+                            and item.event.membership != "join"
+                        )
+                    )
                     if not invalidate:
                         assert isinstance(
                             item.event, (RoomMemberEvent, InviteMemberEvent)

@@ -422,21 +422,16 @@ class OutboundCrypto:
             def current_recipients() -> set[str] | None:
                 if self.client.rooms.get(room_id) is not room or not room.encrypted:
                     return None
-                joined = (
-                    room.users
-                    if room.members_synced
-                    else self.member_cache.get(room_id)
-                )
-                if joined is None:
+                invites = room.invited_users.keys()
+                joined_only = room.history_visibility == "joined"
+                if room.members_synced:
+                    return set(room.users) - invites if joined_only else set(room.users)
+                fetched = self.member_cache.get(room_id)
+                if fetched is None:
                     return None
-                if not room.members_synced and (
-                    self.session._sliding is not None
-                    or room.history_visibility == "joined"
-                ):
-                    return set(joined)
-                if room.history_visibility == "joined":
-                    return set(joined) - room.invited_users.keys()
-                return set(joined) | room.invited_users.keys()
+                if self.session._sliding is None and not joined_only:
+                    return set(fetched) | invites
+                return set(fetched)
 
             users = current_recipients()
             if users is None:
