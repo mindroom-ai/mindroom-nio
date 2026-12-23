@@ -81,6 +81,7 @@ class Schemas:
                 "required": ["msgtype"],
             }
         },
+        "required": ["content"],
         "not": {"required": ["state_key"]},
     }
 
