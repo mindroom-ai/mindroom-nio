@@ -45,26 +45,26 @@ def validate_or_badevent(
     return None
 
 
-def membership_content(value: object) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    return {
-        key: field
-        for key, field in value.items()
-        if key not in ("reason", "displayname", "avatar_url")
-        or field is None
-        or isinstance(field, str)
-    }
+def _membership_content(
+    source: dict[Any, Any],
+) -> tuple[dict[str, Any], str | None, dict[str, Any] | None]:
+    def clean(value: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: field
+            for key, field in value.items()
+            if key not in ("reason", "displayname", "avatar_url")
+            or field is None
+            or isinstance(field, str)
+        }
 
-
-def previous_membership_content(source: dict) -> tuple[str | None, dict | None]:
+    content = clean(source["content"])
     unsigned = source.get("unsigned")
     previous = unsigned.get("prev_content") if isinstance(unsigned, dict) else None
-    content = membership_content(previous)
-    membership = content.get("membership") if content is not None else None
-    if membership in ("invite", "join", "knock", "leave", "ban"):
-        return membership, content
-    return None, None
+    if isinstance(previous, dict):
+        membership = previous.get("membership")
+        if membership in ("invite", "join", "knock", "leave", "ban"):
+            return content, membership, clean(previous)
+    return content, None, None
 
 
 def verify(schema):

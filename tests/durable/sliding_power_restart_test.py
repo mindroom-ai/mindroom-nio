@@ -14,20 +14,21 @@ from .client_test import ROOM, USER, open_session
 from .recovery_test import member
 from .sliding_test import settings, settle, window
 
+POWER = {
+    "type": "m.room.power_levels",
+    "state_key": "",
+    "event_id": "$power",
+    "sender": USER,
+    "origin_server_ts": 1,
+    "content": {"users": {USER: 75}},
+}
+
 
 @pytest.mark.asyncio
 async def test_deleted_power_state_does_not_restore_old_member_level(tmp_path):
     session = open_session(tmp_path, config=settings())
-    power = {
-        "type": "m.room.power_levels",
-        "state_key": "",
-        "event_id": "$power",
-        "sender": USER,
-        "origin_server_ts": 1,
-        "content": {"users": {USER: 75}},
-    }
     try:
-        await session._accept_response(window(state=[power, member("$join", "join")]))
+        await session._accept_response(window(state=[POWER, member("$join", "join")]))
         await settle(session)
         assert session.client.rooms[ROOM].users[USER].power_level == 75
         deleted = json.dumps(
@@ -63,15 +64,7 @@ async def test_deleted_power_state_does_not_restore_old_member_level(tmp_path):
 async def test_initial_snapshot_distinguishes_unusable_and_absent_state(
     tmp_path, malformed
 ):
-    power = {
-        "type": "m.room.power_levels",
-        "state_key": "",
-        "event_id": "$power",
-        "sender": USER,
-        "origin_server_ts": 1,
-        "content": {"users": {USER: 75}},
-    }
-    name = power | {
+    name = POWER | {
         "type": "m.room.name",
         "event_id": "$name",
         "content": {"name": "Known room"},
@@ -79,7 +72,7 @@ async def test_initial_snapshot_distinguishes_unusable_and_absent_state(
     session = open_session(tmp_path, config=settings())
     try:
         await session._accept_response(
-            window(state=[power, name, member("$join", "join")])
+            window(state=[POWER, name, member("$join", "join")])
         )
         await settle(session)
     finally:
@@ -93,7 +86,7 @@ async def test_initial_snapshot_distinguishes_unusable_and_absent_state(
         if malformed:
             state.extend(
                 [
-                    power | {"event_id": "$bad-power", "content": {"users": []}},
+                    POWER | {"event_id": "$bad-power", "content": {"users": []}},
                     {"type": "m.room.name", "state_key": "", "content": {"name": []}},
                 ]
             )

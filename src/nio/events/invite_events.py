@@ -34,8 +34,7 @@ from typing import Any
 from ..schemas import Schemas
 from .misc import (
     BadEventType,
-    membership_content,
-    previous_membership_content,
+    _membership_content,
     validate_or_badevent,
     verify,
 )
@@ -136,9 +135,7 @@ class InviteMemberEvent(InviteEvent):
     @classmethod
     @verify(Schemas.room_membership)
     def from_dict(cls, parsed_dict: dict[Any, Any]) -> InviteMemberEvent | BadEventType:
-        content = membership_content(parsed_dict["content"])
-        assert content is not None
-        prev_membership, prev_content = previous_membership_content(parsed_dict)
+        content, prev_membership, prev_content = _membership_content(parsed_dict)
         return cls(
             parsed_dict,
             parsed_dict["sender"],

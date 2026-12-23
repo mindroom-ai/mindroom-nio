@@ -18,7 +18,7 @@ from nio.durable.model import RecordKind
 from .client_test import ROOM, USER, open_session, response
 from .recovery_test import baseline, limited, member, message
 from .runner_test import homeserver
-from .sliding_test import settings, window
+from .sliding_test import settings, settle, window
 
 NESTED_VALUE = "[" * 600 + json.dumps('[]{}"') + "]" * 600
 
@@ -112,41 +112,45 @@ async def test_durable_sync_keeps_well_formed_siblings(
         config = replace(config, max_batch_bytes=1024)
     session = open_session(tmp_path, config=config)
     body = json.loads(window("$message-0") if sliding else response())
+    sections = body["extensions"] if sliding else body
+    to_device = sections.setdefault("to_device", {"events": []})["events"]
     if sliding:
         timeline = body["rooms"][ROOM]["timeline"]
-        to_device = body["extensions"]["to_device"]["events"]
     else:
         timeline = body["rooms"]["join"][ROOM]["timeline"]["events"]
-        to_device = body["to_device"] = {"events": []}
-        to_device = to_device["events"]
 
     undecryptable_olm = kind == "olm" or (
         kind == "olm-clear" and content in ("sender-key", "recipient-keys")
     )
-    special_kind = kind
+    event_type = {
+        "timeline": "m.room.message",
+        "megolm": "m.room.encrypted",
+        "olm": "m.room.encrypted",
+        "olm-clear": "m.room.encrypted",
+    }.get(kind, kind)
     if kind == "timeline":
-        timeline.insert(0, message("$other") | content)
+        timeline.insert(0, message("$other") | {"type": event_type} | content)
     elif kind == "m.sticker":
-        sticker = message("$other") | {"type": kind}
+        sticker = message("$other") | {"type": event_type}
         del sticker["content"]
         timeline.insert(0, sticker)
     elif kind in ("account-data", "m.tag"):
-        events = [{"type": kind, "content": content}]
+        events = [{"type": event_type, "content": content}]
         if kind == "m.tag":
             if sliding:
-                body["extensions"]["account_data"] = {"rooms": {ROOM: events}}
+                sections["account_data"] = {"rooms": {ROOM: events}}
             else:
                 body["rooms"]["join"][ROOM]["account_data"] = {"events": events}
         elif sliding:
-            body["extensions"]["account_data"] = {"global": events}
+            sections["account_data"] = {"global": events}
         else:
-            body["account_data"] = {"events": events}
+            sections["account_data"] = {"events": events}
     elif kind == "megolm":
         timeline.insert(
             0,
             message("$other")
             | {
-                "type": "m.room.encrypted",
+                "type": event_type,
                 "content": {
                     "algorithm": "m.megolm.v1.aes-sha2",
                     "sender_key": "k",
@@ -160,15 +164,15 @@ async def test_durable_sync_keeps_well_formed_siblings(
     else:
         if kind == "olm":
             own_key = session.client.olm.account.identity_keys["curve25519"]
-            kind, content = "m.room.encrypted", {
+            content = {
                 "algorithm": "m.olm.v1.curve25519-aes-sha2",
                 "sender_key": "k",
                 "ciphertext": {own_key: content},
             }
         elif kind == "olm-clear":
-            kind, content = "m.room.encrypted", encrypted_payload(session, content)
+            content = encrypted_payload(session, content)
         to_device.append(
-            {"type": kind, "sender": "@bob:example.org", "content": content}
+            {"type": event_type, "sender": "@bob:example.org", "content": content}
         )
     good = {
         "type": "org.example.notice",
@@ -190,10 +194,7 @@ async def test_durable_sync_keeps_well_formed_siblings(
     reopened = open_session(tmp_path, config=config)
     try:
         assert reopened.cursor == ("p1" if sliding else "s1")
-        records = []
-        while batch := await reopened.next_batch():
-            records.extend(batch.records)
-            await reopened.ack(batch)
+        records = await settle(reopened)
         assert any(
             record.kind == RecordKind.TIMELINE
             and record.source["event_id"] == "$message-0"
@@ -204,14 +205,14 @@ async def test_durable_sync_keeps_well_formed_siblings(
             for record in records
         )
         if undecryptable_olm:
-            [envelope] = [
-                r for r in records if r.source.get("type") == "m.room.encrypted"
-            ]
+            [envelope] = [r for r in records if r.source.get("type") == event_type]
             assert envelope.kind == RecordKind.TO_DEVICE
             assert isinstance(restore_event(envelope), OlmEvent)
-        if special_kind == "json":
+        if kind == "json":
             [odd] = [
-                r.source["content"] for r in records if r.source.get("type") == "json"
+                r.source["content"]
+                for r in records
+                if r.source.get("type") == event_type
             ]
             assert odd == {
                 "lone": "�",
@@ -219,19 +220,19 @@ async def test_durable_sync_keeps_well_formed_siblings(
                 "literal": r"\ud800",
                 "overflow": None,
             }
-        if special_kind == "m.sticker":
-            [record] = [r for r in records if r.source.get("type") == special_kind]
+        if kind == "m.sticker":
+            [record] = [r for r in records if r.source.get("type") == event_type]
             assert isinstance(restore_event(record), BadEvent)
-        if special_kind == "m.tag":
-            [record] = [r for r in records if r.source.get("type") == special_kind]
+        if kind == "m.tag":
+            [record] = [r for r in records if r.source.get("type") == event_type]
             assert record.kind == RecordKind.ROOM_ACCOUNT_DATA
             for tags in (restore_event(record).tags, reopened.client.rooms[ROOM].tags):
                 assert (
                     json.dumps(tags["m.favourite"]["org.example.extra"]) == NESTED_VALUE
                 )
-        if special_kind in ("json-limit", "account-data"):
-            [record] = [r for r in records if r.source.get("type") == special_kind]
-            if special_kind == "account-data":
+        if kind in ("json-limit", "account-data"):
+            [record] = [r for r in records if r.source.get("type") == event_type]
+            if kind == "account-data":
                 assert record.kind == RecordKind.GLOBAL_ACCOUNT_DATA
                 value = restore_event(record).content["value"]
             else:
@@ -242,8 +243,8 @@ async def test_durable_sync_keeps_well_formed_siblings(
                 assert value is None
             if "int" in content:
                 assert record.source["content"]["int"] is None
-        if special_kind == "oversized-to-device":
-            assert not any(r.source.get("type") == special_kind for r in records)
+        if kind == "oversized-to-device":
+            assert not any(r.source.get("type") == event_type for r in records)
         assert not reopened.poisoned
     finally:
         await reopened.close()
@@ -310,10 +311,7 @@ async def test_durable_membership_ignores_ancillary_fields(
         if membership != "invite":
             if sliding:
                 await session._accept_response(before)
-                while batch := await session.next_batch():
-                    await session.ack(batch)
-                with session._store.transaction():
-                    session._store.finish_input()
+                await settle(session)
             else:
                 await baseline(session)
             assert user in session.client.rooms[ROOM].users

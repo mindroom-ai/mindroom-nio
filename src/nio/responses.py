@@ -2397,11 +2397,7 @@ class SlidingSyncResponse(Response):
             # Event parsers can remove content or add defaults to nested dictionaries.
             parsed_extensions = copy_json(extensions)
             to_device = parsed_extensions.get("to_device", {})
-            to_device_events = [
-                event
-                for data in to_device.get("events", [])
-                if (event := ToDeviceEvent.parse_event(data)) is not None
-            ]
+            to_device_events = SyncResponse._get_to_device(to_device)
             e2ee = parsed_extensions.get("e2ee", {})
             counts = e2ee.get("device_one_time_keys_count", {})
             devices = e2ee.get("device_lists", {})

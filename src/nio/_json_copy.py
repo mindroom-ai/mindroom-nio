@@ -1,4 +1,4 @@
-"""Depth-safe copies of JSON trees received from other users."""
+"""Decode inbound JSON and make depth-safe copies of JSON trees."""
 
 from __future__ import annotations
 
@@ -23,16 +23,15 @@ def decode_event_json(body: bytes) -> Any:
     if b"\\ud" in body or b"\\uD" in body:
         body = _SURROGATE_ESCAPE.sub(_replace_surrogate, body)
     try:
-        return json.loads(
-            body,
-            parse_int=_bounded_int,
-            parse_float=_finite_float,
-            parse_constant=lambda _: None,
-        )
+        return _load_event_json(body)
     except RecursionError:
         pass
+    return _load_event_json(_limit_depth(body))
+
+
+def _load_event_json(body: bytes) -> Any:
     return json.loads(
-        _limit_depth(body),
+        body,
         parse_int=_bounded_int,
         parse_float=_finite_float,
         parse_constant=lambda _: None,
@@ -88,8 +87,3 @@ _SURROGATE_ESCAPE = re.compile(
 def _replace_surrogate(match: re.Match[bytes]) -> bytes:
     escape = match[0]
     return rb"\ufffd" if len(escape) == 6 else escape
-
-
-def event_id_or_none(source: dict) -> str | None:
-    event_id = source.get("event_id")
-    return event_id if isinstance(event_id, str) else None
