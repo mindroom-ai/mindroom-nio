@@ -187,6 +187,17 @@ class History:
         if self.invites.pop(room, None) is not None:
             self.write("history_invite", room, None)
 
+    def observe_membership(self, room: str, membership: str | None) -> None:
+        if invite := self.invites.get(room):
+            if membership in ("leave", "ban") or (
+                membership == "invite" and not invite["direct"]
+            ):
+                self.leave(room)
+            elif membership == "join" and invite["direct"]:
+                # Only bridge the interval until sync observes the HTTP join.
+                invite["direct"] = False
+                self.write("history_invite", room, invite)
+
     async def accept_direct(self, room: str, sender: str) -> None:
         async with self.session._store.async_transaction(
             phase="history", on_body_error=self.session._poison

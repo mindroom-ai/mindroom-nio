@@ -1394,3 +1394,66 @@ async def test_join_requires_http_success_to_accept_history(rig):
     server.failure = "join"
     assert isinstance(await bob.client.join("#room:example.org"), JoinResponse)
     assert ROOM not in bob._history.invites
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("leave_in_state", [True, False], ids=["state", "timeline"])
+async def test_direct_rejoin_imports_history_after_sync(rig, leave_in_state):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    assert isinstance(await bob.client.join(ROOM), JoinResponse)
+
+    payload = json.loads(response(token="joined", messages=0))
+    room = payload["rooms"]["join"][ROOM]
+    leave = member("$old-leave", "leave", BOB)
+    room["state"]["events"] = [ENCRYPTION, leave] if leave_in_state else [ENCRYPTION]
+    timeline = [] if leave_in_state else [member("$old-join", "join", BOB), leave]
+    room["timeline"]["events"] = timeline + [
+        member("$invite", "invite", BOB),
+        member("$join", "join", BOB),
+    ]
+    await bob._accept_response(json.dumps(payload).encode())
+    await settle(bob)
+    assert bob._history.due(ROOM)
+
+    runner = asyncio.create_task(bob.run())
+    try:
+        batch = await history_batch(bob)
+        await bob.ack(batch)
+        assert decrypt(bob, old).body == "old"
+    finally:
+        await bob.close()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh_invite_only", [False, True])
+async def test_membership_boundary_clears_history_acceptance(rig, fresh_invite_only):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "invite", server.inbox.pop(BOB), invite=True)
+    assert isinstance(await bob.client.join(ROOM), JoinResponse)
+    payload = json.loads(response(token="joined", messages=0))
+    payload["rooms"]["join"][ROOM]["state"]["events"] = [member("$join", "join", BOB)]
+    await bob._accept_response(json.dumps(payload).encode())
+    await settle(bob)
+    assert bob._history.due(ROOM)
+
+    if not fresh_invite_only:
+        room = {"timeline": {"events": [member("$leave", "leave", BOB)]}}
+        await bob._accept_response(
+            json.dumps(
+                {"next_batch": "left", "rooms": {"leave": {ROOM: room}}}
+            ).encode()
+        )
+        await settle(bob)
+        assert ROOM not in bob._history.invites
+    await receive(bob, "fresh-invite", invite=True)
+    assert ROOM not in bob._history.invites
+    assert not bob._history.due(ROOM)
+    assert server.events.count("download") == 0

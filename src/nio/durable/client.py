@@ -305,8 +305,6 @@ class DurableSync:
         next_epoch = epoch + (previous == "join" and membership != "join")
         change = OwnMembership(previous, membership, epoch, next_epoch)
         metadata.update(membership=membership, membership_epoch=next_epoch)
-        if membership in ("leave", "ban"):
-            self._history.leave(room_id)
         return change
 
     def _publish_records(
