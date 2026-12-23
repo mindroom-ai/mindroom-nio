@@ -38,25 +38,41 @@ ENCRYPTION = {
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
+@pytest.mark.parametrize("query_case", ["direct", "maintenance-first", "partial"])
 async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
-    tmp_path, operation
+    tmp_path, operation, query_case
 ):
     recipient = "@peer:example.org"
+    omitted = {"@omitted:example.org"} if query_case == "partial" else set()
+    recipients = {recipient} | omitted
     peer = Olm(recipient, "OTHER", SqliteMemoryStore(recipient, "OTHER"))
     keys = peer.share_keys()
+    queries = []
     sent = []
     shared = []
+    maintenance = None
 
     async def query(request):
-        assert set((await request.json())["device_keys"]) == {recipient}
+        queries.append(set((await request.json())["device_keys"]))
         return web.json_response(
             {"device_keys": {recipient: {"OTHER": keys["device_keys"]}}, "failures": {}}
         )
 
     async def http(request):
+        nonlocal maintenance
         if request.path.endswith("/joined_members"):
+            if query_case == "maintenance-first":
+                # Queue maintenance while preparation holds the crypto lock.
+                started = asyncio.Event()
+
+                async def maintain():
+                    started.set()
+                    await session._outbound.maintain()
+
+                maintenance = asyncio.create_task(maintain())
+                await started.wait()
             return web.json_response(
-                {"joined": {recipient: {"display_name": "Peer", "avatar_url": None}}}
+                {"joined": {user: {"display_name": None} for user in recipients}}
             )
         if request.path.endswith("/keys/claim"):
             assert (await request.json())["one_time_keys"] == {
@@ -108,6 +124,11 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
                         ignore_unverified_devices=True,
                     )
                 )
+            if maintenance is not None:
+                await maintenance
+            assert queries == [recipients]
+            assert nio_client.olm.users_for_key_query == omitted
+            assert not session.poisoned
             assert not room.members_synced
             assert set(room.users) == {"@old:example.org"}
             assert len(shared) == len(sent) == 1
@@ -134,6 +155,8 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
                 "content": {"msgtype": "m.text", "body": "fresh recipient secret"},
             }
         finally:
+            if maintenance is not None:
+                await asyncio.gather(maintenance, return_exceptions=True)
             await session.close()
             await nio_client.close()
 

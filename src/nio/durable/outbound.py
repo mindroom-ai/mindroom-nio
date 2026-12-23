@@ -368,6 +368,13 @@ class OutboundCrypto:
                 http_binding.check(self.client)
                 await self._joined_members(room_id)
 
+    async def ensure_keys(self) -> None:
+        http_binding = self.client._http_binding()
+        async with self.session._crypto_lock:
+            if self.client.should_query_keys:
+                http_binding.check(self.client)
+                await self._keys_query()
+
     async def request_room_key(
         self, event: MegolmEvent, tx_id: str | None = None
     ) -> RoomKeyRequestResponse:
