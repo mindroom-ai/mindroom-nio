@@ -757,7 +757,7 @@ class DurableSync:
         while True:
             await self._make_durable()
             due = self._history.due(room_id)
-            if room_id not in self._history.pending and (
+            if self._history.pending.get(room_id, 0) <= self._store.acked_sequence and (
                 not due or due[1]["id"] in self._history.retry
             ):
                 return
@@ -950,9 +950,6 @@ class DurableSync:
                 store._ack_in_transaction(batch)
                 if complete:
                     self._complete_input()
-        for room_id, sequence in list(self._history.pending.items()):
-            if sequence <= batch.sequence:
-                del self._history.pending[room_id]
         self._changed.set()
 
     async def wait_for_work(self) -> None:

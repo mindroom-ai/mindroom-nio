@@ -1744,14 +1744,22 @@ class KeysQueryResponse(Response):
         cls, parsed_dict: dict[Any, Any], user_set: set[str] | None = None
     ) -> KeysQueryResponse | ErrorResponse:
         # device_keys is optional; servers may omit it when every queried server failed.
-        device_keys = parsed_dict.get("device_keys", {})
+        device_keys: dict[str, dict] = {}
         failures = parsed_dict.get("failures", {})
-        if user_set is not None:
-            device_keys = {
-                user: devices
-                for user, devices in device_keys.items()
-                if user in user_set and user.partition(":")[2] not in failures
-            }
+        for user, devices in parsed_dict.get("device_keys", {}).items():
+            if not isinstance(devices, dict) or (
+                user_set is not None
+                and (user not in user_set or user.partition(":")[2] in failures)
+            ):
+                continue
+            valid = device_keys[user] = {}
+            for device_id, device in devices.items():
+                try:
+                    validate_json(device, Schemas.device_key)
+                except ValidationError:
+                    logger.warning("Ignoring malformed device in keys query response")
+                else:
+                    valid[device_id] = device
 
         master = parsed_dict.get("master_keys")
         signing = parsed_dict.get("self_signing_keys")

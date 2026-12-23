@@ -3399,21 +3399,20 @@ class AsyncClient(Client):
                 using durable sync. A failed history share does not stop the invite.
         """
         durable = self._durable_session
-        shared = (
-            await durable._history.share(room_id, user_id)
-            if durable and share_history
-            else False
-        )
-        method, path, data = Api.room_invite(
-            self.access_token,
-            room_id,
-            user_id,
-            reason=reason,
-        )
-        response = await self._send(RoomInviteResponse, method, path, data)
-        if shared and isinstance(response, RoomInviteError):
-            self.invalidate_outbound_session(room_id)
-        return response
+        attempted: set[str] = set()
+        success = False
+        try:
+            if durable and share_history:
+                await durable._history.share(room_id, user_id, attempted)
+            method, path, data = Api.room_invite(
+                self.access_token, room_id, user_id, reason=reason
+            )
+            response = await self._send(RoomInviteResponse, method, path, data)
+            success = isinstance(response, RoomInviteResponse)
+            return response
+        finally:
+            if attempted and not success and self.olm:
+                self.olm.outbound_group_sessions.pop(room_id, None)
 
     @logged_in_async
     async def room_leave(self, room_id: str) -> RoomLeaveResponse | RoomLeaveError:

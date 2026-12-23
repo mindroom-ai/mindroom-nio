@@ -30,7 +30,7 @@ from ..crypto import (
 )
 from ..crypto.olm_machine import chunks
 from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
-from ..responses import KeysQueryResponse, UploadResponse
+from ..responses import KeysClaimResponse, KeysQueryResponse, UploadResponse
 from ..rooms import MatrixRoom
 from ._wal import _drain_close, _start_close
 from .model import RecordKind, SyncRecord, decode_records, encode_json
@@ -173,6 +173,7 @@ class History:
             "sender_key": sender_key,
             "device": device,
             "file": file,
+            "saved": bool(old and old.get("saved")),
         }
         self.write("history_bundle", key, bundle)
         self.bundles[key] = bundle
@@ -269,12 +270,10 @@ class History:
                 with suppress(TimeoutError):
                     await asyncio.wait_for(self.wake.wait(), min(delays))
 
-    async def fetch(self, room: str, bundle: dict) -> list[InboundGroupSession]:
-        """Check the inviter against current keys before fetching the attachment."""
-        session = self.session
-        user, stored = bundle["sender"], bundle["device"]
+    async def query_devices(self, user: str) -> KeysQueryResponse:
+        """Read fresh device keys without retaining an HTTP request."""
         method, path, data = Api.keys_query("", {user})
-        response = await session._transport.request(method, path, data)
+        response = await self.session._transport.request(method, path, data)
         try:
             payload = json.loads(response)
             if not isinstance(payload, dict):
@@ -287,6 +286,13 @@ class History:
             query.device_keys.get(user), dict
         ):
             raise ConnectionRetriesExhausted
+        return query
+
+    async def fetch(self, room: str, bundle: dict) -> list[InboundGroupSession]:
+        """Check the inviter against current keys before fetching the attachment."""
+        session = self.session
+        user, stored = bundle["sender"], bundle["device"]
+        query = await self.query_devices(user)
         device_id = stored["device_id"]
         known = session._crypto.olm.device_store[user].get(device_id)
         queried = query.device_keys[user].get(device_id, {})
@@ -367,7 +373,11 @@ class History:
         async with session._store.async_transaction(
             phase="history", on_body_error=session._poison
         ):
-            if self.bundles.get(key) is bundle:
+            if (
+                self.bundles.get(key) is bundle
+                and self.invites.get(room) is invite
+                and self.due(room)
+            ):
                 self.write("history_bundle", key, None)
                 del self.bundles[key]
             if saved:
@@ -393,7 +403,6 @@ class History:
                 and raw["device_id"] == device.id
                 and raw["keys"].get(f"curve25519:{device.id}") == device.curve25519
                 and raw["keys"].get(f"ed25519:{device.id}") == device.ed25519
-                and olm.verify_json(raw, device.ed25519, user_id, device.id)
                 and olm.is_cross_signed_device(
                     user_id, raw, query.master_keys, query.self_signing_keys
                 )
@@ -438,7 +447,15 @@ class History:
         ]
         if missing:
             http_binding.check(client)
-            await outbound._keys_claim({user_id: missing})
+            body = await self.session._transport.request(
+                *Api.keys_claim("", {user_id: missing})
+            )
+            claimed = KeysClaimResponse.from_dict(json.loads(body))
+            if not isinstance(claimed, KeysClaimResponse):
+                raise LocalProtocolError("invalid invitee keys claim response")
+            async with outbound.async_transaction():
+                client._handle_olm_response(claimed)
+                outbound.crypto.capture()
 
         def check_recipients(chunk: list[OlmDevice]) -> None:
             if (
@@ -492,17 +509,16 @@ class History:
                     # Keep the crypto lock until the failed attempt is durably discarded.
                     await _drain_close(_start_close(discard_bundle(request)))
 
-    async def share(self, room_id: str, user_id: str) -> bool:
-        """Try one invite-time share, reporting whether a device may have received it."""
+    async def share(self, room_id: str, user_id: str, attempted: set[str]) -> None:
+        """Try one invite-time share, recording devices whose send was attempted."""
         client = self.session.client
         outbound = self.session._outbound
         olm = outbound.crypto.olm
         room = client.rooms.get(room_id)
         if not room or not room.encrypted or not client._room_shares_history(room_id):
             logger.debug("Not sharing room history: room state does not allow it")
-            return False
+            return
         http_binding = client._http_binding()
-        attempted: set[str] = set()
         try:
             async with asyncio.timeout(60):
                 identity = client.cross_signing_identity
@@ -514,16 +530,21 @@ class History:
                     logger.debug(
                         "Not sharing room history: local device is not cross-signed"
                     )
-                    return False
+                    return
                 if not any(olm.inbound_group_store[room_id].values()):
-                    return False
-                query = await outbound.keys_query({user_id})
-                original = self.choose_invite_devices(user_id, query)
+                    return
+                async with outbound._locked():
+                    http_binding.check(client)
+                    query = await self.query_devices(user_id)
+                    async with outbound.async_transaction():
+                        client._handle_olm_response(query)
+                        outbound.crypto.capture()
+                    original = self.choose_invite_devices(user_id, query)
                 if not original:
                     logger.debug(
                         "Not sharing room history: no eligible recipient device"
                     )
-                    return False
+                    return
                 sessions = [
                     session
                     for by_id in olm.inbound_group_store[room_id].values()
@@ -543,7 +564,7 @@ class History:
                         if original.get(device_id) is device
                     ]
                     if not devices:
-                        return False
+                        return
                     sender_keys = client._own_device_keys_payload()
                     own_signature = olm.sign_json(sender_keys)
                     sender_keys = identity.signed_device_payload(sender_keys)
@@ -563,4 +584,3 @@ class History:
             raise
         except Exception as error:
             logger.warning("Could not share room history for %s: %s", room_id, error)
-        return bool(attempted)

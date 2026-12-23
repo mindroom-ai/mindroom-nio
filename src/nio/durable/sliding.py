@@ -10,12 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ..api import Api
 from ..client.sliding_sync import live_event_count, timeline_provenance
 from ..event_provenance import TimelineEventProvenance
-from ..events import (
-    AccountDataEvent,
-    InviteMemberEvent,
-    MegolmEvent,
-    RoomMemberEvent,
-)
+from ..events import AccountDataEvent, InviteMemberEvent, MegolmEvent, RoomMemberEvent
 from ..exceptions import LocalProtocolError
 from ..responses import SlidingSyncResponse, SlidingSyncRoom, SlidingSyncStateStub
 from .model import encode_json

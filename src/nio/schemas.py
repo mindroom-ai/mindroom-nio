@@ -1473,48 +1473,36 @@ class Schemas:
         "required": ["one_time_key_counts"],
     }
 
-    keys_query = {
+    device_key = {
         "type": "object",
         "properties": {
-            "device_keys": {
+            "algorithms": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "device_id": {"type": "string"},
+            "user_id": {"type": "string"},
+            "keys": {
+                "type": "object",
+                "patternProperties": {KeyRegex: {"type": "string"}},
+            },
+            "signatures": {
                 "type": "object",
                 "patternProperties": {
                     UserIdRegex: {
                         "type": "object",
-                        "patternProperties": {
-                            r".+": {
-                                "type": "object",
-                                "properties": {
-                                    "algorithms": {
-                                        "type": "array",
-                                        "items": {"type": "string"},
-                                    },
-                                    "device_id": {"type": "string"},
-                                    "user_id": {"type": "string"},
-                                    "keys": {
-                                        "type": "object",
-                                        "patternProperties": {
-                                            KeyRegex: {"type": "string"}
-                                        },
-                                    },
-                                    "signatures": {
-                                        "type": "object",
-                                        "patternProperties": {
-                                            UserIdRegex: {
-                                                "type": "object",
-                                                "patternProperties": {
-                                                    KeyRegex: {"type": "string"}
-                                                },
-                                            }
-                                        },
-                                    },
-                                },
-                                "required": ["algorithms", "device_id", "keys"],
-                            }
-                        },
+                        "patternProperties": {KeyRegex: {"type": "string"}},
                     }
                 },
             },
+        },
+        "required": ["algorithms", "device_id", "keys"],
+    }
+
+    keys_query = {
+        "type": "object",
+        "properties": {
+            "device_keys": {"type": "object"},
             "failures": {"type": "object"},
         },
     }
@@ -1522,43 +1510,7 @@ class Schemas:
     keys_claim = {
         "type": "object",
         "properties": {
-            "one_time_keys": {
-                "type": "object",
-                "patternProperties": {
-                    UserIdRegex: {
-                        "type": "object",
-                        "patternProperties": {
-                            r".+": {
-                                "type": "object",
-                                "properties": {
-                                    "patternProperties": {
-                                        SignedCurveRegex: {
-                                            "type": "object",
-                                            "properties": {
-                                                "key": {"type": "str"},
-                                                "signatures": {
-                                                    "type": "object",
-                                                    "patternProperties": {
-                                                        UserIdRegex: {
-                                                            "type": "object",
-                                                            "patternProperties": {
-                                                                KeyRegex: {
-                                                                    "type": "string"
-                                                                }
-                                                            },
-                                                        }
-                                                    },
-                                                },
-                                            },
-                                            "required": ["key", "signatures"],
-                                        }
-                                    },
-                                },
-                            }
-                        },
-                    }
-                },
-            },
+            "one_time_keys": {"type": "object"},
             "failures": {"type": "object"},
         },
         "required": ["one_time_keys"],

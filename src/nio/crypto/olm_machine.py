@@ -728,56 +728,47 @@ class Olm:
         return events_for_users
 
     def _handle_key_claiming(self, response):
-        keys = response.one_time_keys
-
-        for user_id, user_devices in keys.items():
-            for device_id, one_time_key in user_devices.items():
-                # We need to find the device curve key for the wanted
-                # user and his device.
-                try:
-                    device = self.device_store[user_id][device_id]
-                except KeyError:
+        for user_id, user_devices in response.one_time_keys.items():
+            if not isinstance(user_devices, dict):
+                logger.warning("Ignoring malformed user in keys claim response")
+                continue
+            for device_id, one_time_keys in user_devices.items():
+                device = self.device_store[user_id].get(device_id)
+                key_object = (
+                    next(iter(one_time_keys.values()), None)
+                    if isinstance(one_time_keys, dict)
+                    else None
+                )
+                if (
+                    not device
+                    or not isinstance(key_object, dict)
+                    or not isinstance(key_object.get("key"), str)
+                    or not self.verify_json(
+                        key_object, device.ed25519, user_id, device_id
+                    )
+                ):
                     logger.warning(
-                        f"Curve key for user {user_id} and device {device_id} not found, failed to start Olm session"
+                        "Ignoring unusable one-time key for %s %s", user_id, device_id
+                    )
+                    continue
+                try:
+                    session = self.create_session(key_object["key"], device.curve25519)
+                except (vodozemac.KeyException, vodozemac.SessionCreationException):
+                    logger.warning(
+                        "Ignoring undecodable Olm key for %s %s", user_id, device_id
                     )
                     continue
 
-                logger.info(
-                    f"Found curve key for user {user_id} and device {device_id}"
-                )
+                if device in self.wedged_devices:
+                    self.wedged_devices.remove(device)
+                    self._queue_dummy_message(session, device)
 
-                key_object = next(iter(one_time_key.values()))
-
-                verified = self.verify_json(
-                    key_object, device.ed25519, user_id, device_id
-                )
-                if verified:
-                    logger.info(
-                        f"Successfully verified signature for one-time key of device {device_id} of user {user_id}."
+                if device in self.key_request_devices_no_session:
+                    self.key_request_devices_no_session.remove(device)
+                    events = self.key_requests_waiting_for_session.pop(
+                        (user_id, device_id), {}
                     )
-                    logger.info(
-                        f"Creating Outbound Session for device {device_id} of user {user_id}"
-                    )
-                    session = self.create_session(key_object["key"], device.curve25519)
-
-                    if device in self.wedged_devices:
-                        self.wedged_devices.remove(device)
-                        self._queue_dummy_message(session, device)
-
-                    if device in self.key_request_devices_no_session:
-                        self.key_request_devices_no_session.remove(device)
-
-                        events = self.key_requests_waiting_for_session.pop(
-                            (device.user_id, device.device_id), {}
-                        )
-                        self.received_key_requests.update(events)
-
-                else:
-                    logger.warning(
-                        "Signature verification for one-time key of "
-                        f"device {device_id} of user {user_id} failed, could not start "
-                        "Olm session."
-                    )
+                    self.received_key_requests.update(events)
 
     # This function is copyrighted under the Apache 2.0 license Zil0
     def _handle_key_query(self, response: KeysQueryResponse) -> None:
