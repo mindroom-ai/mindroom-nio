@@ -41,6 +41,7 @@ from ..events import (
     MegolmEvent,
     OlmEvent,
     PresenceEvent,
+    RoomEncryptionEvent,
     RoomKeyRequest,
     RoomKeyRequestCancellation,
     RoomMemberEvent,
@@ -914,7 +915,10 @@ class Client:
         event: Event | BadEventType,
         encrypted_rooms: set[str],
     ) -> None:
-        if event.source.get("type") == "m.room.encryption":
+        if (
+            isinstance(event, RoomEncryptionEvent)
+            or event.source.get("type") == "m.room.encryption"
+        ):
             room.encrypted = True
             encrypted_rooms.add(room_id)
 
@@ -937,7 +941,7 @@ class Client:
             # levels or other room state is the sender's word and never changes the room.
             return decrypted_event
 
-        if (
+        if isinstance(event, RoomEncryptionEvent) or (
             event.source.get("type") == "m.room.encryption"
             and "state_key" in event.source
         ):
