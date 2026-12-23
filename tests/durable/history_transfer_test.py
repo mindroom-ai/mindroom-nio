@@ -238,9 +238,11 @@ async def rig(tmp_path, request):
             sessions.append(session)
             return session
 
-        alice, bob = open_client(USER, getattr(request, "param", None)), open_client(
-            BOB
+        config = getattr(request, "param", None)
+        alice_config, bob_config = (
+            config if isinstance(config, tuple) else (config, None)
         )
+        alice, bob = open_client(USER, alice_config), open_client(BOB, bob_config)
         for session in (alice, bob):
             server.register(session)
         try:
@@ -1606,6 +1608,70 @@ async def test_membership_boundary_clears_history_acceptance(
     assert ROOM not in bob._history.invites
     assert not bob._history.due(ROOM)
     assert server.events.count("download") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rig", [None, (None, settings())], ids=["classic", "sliding"], indirect=True
+)
+async def test_live_departure_and_rejoin_retires_accepted_history(rig):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
+    events = server.inbox.pop(BOB)
+    invite = member("$invite", "invite", BOB)
+    state = [ENCRYPTION, member("$first-join", "join", BOB)]
+    if bob._sliding is None:
+        await receive(bob, "invited", events, invite=True)
+    else:
+        await bob._accept_response(
+            json.dumps(
+                {
+                    "pos": "invited",
+                    "rooms": {
+                        ROOM: {"membership": "invite", "stripped_state": [invite]}
+                    },
+                    "extensions": {
+                        "to_device": {"next_batch": "td1", "events": events}
+                    },
+                }
+            ).encode()
+        )
+        await settle(bob)
+    assert isinstance(await bob.client.join(ROOM), JoinResponse)
+    if bob._sliding is None:
+        joined = json.loads(response(token="joined", messages=0))
+        joined["rooms"]["join"][ROOM]["state"]["events"] = state
+        await bob._accept_response(json.dumps(joined).encode(), full_state=True)
+    else:
+        await bob._accept_response(window(pos="joined", state=state))
+    await settle(bob)
+    assert bob._metadata[ROOM]["baseline"] and bob._history.due(ROOM)
+
+    timeline = [
+        member(f"$next-{value}", value, BOB) for value in ("leave", "invite", "join")
+    ]
+    if bob._sliding is None:
+        raw = json.loads(response(token="rejoined", messages=0))
+        room = raw["rooms"]["join"][ROOM]
+        room["state"]["events"] = []
+        room["timeline"]["events"] = timeline
+    else:
+        raw = json.loads(
+            window(pos="rejoined", initial=False, state=[], num_live=len(timeline))
+        )
+        raw["rooms"][ROOM]["timeline"] = timeline
+    await bob._accept_response(json.dumps(raw).encode())
+    records = await settle(bob)
+    assert [record.membership.current for record in records if record.membership] == [
+        "leave",
+        "invite",
+        "join",
+    ]
+    assert bob._metadata[ROOM]["membership"] == "join"
+    assert ROOM not in bob._history.invites
+    assert not bob._history.due(ROOM)
 
 
 @pytest.mark.asyncio

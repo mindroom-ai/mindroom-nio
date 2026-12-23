@@ -44,6 +44,11 @@ class Processor:
 
     def consume(self, items: Iterable[_SyncItem]) -> None:
         session = self.session
+        accepted_joins = {
+            room_id
+            for room_id in session._history.invites
+            if session._metadata.get(room_id, {}).get("membership") == "join"
+        }
         pending_bytes: int | None = None
 
         def flush() -> None:
@@ -122,6 +127,14 @@ class Processor:
                         self.explicit_memberships.add(room_id)
                         change = session._change_membership(room_id, "leave")
                 if change is not None and change.previous == "join":
+                    # A first joined response can include a pre-invite leave.
+                    if (
+                        room_id in accepted_joins
+                        and item.event is not None
+                        and self.provenance is TimelineEventProvenance.LIVE
+                        and item.provenance in (None, TimelineEventProvenance.LIVE)
+                    ):
+                        session._history.leave(room_id)
                     session._metadata[room_id]["baseline"] = False
                     if room_id not in self.history_rooms:
                         self.history_rooms.append(room_id)
