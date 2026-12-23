@@ -301,7 +301,11 @@ def test_malformed_response_shapes_return_errors(payload) -> None:
     "room",
     [
         {"required_state": {}},
+        {"required_state": [42]},
+        {"required_state": [{"type": "m.room.name"}]},
+        {"required_state": [{"type": "m.room.name", "state_key": 1}]},
         {"timeline": None},
+        {"timeline": [42]},
         {"heroes": "Alice"},
         {"heroes": [{}]},
         {"heroes": [{"user_id": 1}]},
@@ -325,7 +329,7 @@ def test_malformed_room_shapes_return_errors(room) -> None:
     assert isinstance(response, nio.SlidingSyncError)
 
 
-@pytest.mark.parametrize("section", ["required_state", "timeline", "stripped_state"])
+@pytest.mark.parametrize("section", ["invite_state", "stripped_state"])
 def test_malformed_sliding_event_is_not_a_response_error(section):
     response = responses.SlidingSyncResponse.from_dict(
         {"pos": "p", "rooms": {"!r:x": {section: [42, {"type": "m.room.name"}]}}}
@@ -333,7 +337,7 @@ def test_malformed_sliding_event_is_not_a_response_error(section):
     assert isinstance(response, nio.SlidingSyncResponse)
     assert all(
         isinstance(event, nio.UnknownBadEvent)
-        for event in getattr(response.rooms["!r:x"], section)
+        for event in response.rooms["!r:x"].stripped_state
     )
 
 

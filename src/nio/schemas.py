@@ -333,7 +333,7 @@ class Schemas:
     room_timeline = {
         "type": "object",
         "properties": {
-            "events": {"type": "array"},
+            "events": {"type": "array", "items": {"type": "object"}},
             "limited": {"type": "boolean"},
             "prev_batch": {"type": "string"},
         },
@@ -497,7 +497,7 @@ class Schemas:
             "event_id": {"type": "string"},
             "sender": {"type": "string", "format": "user_id"},
             "type": {"type": "string"},
-            "origin_server_ts": {"type": "integer", "minimum": 0},
+            "origin_server_ts": {"type": "integer"},
             "unsigned": {
                 "type": "object",
                 "properties": {
@@ -515,7 +515,7 @@ class Schemas:
             "sender": {"type": "string", "format": "user_id"},
             "type": {"type": "string"},
             "state_key": {"type": "string"},
-            "origin_server_ts": {"type": "integer", "minimum": 0},
+            "origin_server_ts": {"type": "integer"},
             "unsigned": {
                 "type": "object",
                 "properties": {
@@ -561,8 +561,18 @@ class Schemas:
             "initial": {"type": "boolean"},
             "expanded_timeline": {"type": "boolean"},
             "unstable_expanded_timeline": {"type": "boolean"},
-            "required_state": {"type": "array"},
-            "timeline": {"type": "array"},
+            "required_state": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "type": {"type": "string"},
+                        "state_key": {"type": "string"},
+                    },
+                    "required": ["type", "state_key"],
+                },
+            },
+            "timeline": {"type": "array", "items": {"type": "object"}},
             "prev_batch": {"type": ["string", "null"]},
             "limited": {"type": "boolean"},
             "num_live": {"type": ["integer", "null"]},
@@ -726,7 +736,7 @@ class Schemas:
             "type": {"type": "string", "enum": ["m.room.encrypted"]},
             "event_id": {"type": "string"},
             "sender": {"type": "string", "format": "user_id"},
-            "origin_server_ts": {"type": "integer", "minimum": 0},
+            "origin_server_ts": {"type": "integer"},
             "room_id": {"type": "string"},
             "content": {
                 "type": "object",
@@ -1214,6 +1224,7 @@ class Schemas:
     room_membership = {
         "type": "object",
         "properties": {
+            "sender": {"type": "string", "format": "user_id"},
             "state_key": {"type": "string", "format": "user_id"},
             "type": {"type": "string", "enum": ["m.room.member"]},
             "content": {
@@ -1227,8 +1238,10 @@ class Schemas:
                 "required": ["membership"],
             },
         },
-        "required": ["type", "state_key", "content"],
+        "required": ["type", "sender", "state_key", "content"],
     }
+
+    joined_room_membership = {"allOf": [room_event, room_membership]}
 
     room_redaction = {
         "type": "object",

@@ -817,9 +817,6 @@ class Client:
                 else:
                     decrypted_to_device.append((index, decrypted_event))
                 to_device_event = decrypted_event
-            elif self.olm and isinstance(to_device_event, OlmEvent):
-                # An Olm envelope without usable plaintext is not an observation.
-                continue
 
             # Do not pass room key request events to our user here. We don't
             # want to notify them about requests that get automatically handled

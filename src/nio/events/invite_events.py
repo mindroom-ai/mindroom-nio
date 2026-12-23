@@ -32,7 +32,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..schemas import Schemas
-from .misc import BadEventType, membership_content, previous_membership_content, verify
+from .misc import (
+    BadEventType,
+    membership_content,
+    previous_membership_content,
+    validate_or_badevent,
+    verify,
+)
 
 
 @dataclass
@@ -79,8 +85,8 @@ class InviteEvent:
         if event_dict["type"] == "m.room.member":
             return InviteMemberEvent.from_dict(event_dict)
         if event_dict["type"] == "m.room.encryption":
-            sender = event_dict.get("sender")
-            return InviteEvent(event_dict, sender if isinstance(sender, str) else "")
+            bad = validate_or_badevent(event_dict, Schemas.room_encryption)
+            return bad or InviteEvent(event_dict, event_dict["sender"])
         unsigned = event_dict.get("unsigned")
         if isinstance(unsigned, dict) and "redacted_because" in unsigned:
             return None
@@ -134,10 +140,9 @@ class InviteMemberEvent(InviteEvent):
         content = membership_content(parsed_dict["content"])
         assert content is not None
         prev_membership, prev_content = previous_membership_content(parsed_dict)
-        sender = parsed_dict.get("sender")
         return cls(
             parsed_dict,
-            sender if isinstance(sender, str) else "",
+            parsed_dict["sender"],
             parsed_dict["state_key"],
             content["membership"],
             prev_membership,

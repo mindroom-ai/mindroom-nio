@@ -21,7 +21,7 @@ from collections.abc import Generator
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import wraps
-from typing import Any, Self, cast
+from typing import Any, Self
 
 from jsonschema.exceptions import SchemaError, ValidationError
 
@@ -349,12 +349,7 @@ class SlidingSyncRoom:
 
         for event_dict in parsed_dicts:
             # MSC4186 uses StateStub responses without content to signal deleted state.
-            if (
-                isinstance(event_dict, dict)
-                and "content" not in event_dict
-                and isinstance(event_dict.get("type"), str)
-                and isinstance(event_dict.get("state_key"), str)
-            ):
+            if "content" not in event_dict:
                 events.append(SlidingSyncStateStub.from_dict(event_dict))
             else:
                 events.append(Event.parse_event(event_dict))
@@ -1297,7 +1292,7 @@ class RoomGetEventResponse(Response):
     ) -> RoomGetEventResponse | RoomGetEventError:
         event = Event.parse_event(parsed_dict)
         resp = cls()
-        resp.event = cast(Event, event)
+        resp.event = event
         return resp
 
 
@@ -1410,7 +1405,7 @@ class RoomEventRelationsResponse(Response):
     def from_dict(
         cls, parsed_dict: dict[Any, Any], room_id: str, event_id: str
     ) -> RoomEventRelationsResponse | RoomEventRelationsError:
-        events = [cast(Event, Event.parse_event(e)) for e in parsed_dict["chunk"]]
+        events = [Event.parse_event(e) for e in parsed_dict["chunk"]]
         prev_batch = parsed_dict.get("prev_batch")
         next_batch = parsed_dict.get("next_batch")
         recursion_depth = parsed_dict.get("recursion_depth")
@@ -1430,7 +1425,7 @@ class RoomThreadsResponse(Response):
     def from_dict(
         cls, parsed_dict: dict[Any, Any], room_id: str
     ) -> RoomThreadsResponse | RoomThreadsError:
-        thread_roots = [cast(Event, Event.parse_event(e)) for e in parsed_dict["chunk"]]
+        thread_roots = [Event.parse_event(e) for e in parsed_dict["chunk"]]
         next_batch = parsed_dict.get("next_batch")
         return cls(room_id, thread_roots, next_batch)
 

@@ -7,7 +7,6 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from .._json_copy import event_id_or_none
 from ..api import Api
 from ..client.sliding_sync import live_event_count, timeline_provenance
 from ..event_provenance import TimelineEventProvenance
@@ -218,7 +217,7 @@ class SlidingSource:
                 (
                     index
                     for index, event in enumerate(room.timeline)
-                    if event_id_or_none(event.source) in observed
+                    if event.source.get("event_id") in observed
                 ),
                 0,
             )
@@ -273,7 +272,7 @@ class SlidingSource:
                     token = token or prior.get("token")
                 # Only actionable ciphertext awaits promotion; history stays observed.
                 ids = [
-                    event_id_or_none(event.source)
+                    event.source.get("event_id")
                     for index, event in enumerate(room.timeline)
                     if not isinstance(event, MegolmEvent)
                     or timeline_provenance(
@@ -286,7 +285,7 @@ class SlidingSource:
                     is TimelineEventProvenance.HISTORY
                 ]
                 window_ids = [
-                    event_id_or_none(event.source) for event in room.timeline[prefix:]
+                    event.source.get("event_id") for event in room.timeline[prefix:]
                 ]
                 if token == prior.get("token"):
                     ids = list(dict.fromkeys([*prior.get("event_ids", []), *ids]))

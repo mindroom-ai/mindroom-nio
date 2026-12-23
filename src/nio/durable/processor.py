@@ -139,9 +139,7 @@ class Processor:
                     if evict:
                         cache.pop(room_id, None)
                 event_id = event_id_or_none(getattr(item.event, "source", {}))
-                if isinstance(event_id, str) and event_id in self.suppress_ids.get(
-                    room_id, set()
-                ):
+                if event_id in self.suppress_ids.get(room_id, set()):
                     continue
             record = freeze_event(item)
             if room_id is not None:

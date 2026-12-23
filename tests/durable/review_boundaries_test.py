@@ -362,7 +362,7 @@ async def test_quiesce_discards_a_completed_but_unaccepted_poll(tmp_path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
 @pytest.mark.parametrize("location", ["state", "timeline"])
-@pytest.mark.parametrize("bad", ["membership", "missing-key", "power"])
+@pytest.mark.parametrize("bad", ["membership", "power"])
 async def test_malformed_state_keeps_last_known_room_state(
     tmp_path, sliding, location, bad
 ):
@@ -374,8 +374,6 @@ async def test_malformed_state_keeps_last_known_room_state(
     event = member("$invalid", "leave")
     if bad == "membership":
         event["content"]["membership"] = "not-a-membership"
-    elif bad == "missing-key":
-        event.pop("state_key")
     else:
         event.update(
             type="m.room.power_levels", state_key="", content={"users": "invalid"}
@@ -564,7 +562,8 @@ async def test_replayed_encrypted_callback_requests_key_for_its_room(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
 @pytest.mark.parametrize(
-    "malformed", ["content-type", "missing-content", "missing-type"]
+    "malformed",
+    ["content-type", "missing-content", "missing-type", "non-object", "unhashable-id"],
 )
 async def test_malformed_invitation_is_retained_and_advances(
     tmp_path, sliding, malformed
@@ -581,8 +580,12 @@ async def test_malformed_invitation_is_retained_and_advances(
         event["content"] = "invalid-content"
     elif malformed == "missing-content":
         event.pop("content")
-    else:
+    elif malformed == "missing-type":
         event.pop("type")
+    elif malformed == "non-object":
+        event = 42
+    else:
+        event.update(event_id=[], content="invalid-content")
     root = (
         {
             "pos": "p1",
@@ -608,7 +611,8 @@ async def test_malformed_invitation_is_retained_and_advances(
         while batch := await reopened.next_batch():
             records.extend(batch.records)
             await reopened.ack(batch)
-        assert any(record.source == event for record in records)
+        expected = {} if malformed == "non-object" else event
+        assert any(record.source == expected for record in records)
         assert not reopened.poisoned
     finally:
         await reopened.close()

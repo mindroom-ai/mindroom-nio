@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
-from .._json_copy import decode_event_json, event_id_or_none
+from .._json_copy import decode_event_json
 from ..api import Api, MessageDirection
 from ..client.base_client import _SyncItem
 from ..client.sliding_sync import iter_sliding_sync
@@ -336,7 +336,7 @@ class Recovery:
             info.timeline.events = [
                 event
                 for event in info.timeline.events
-                if event_id_or_none(event.source) not in applied
+                if event.source.get("event_id") not in applied
             ]
             for event in info.state:
                 room = session.client.rooms.get(room_id)
@@ -566,7 +566,7 @@ class Recovery:
             )
             return
         assert isinstance(page, RoomMessagesResponse)
-        tail_ids = {event_id_or_none(event.source) for event in info.timeline.events}
+        tail_ids = {event.source.get("event_id") for event in info.timeline.events}
         previous_ids = state["applied_ids"].get(room_id, [])
         seen = set(previous_ids)
         events = []

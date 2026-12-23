@@ -6,7 +6,7 @@ import pytest
 from aiohttp import web
 from unpaddedbase64 import encode_base64
 
-from nio import BadEvent, RoomMemberEvent
+from nio import BadEvent, OlmEvent, RoomMemberEvent
 from nio.api import Api
 from nio.crypto import OlmAccount
 from nio.durable.codec import restore_event
@@ -83,7 +83,7 @@ def encrypted_payload(session, variation):
                 "overflow": float("inf"),
             },
         ),
-        ("timeline", {"event_id": [], "origin_server_ts": {}}),
+        ("timeline", {"content": None}),
     ],
 )
 async def test_durable_sync_keeps_well_formed_siblings(
@@ -100,8 +100,8 @@ async def test_durable_sync_keeps_well_formed_siblings(
         to_device = body["to_device"] = {"events": []}
         to_device = to_device["events"]
 
-    envelope_dropped = kind == "olm" or (
-        kind == "olm-clear" and content == "sender-key"
+    undecryptable_olm = kind == "olm" or (
+        kind == "olm-clear" and content in ("sender-key", "recipient-keys")
     )
     odd_json = kind == "json"
     if kind == "timeline":
@@ -165,8 +165,12 @@ async def test_durable_sync_keeps_well_formed_siblings(
             record.kind == RecordKind.TO_DEVICE and record.source == good
             for record in records
         )
-        if envelope_dropped:
-            assert not any(r.source.get("type") == "m.room.encrypted" for r in records)
+        if undecryptable_olm:
+            [envelope] = [
+                r for r in records if r.source.get("type") == "m.room.encrypted"
+            ]
+            assert envelope.kind == RecordKind.TO_DEVICE
+            assert isinstance(restore_event(envelope), OlmEvent)
         if odd_json:
             [odd] = [
                 r.source["content"] for r in records if r.source.get("type") == "json"
@@ -200,8 +204,11 @@ async def test_durable_membership_ignores_ancillary_fields(
     parsed = RoomMemberEvent.from_dict(event)
     assert isinstance(parsed, RoomMemberEvent)
     assert parsed.prev_content == {"membership": "join"}
+    assert parsed.server_timestamp == 0
     if membership == "invite":
         event["state_key"] = USER
+        event.pop("event_id")
+        event.pop("origin_server_ts")
         body = (
             {
                 "pos": "p1",

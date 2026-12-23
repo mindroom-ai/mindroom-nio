@@ -263,6 +263,19 @@ class TestClass:
         event = RoomMemberEvent.from_dict(parsed_dict)
         assert isinstance(event, RoomMemberEvent)
 
+    def test_stripped_member_is_not_a_room_event(self):
+        event = {
+            "type": "m.room.member",
+            "state_key": "@alice:example.org",
+            "sender": "@bob:example.org",
+            "content": {"membership": "invite"},
+        }
+        assert isinstance(Event.parse_event(event), UnknownBadEvent)
+        assert isinstance(RoomMemberEvent.from_dict(event), UnknownBadEvent)
+        assert isinstance(InviteEvent.parse_event(event), InviteMemberEvent)
+        event.pop("sender")
+        assert isinstance(InviteEvent.parse_event(event), UnknownBadEvent)
+
     def test_redaction(self):
         parsed_dict = TestClass._load_response("tests/data/events/redaction.json")
         event = RedactionEvent.from_dict(parsed_dict)
