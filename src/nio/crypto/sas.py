@@ -349,7 +349,6 @@ class Sas:
         self.cancel_code, self.cancel_reason = self._user_cancel_error
 
     def _check_commitment(self, key: str):
-        assert self.commitment
         calculated_commitment = sha256(
             key.encode()
             + Api.to_canonical_json(self.start_verification().content).encode()
@@ -664,7 +663,12 @@ class Sas:
                 ) = self._commitment_mismatch_error
                 return
 
-        self.establish_sas(event.key)
+        try:
+            self.establish_sas(event.key)
+        except (vodozemac.KeyException, vodozemac.SasException):
+            self.state = SasState.canceled
+            self.cancel_code, self.cancel_reason = self._invalid_message_error
+            return
         self.state = SasState.key_received
 
     def receive_mac_event(self, event):
@@ -681,7 +685,7 @@ class Sas:
         if not self._event_ok(event):
             return
 
-        if self.state != SasState.key_received:
+        if self.state != SasState.key_received or not self.chosen_mac_method:
             self.state = SasState.canceled
             (
                 self.cancel_code,
@@ -697,7 +701,6 @@ class Sas:
         key_ids = ",".join(sorted(event.mac.keys()))
 
         assert self.established_sas
-        assert self.chosen_mac_method
 
         calculate_mac = self.established_sas.calculate_mac
 
@@ -737,5 +740,6 @@ class Sas:
         if not self.verified_devices:
             self.state = SasState.canceled
             self.cancel_code, self.cancel_reason = self._key_mismatch_error
+            return
 
         self.state = SasState.mac_received

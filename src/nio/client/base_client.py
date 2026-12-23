@@ -897,7 +897,11 @@ class Client:
         event: Event | BadEventType,
         encrypted_rooms: set[str],
     ) -> None:
-        if isinstance(event, RoomEncryptionEvent):
+        if (
+            isinstance(event, RoomEncryptionEvent)
+            or event.source.get("type") == "m.room.encryption"
+        ):
+            room.encrypted = True
             encrypted_rooms.add(room_id)
 
         if isinstance(event, RoomMemberEvent):
@@ -919,7 +923,11 @@ class Client:
             # levels or other room state is the sender's word and never changes the room.
             return decrypted_event
 
-        if isinstance(event, RoomEncryptionEvent):
+        if isinstance(event, RoomEncryptionEvent) or (
+            event.source.get("type") == "m.room.encryption"
+            and "state_key" in event.source
+        ):
+            room.encrypted = True
             encrypted_rooms.add(room_id)
 
         if isinstance(event, RoomMemberEvent):

@@ -263,6 +263,32 @@ class TestClass:
         event = RoomMemberEvent.from_dict(parsed_dict)
         assert isinstance(event, RoomMemberEvent)
 
+    def test_stripped_member_is_not_a_room_event(self):
+        event = {
+            "type": "m.room.member",
+            "state_key": "@alice:example.org",
+            "sender": "@bob:example.org",
+            "content": {"membership": "invite"},
+        }
+        assert isinstance(Event.parse_event(event), UnknownBadEvent)
+        assert isinstance(RoomMemberEvent.from_dict(event), UnknownBadEvent)
+        assert isinstance(InviteEvent.parse_event(event), InviteMemberEvent)
+        event.pop("sender")
+        assert isinstance(InviteEvent.parse_event(event), UnknownBadEvent)
+
+    def test_event_timestamp_is_clamped_to_safe_integer(self):
+        payload = TestClass._load_response("tests/data/events/member.json")
+        payload["origin_server_ts"] = 2**60
+        event = Event.parse_event(payload)
+        assert isinstance(event, RoomMemberEvent)
+        assert event.server_timestamp == 2**53 - 1
+
+    def test_invite_parser_ignores_usable_encryption_state(self):
+        payload = TestClass._load_response("tests/data/events/room_encryption.json")
+        assert InviteEvent.parse_event(payload) is None
+        payload["content"] = []
+        assert isinstance(InviteEvent.parse_event(payload), BadEvent)
+
     def test_redaction(self):
         parsed_dict = TestClass._load_response("tests/data/events/redaction.json")
         event = RedactionEvent.from_dict(parsed_dict)
@@ -369,13 +395,19 @@ class TestClass:
             event = InviteEvent.parse_event(parsed_dict)
             assert isinstance(event, event_type)
 
-    def test_invite_unknown_and_redacted_events_remain_ignored(self):
+    def test_invite_redaction_does_not_hide_membership(self):
         member = TestClass._load_response("tests/data/events/member.json")
-        for extra in (
-            {"type": "org.example.unknown"},
-            {"unsigned": {"redacted_because": {}}},
-        ):
-            assert InviteEvent.parse_event({**member, **extra}) is None
+        assert (
+            InviteEvent.parse_event({**member, "type": "org.example.unknown"}) is None
+        )
+        assert (
+            InviteEvent.parse_event(
+                {**member, "type": "m.room.name", "unsigned": {"redacted_because": {}}}
+            )
+            is None
+        )
+        member["unsigned"] = {"redacted_because": {}}
+        assert isinstance(InviteEvent.parse_event(member), InviteMemberEvent)
 
     def test_megolm_event(self):
         parsed_dict = TestClass._load_response("tests/data/events/megolm.json")

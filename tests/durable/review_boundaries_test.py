@@ -1,15 +1,17 @@
-"""Disposal, shutdown and malformed state cannot advance durable authority."""
+"""Disposal, shutdown and malformed state preserve durable boundaries."""
 
 import asyncio
 import json
 import logging
+from copy import deepcopy
 from uuid import uuid4
 
 import pytest
 from aiohttp import web
 
-from nio import MegolmEvent, TimelineEventProvenance
+from nio import BadEvent, MegolmEvent, TimelineEventProvenance
 from nio.durable import DurableSyncConfig
+from nio.durable.codec import restore_event
 from nio.durable.model import RecordKind
 from nio.exceptions import LocalProtocolError
 
@@ -361,23 +363,39 @@ async def test_quiesce_discards_a_completed_but_unaccepted_poll(tmp_path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
 @pytest.mark.parametrize("location", ["state", "timeline"])
-@pytest.mark.parametrize("bad", ["membership", "missing-key", "power"])
-async def test_malformed_state_cannot_preserve_live_authorization(
+@pytest.mark.parametrize("bad", ["membership", "events", "users", "notifications"])
+async def test_malformed_state_keeps_last_known_room_state(
     tmp_path, sliding, location, bad
 ):
     config = settings() if sliding else None
     session = open_session(tmp_path, config=config)
-    await session._accept_response(window("$old") if sliding else response())
+    power = message("$power") | {
+        "type": "m.room.power_levels",
+        "state_key": "",
+        "content": {
+            "events": {"m.room.name": 30},
+            "users": {USER: 75},
+            "notifications": {"room": 45},
+        },
+    }
+    initial = json.loads(
+        window("$old", state=[member("$join", "join"), power])
+        if sliding
+        else response()
+    )
+    if not sliding:
+        initial["rooms"]["join"][ROOM]["state"]["events"].append(power)
+    await session._accept_response(json.dumps(initial).encode())
     await settle(session)
-    old_cursor = session.cursor
+    previous = deepcopy(session.client.rooms[ROOM].power_levels)
     event = member("$invalid", "leave")
     if bad == "membership":
         event["content"]["membership"] = "not-a-membership"
-    elif bad == "missing-key":
-        event.pop("state_key")
     else:
         event.update(
-            type="m.room.power_levels", state_key="", content={"users": "invalid"}
+            type="m.room.power_levels",
+            state_key="",
+            content={bad: {"custom": {"not": "a level"}}},
         )
     root = json.loads(
         window("$after", pos="p2", initial=False, num_live=1, state=[])
@@ -397,16 +415,18 @@ async def test_malformed_state_cannot_preserve_live_authorization(
         if sliding:
             info["num_live"] = 2
     try:
-        with pytest.raises(LocalProtocolError, match="malformed"):
-            await session._accept_response(json.dumps(root).encode())
+        await session._accept_response(json.dumps(root).encode())
+        assert not session.poisoned
+        assert session.cursor == ("p2" if sliding else "s2")
+        room = session.client.rooms[ROOM]
+        assert USER in room.users
+        assert room.power_levels == previous
+        records = await settle(session)
+        bad_record = next(r for r in records if r.source.get("event_id") == "$invalid")
+        assert isinstance(restore_event(bad_record), BadEvent)
+        assert any(r.source.get("event_id") == "$after" for r in records)
     finally:
         await session.close()
-    reopened = open_session(tmp_path, config=config)
-    try:
-        assert reopened.cursor == old_cursor
-        assert await reopened.next_batch() is None
-    finally:
-        await reopened.close()
 
 
 @pytest.mark.asyncio
@@ -561,9 +581,10 @@ async def test_replayed_encrypted_callback_requests_key_for_its_room(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
 @pytest.mark.parametrize(
-    "malformed", ["content-type", "missing-content", "missing-type"]
+    "malformed",
+    ["content-type", "missing-content", "missing-type", "non-object", "unhashable-id"],
 )
-async def test_malformed_invitation_is_rejected_without_advancing(
+async def test_malformed_invitation_is_retained_and_advances(
     tmp_path, sliding, malformed
 ):
     config = settings() if sliding else None
@@ -578,8 +599,12 @@ async def test_malformed_invitation_is_rejected_without_advancing(
         event["content"] = "invalid-content"
     elif malformed == "missing-content":
         event.pop("content")
-    else:
+    elif malformed == "missing-type":
         event.pop("type")
+    elif malformed == "non-object":
+        event = 42
+    else:
+        event.update(event_id=[], content="invalid-content")
     root = (
         {
             "pos": "p1",
@@ -593,17 +618,20 @@ async def test_malformed_invitation_is_rejected_without_advancing(
     )
     body = json.dumps(root).encode()
     try:
-        with pytest.raises(LocalProtocolError, match="malformed durable room state"):
-            await session._accept_response(body)
+        await session._accept_response(body)
+        assert not session.poisoned
     finally:
         await session.close()
     reopened = open_session(tmp_path, config=config)
     try:
-        assert reopened.cursor is None
-        assert await reopened.next_batch() is None
-        assert reopened.client.invited_rooms == {}
-        assert reopened._store.input is None
-        with pytest.raises(LocalProtocolError, match="malformed durable room state"):
-            await reopened._accept_response(body)
+        assert reopened.cursor == ("p1" if sliding else "s1")
+        assert ROOM in reopened.client.invited_rooms
+        records = []
+        while batch := await reopened.next_batch():
+            records.extend(batch.records)
+            await reopened.ack(batch)
+        expected = {} if malformed == "non-object" else event
+        assert any(record.source == expected for record in records)
+        assert not reopened.poisoned
     finally:
         await reopened.close()

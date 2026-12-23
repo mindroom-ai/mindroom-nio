@@ -20,10 +20,8 @@ from jsonschema import Draft4Validator, FormatChecker, validators
 
 RoomRegex = "^!.+$"
 UserIdRegex = "^@.*:.+$"
-EventTypeRegex = r"^.+\..+"
 Base64Regex = r"[^-A-Za-z0-9+/=]|=[^=]|={3,}$"
 KeyRegex = r"(ed25519|curve25519):.+"
-SignedCurveRegex = r"(signed_curve25519|curve25519):.+"
 
 
 def extend_with_default(validator_class):
@@ -82,6 +80,7 @@ class Schemas:
                 "required": ["msgtype"],
             }
         },
+        "required": ["content"],
         "not": {"required": ["state_key"]},
     }
 
@@ -333,7 +332,7 @@ class Schemas:
     room_timeline = {
         "type": "object",
         "properties": {
-            "events": {"type": "array"},
+            "events": {"type": "array", "items": {"type": "object"}},
             "limited": {"type": "boolean"},
             "prev_batch": {"type": "string"},
         },
@@ -497,7 +496,7 @@ class Schemas:
             "event_id": {"type": "string"},
             "sender": {"type": "string", "format": "user_id"},
             "type": {"type": "string"},
-            "origin_server_ts": {"type": "integer", "minimum": 0},
+            "origin_server_ts": {"type": "integer"},
             "unsigned": {
                 "type": "object",
                 "properties": {
@@ -515,7 +514,7 @@ class Schemas:
             "sender": {"type": "string", "format": "user_id"},
             "type": {"type": "string"},
             "state_key": {"type": "string"},
-            "origin_server_ts": {"type": "integer", "minimum": 0},
+            "origin_server_ts": {"type": "integer"},
             "unsigned": {
                 "type": "object",
                 "properties": {
@@ -580,8 +579,8 @@ class Schemas:
             "invited_count": {"type": ["integer", "null"]},
             "notification_count": {"type": ["integer", "null"]},
             "highlight_count": {"type": ["integer", "null"]},
-            "stripped_state": {"type": "array", "items": {"type": "object"}},
-            "invite_state": {"type": "array", "items": {"type": "object"}},
+            "stripped_state": {"type": "array"},
+            "invite_state": {"type": "array"},
         },
     }
 
@@ -736,7 +735,7 @@ class Schemas:
             "type": {"type": "string", "enum": ["m.room.encrypted"]},
             "event_id": {"type": "string"},
             "sender": {"type": "string", "format": "user_id"},
-            "origin_server_ts": {"type": "integer", "minimum": 0},
+            "origin_server_ts": {"type": "integer"},
             "room_id": {"type": "string"},
             "content": {
                 "type": "object",
@@ -1201,12 +1200,12 @@ class Schemas:
                     "events": {
                         "type": "object",
                         "default": {},
-                        "patternProperties": {EventTypeRegex: {"type": "integer"}},
+                        "additionalProperties": {"type": "integer"},
                     },
                     "users": {
                         "type": "object",
                         "default": {},
-                        "patternProperties": {UserIdRegex: {"type": "integer"}},
+                        "additionalProperties": {"type": "integer"},
                     },
                     "notifications": {
                         "type": "object",
@@ -1214,6 +1213,7 @@ class Schemas:
                         "properties": {
                             "room": {"type": "integer", "default": 50},
                         },
+                        "additionalProperties": {"type": "integer"},
                     },
                 },
             },
@@ -1227,18 +1227,6 @@ class Schemas:
             "sender": {"type": "string", "format": "user_id"},
             "state_key": {"type": "string", "format": "user_id"},
             "type": {"type": "string", "enum": ["m.room.member"]},
-            "prev_content": {
-                "type": "object",
-                "properties": {
-                    "membership": {
-                        "type": "string",
-                        "enum": ["invite", "join", "knock", "leave", "ban"],
-                    },
-                    "avatar_url": {"type": ["string", "null"]},
-                    "displayname": {"type": ["string", "null"]},
-                },
-                "required": ["membership"],
-            },
             "content": {
                 "type": "object",
                 "properties": {
@@ -1246,15 +1234,14 @@ class Schemas:
                         "type": "string",
                         "enum": ["invite", "join", "knock", "leave", "ban"],
                     },
-                    "reason": {"type": ["string", "null"]},
-                    "avatar_url": {"type": ["string", "null"]},
-                    "displayname": {"type": ["string", "null"]},
                 },
                 "required": ["membership"],
             },
         },
         "required": ["type", "sender", "state_key", "content"],
     }
+
+    joined_room_membership = {"allOf": [room_event, room_membership]}
 
     room_redaction = {
         "type": "object",
@@ -1292,7 +1279,7 @@ class Schemas:
                 "required": ["body", "url"],
             },
         },
-        "required": ["sender"],
+        "required": ["sender", "content"],
     }
 
     reaction = {
@@ -1473,48 +1460,36 @@ class Schemas:
         "required": ["one_time_key_counts"],
     }
 
-    keys_query = {
+    device_key = {
         "type": "object",
         "properties": {
-            "device_keys": {
+            "algorithms": {
+                "type": "array",
+                "items": {"type": "string"},
+            },
+            "device_id": {"type": "string"},
+            "user_id": {"type": "string"},
+            "keys": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+            },
+            "signatures": {
                 "type": "object",
                 "patternProperties": {
                     UserIdRegex: {
                         "type": "object",
-                        "patternProperties": {
-                            r".+": {
-                                "type": "object",
-                                "properties": {
-                                    "algorithms": {
-                                        "type": "array",
-                                        "items": {"type": "string"},
-                                    },
-                                    "device_id": {"type": "string"},
-                                    "user_id": {"type": "string"},
-                                    "keys": {
-                                        "type": "object",
-                                        "patternProperties": {
-                                            KeyRegex: {"type": "string"}
-                                        },
-                                    },
-                                    "signatures": {
-                                        "type": "object",
-                                        "patternProperties": {
-                                            UserIdRegex: {
-                                                "type": "object",
-                                                "patternProperties": {
-                                                    KeyRegex: {"type": "string"}
-                                                },
-                                            }
-                                        },
-                                    },
-                                },
-                                "required": ["algorithms", "device_id", "keys"],
-                            }
-                        },
+                        "patternProperties": {KeyRegex: {"type": "string"}},
                     }
                 },
             },
+        },
+        "required": ["algorithms", "device_id", "keys"],
+    }
+
+    keys_query = {
+        "type": "object",
+        "properties": {
+            "device_keys": {"type": "object"},
             "failures": {"type": "object"},
         },
     }
@@ -1522,43 +1497,7 @@ class Schemas:
     keys_claim = {
         "type": "object",
         "properties": {
-            "one_time_keys": {
-                "type": "object",
-                "patternProperties": {
-                    UserIdRegex: {
-                        "type": "object",
-                        "patternProperties": {
-                            r".+": {
-                                "type": "object",
-                                "properties": {
-                                    "patternProperties": {
-                                        SignedCurveRegex: {
-                                            "type": "object",
-                                            "properties": {
-                                                "key": {"type": "str"},
-                                                "signatures": {
-                                                    "type": "object",
-                                                    "patternProperties": {
-                                                        UserIdRegex: {
-                                                            "type": "object",
-                                                            "patternProperties": {
-                                                                KeyRegex: {
-                                                                    "type": "string"
-                                                                }
-                                                            },
-                                                        }
-                                                    },
-                                                },
-                                            },
-                                            "required": ["key", "signatures"],
-                                        }
-                                    },
-                                },
-                            }
-                        },
-                    }
-                },
-            },
+            "one_time_keys": {"type": "object"},
             "failures": {"type": "object"},
         },
         "required": ["one_time_keys"],
@@ -1619,19 +1558,7 @@ class Schemas:
     joined_members = {
         "type": "object",
         "properties": {
-            "joined": {
-                "type": "object",
-                "patternProperties": {
-                    UserIdRegex: {
-                        "type": "object",
-                        "properties": {
-                            "avatar_url": {"type": ["string", "null"]},
-                            "display_name": {"type": ["string", "null"]},
-                        },
-                        "required": [],
-                    }
-                },
-            }
+            "joined": {"type": "object", "additionalProperties": {"type": "object"}}
         },
         "required": ["joined"],
     }
@@ -2046,9 +1973,10 @@ class Schemas:
             "content": {
                 "type": "object",
                 "properties": {
+                    "transaction_id": {"type": "string"},
                     "mac": {
                         "type": "object",
-                        "patternProperties": {r".+": {"type": "string"}},
+                        "additionalProperties": {"type": "string"},
                     },
                     "keys": {"type": "string"},
                 },

@@ -106,7 +106,7 @@ response/cursor commit. Reconstructing a staged frame after restart does not
 replay transient callbacks. Identifiably malformed typing/presence content is
 discarded with a bounded diagnostic; it must not poison the durable session or
 prevent later messages, receipts, or keys from settling. The complete response
-must still be valid bounded JSON; malformed durable sections and unidentifiable
+must still be valid bounded JSON; malformed durable envelopes and unidentifiable
 mixed envelopes retain their normal validation.
 
 Callback exceptions are isolated from durable progress. Within the owned
@@ -159,12 +159,14 @@ must not include payloads, credentials, or keys.
 
 ## Failure policy
 
-Malformed critical network or persisted data fails closed without advancing the
-durable frontier. A transient parsing/callback failure is isolated and discarded.
-An actual disk/identity mismatch must not be mislabeled as a transient error.
-A programming error is not suppressed by a blanket exception around preparation,
-materialization, or settlement. Exceptions are caught only inside the transient
-handling boundary or an already established retry policy.
+Malformed response envelopes and corrupt persisted data fail closed without
+advancing the durable frontier; recovery pages also require valid event
+identities. Malformed individual events or key entries do not stop their
+well-formed siblings. Bad state remains observable without changing the known
+state, except that valid membership still applies and an encryption state
+marker always enables encryption. A transient parsing/callback failure is
+isolated and discarded. Disk failures and programming errors are not swallowed
+by preparation, materialization, or settlement.
 
 ## Failure costs and maintenance tradeoffs
 

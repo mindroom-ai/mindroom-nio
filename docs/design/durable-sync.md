@@ -296,19 +296,15 @@ more. Apply intervening membership/state in chronological order from the trusted
 old projection. Context-only older history does not rewind the live projection
 or acquire live authorization provenance. Initial history is not a live request.
 Unknown authorization state requires hydration or an explicit fenced loss.
-Malformed room state is not an ignorable message. The durable collector rejects
-parser failures in state/invitation observations, events carrying a state key,
-and the required membership/create/power/encryption types even if their state key
-is missing. The preparation transaction rolls back and disposes the client.
-When that transaction also captures the input, nothing of the response is
-retained and the unchanged cursor fetches it again; input that a recovery
-prologue already committed stays retained. It must not advance the cursor or
-emit later live grants using stale state. This is a protocol failure, not an automatic
-repair policy. Malformed non-state messages keep their existing behavior.
-The shared invitation parser returns `BadEvent` or `UnknownBadEvent` for envelope
-schema failures, matching its existing content-error representation. Such errors
-must reach the durable collector. Valid unknown or redacted invitation events
-remain ignored (`None`); they are not validation failures.
+A malformed event does not block the durable cursor. The collector retains bad
+room-state events as observations without replacing the last usable state; it
+can also retain bad events in recovery pages with valid page envelopes and event
+identities. Valid membership still applies even when ancillary fields are
+unusable. The wire type `m.room.encryption` marks the room encrypted even if the
+state is malformed or redacted. Unusable or oversized to-device events
+and unusable key entries do not prevent processing their well-formed siblings.
+A malformed response envelope, a broken invariant, or a database failure is not
+an ignorable event error.
 Token cycles, unavailable history, and oversized single events terminate as
 explicit loss rather than silently advancing a supposedly complete history.
 

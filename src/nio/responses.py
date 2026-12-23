@@ -418,8 +418,8 @@ class SlidingSyncRoom:
 @dataclass
 class RoomMember:
     user_id: str = field()
-    display_name: str = field()
-    avatar_url: str = field()
+    display_name: str | None = field()
+    avatar_url: str | None = field()
 
 
 @dataclass
@@ -1027,12 +1027,16 @@ class JoinedMembersResponse(Response):
         members = []
 
         for user_id, user_info in parsed_dict["joined"].items():
-            user = RoomMember(
-                user_id,
-                user_info.get("display_name", None),
-                user_info.get("avatar_url", None),
+            display_name, avatar_url = user_info.get("display_name"), user_info.get(
+                "avatar_url"
             )
-            members.append(user)
+            members.append(
+                RoomMember(
+                    user_id,
+                    display_name if isinstance(display_name, str) else None,
+                    avatar_url if isinstance(avatar_url, str) else None,
+                )
+            )
 
         return cls(members, room_id)
 
@@ -1735,6 +1739,7 @@ class KeysQueryResponse(Response):
         init=False,
         default_factory=dict,
     )
+    dropped_device_ids: dict[str, set[str]] = field(init=False, default_factory=dict)
 
     @classmethod
     @verify(Schemas.keys_query, KeysQueryError, pass_arguments=False)
@@ -1742,16 +1747,26 @@ class KeysQueryResponse(Response):
         cls, parsed_dict: dict[Any, Any], user_set: set[str] | None = None
     ) -> KeysQueryResponse | ErrorResponse:
         # device_keys is optional; servers may omit it when every queried server failed.
-        device_keys = parsed_dict.get("device_keys", {})
+        device_keys: dict[str, dict] = {}
         failures = parsed_dict.get("failures", {})
-        if user_set is not None:
-            device_keys = {
-                user: devices
-                for user, devices in device_keys.items()
-                if user in user_set and user.partition(":")[2] not in failures
-            }
+        response = cls(device_keys, failures, user_set)
+        for user, devices in parsed_dict.get("device_keys", {}).items():
+            if not isinstance(devices, dict) or (
+                user_set is not None
+                and (user not in user_set or user.partition(":")[2] in failures)
+            ):
+                continue
+            valid = device_keys[user] = {}
+            for device_id, device in devices.items():
+                try:
+                    validate_json(device, Schemas.device_key)
+                except ValidationError:
+                    response.dropped_device_ids.setdefault(user, set()).add(device_id)
+                    logger.warning("Ignoring malformed device in keys query response")
+                else:
+                    valid[device_id] = device
 
-        return cls(device_keys, failures, user_set)
+        return response
 
 
 @dataclass
@@ -2155,8 +2170,9 @@ class SyncResponse(Response):
         parsed_dict: dict[Any, Any],
     ) -> list[ToDeviceEvent | BadEventType]:
         return [
-            ToDeviceEvent.parse_event(event_dict)
+            event
             for event_dict in parsed_dict.get("events", [])
+            if (event := ToDeviceEvent.parse_event(event_dict)) is not None
         ]
 
     @staticmethod
@@ -2381,11 +2397,7 @@ class SlidingSyncResponse(Response):
             # Event parsers can remove content or add defaults to nested dictionaries.
             parsed_extensions = copy_json(extensions)
             to_device = parsed_extensions.get("to_device", {})
-            to_device_events = [
-                event
-                for data in to_device.get("events", [])
-                if (event := ToDeviceEvent.parse_event(data)) is not None
-            ]
+            to_device_events = SyncResponse._get_to_device(to_device)
             e2ee = parsed_extensions.get("e2ee", {})
             counts = e2ee.get("device_one_time_keys_count", {})
             devices = e2ee.get("device_lists", {})

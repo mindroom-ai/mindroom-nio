@@ -84,13 +84,13 @@ def test_sanitized_to_device_preserves_concrete_type(name, cls):
         assert restored.sender_device == "DEVICEID"
 
 
-def test_invitation_restores_content_removed_by_upstream_parser():
+def test_invitation_roundtrip_preserves_event_and_source():
     event = InviteEvent.parse_event(
         {
             "type": "m.room.member",
             "sender": "@alice:x",
             "state_key": "@me:x",
-            "content": {"membership": "invite", "displayname": "Me"},
+            "content": {"membership": "invite", "displayname": "Me", "reason": []},
         }
     )
     record, restored = roundtrip(
@@ -99,7 +99,9 @@ def test_invitation_restores_content_removed_by_upstream_parser():
     assert type(restored) is InviteMemberEvent
     assert restored.membership == "invite"
     assert restored.content["displayname"] == "Me"
-    assert restore_event(record).content["displayname"] == "Me"
+    assert "reason" not in restored.content
+    assert record.source == event.source
+    assert restored == event
 
 
 def test_generated_verification_cancel_without_source_replays():

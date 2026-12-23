@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
+from .._json_copy import decode_event_json
 from ..api import Api, MessageDirection
 from ..client.base_client import _SyncItem
 from ..client.sliding_sync import iter_sliding_sync
 from ..event_provenance import TimelineEventProvenance
-from ..events import BadEvent, RoomMemberEvent, UnknownBadEvent
+from ..events import RoomMemberEvent
 from ..responses import (
     RoomInfo,
     RoomMessagesResponse,
@@ -523,7 +523,7 @@ class Recovery:
                 body = await session._transport.request(
                     method, path, max_bytes=PAGE_BYTES
                 )
-                raw = json.loads(body)
+                raw = decode_event_json(body)
                 if (
                     not isinstance(raw, dict)
                     or raw.get("start") != state["from"]
@@ -545,11 +545,6 @@ class Recovery:
                     raw["chunk"]
                 ):
                     raise ValueError("invalid history events")
-                if any(
-                    isinstance(event, (BadEvent, UnknownBadEvent))
-                    for event in page.chunk
-                ):
-                    raise ValueError("malformed history event")
             except ResponseTooLarge:
                 if state["limit"] > 1:
                     state["limit"] = max(1, state["limit"] // 2)

@@ -8,8 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 from ..client.base_client import _SyncItem
 from ..event_provenance import TimelineEventProvenance
-from ..events import BadEvent, InviteMemberEvent, RoomMemberEvent, UnknownBadEvent
-from ..exceptions import LocalProtocolError
+from ..events import InviteMemberEvent, RoomMemberEvent
 from ..responses import SlidingSyncStateStub
 from ..rooms import MatrixRoom
 from .codec import freeze_event
@@ -78,22 +77,6 @@ class Processor:
                 and not decrypted
             )
             if room is not None and room_id is not None:
-                if (
-                    not decrypted
-                    and isinstance(item.event, (BadEvent, UnknownBadEvent))
-                    and (
-                        item.route in (None, "invite")
-                        or "state_key" in item.event.source
-                        or item.event.source.get("type")
-                        in (
-                            "m.room.member",
-                            "m.room.create",
-                            "m.room.power_levels",
-                            "m.room.encryption",
-                        )
-                    )
-                ):
-                    raise LocalProtocolError("malformed durable room state")
                 if item.section == "invite":
                     session.client.rooms.pop(room_id, None)
                 self.rooms[room_id] = room
@@ -154,9 +137,10 @@ class Processor:
                         session.client.invalidate_outbound_session(room_id)
                     if evict:
                         cache.pop(room_id, None)
-                if item.event is not None and getattr(item.event, "source", {}).get(
-                    "event_id"
-                ) in self.suppress_ids.get(room_id, set()):
+                event_id = getattr(item.event, "source", {}).get("event_id")
+                if isinstance(event_id, str) and event_id in self.suppress_ids.get(
+                    room_id, set()
+                ):
                     continue
             record = freeze_event(item)
             if room_id is not None:
