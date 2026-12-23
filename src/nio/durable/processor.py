@@ -136,10 +136,16 @@ class Processor:
                     session._metadata[room_id]["baseline"] = False
                     if room_id not in self.history_rooms:
                         self.history_rooms.append(room_id)
-                if member and isinstance(item.event, RoomMemberEvent) and item.event.membership != "join":
+                if (
+                    member
+                    and isinstance(item.event, RoomMemberEvent)
+                    and item.event.membership != "join"
+                ):
                     session.client.invalidate_outbound_session(room_id)
                     session._outbound.member_cache.pop(room_id, None)
-                elif not historical and (member_deleted or change is not None or member):
+                elif not historical and (
+                    member_deleted or change is not None or member
+                ):
                     cache = session._outbound.member_cache
                     invalidate = evict = member_deleted or change is not None
                     if not invalidate:

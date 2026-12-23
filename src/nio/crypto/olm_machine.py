@@ -85,6 +85,7 @@ from . import (
     TrustState,
     logger,
 )
+from .cross_signing import verify_json
 from .key_export import decrypt_and_read, encrypt_and_save
 from .sas import Sas
 
@@ -340,6 +341,25 @@ class Olm:
 
         return True
 
+    def own_device_keys(self) -> dict[str, Any]:
+        device_keys = {
+            "algorithms": self._algorithms,
+            "device_id": self.device_id,
+            "user_id": self.user_id,
+            "keys": {
+                "curve25519:"
+                + self.device_id: self.account.identity_keys["curve25519"],
+                "ed25519:" + self.device_id: self.account.identity_keys["ed25519"],
+            },
+        }
+
+        signature = self.sign_json(device_keys)
+
+        device_keys["signatures"] = {
+            self.user_id: {"ed25519:" + self.device_id: signature}
+        }
+        return device_keys
+
     def share_keys(self) -> dict[str, Any]:
         def generate_one_time_keys(current_key_count: int) -> None:
             key_count = self.account.max_one_time_keys - current_key_count
@@ -350,25 +370,6 @@ class Olm:
                 )
 
             self.account.generate_one_time_keys(key_count)
-
-        def device_keys():
-            device_keys = {
-                "algorithms": self._algorithms,
-                "device_id": self.device_id,
-                "user_id": self.user_id,
-                "keys": {
-                    "curve25519:"
-                    + self.device_id: self.account.identity_keys["curve25519"],
-                    "ed25519:" + self.device_id: self.account.identity_keys["ed25519"],
-                },
-            }
-
-            signature = self.sign_json(device_keys)
-
-            device_keys["signatures"] = {
-                self.user_id: {"ed25519:" + self.device_id: signature}
-            }
-            return device_keys
 
         def one_time_keys():
             one_time_key_dict = {}
@@ -393,7 +394,7 @@ class Olm:
         # We're sharing our account for the first time, upload the identity
         # keys and one-time keys as well.
         if not self.account.shared:
-            content["device_keys"] = device_keys()
+            content["device_keys"] = self.own_device_keys()
             generate_one_time_keys(0)
             content["one_time_keys"] = one_time_keys()
 
@@ -407,7 +408,15 @@ class Olm:
 
         return content
 
-    def _olm_encrypt(self, session, recipient_device, message_type, content):
+    def _olm_encrypt(
+        self,
+        session,
+        recipient_device,
+        message_type,
+        content,
+        *,
+        sender_device_keys=None,
+    ):
         payload = {
             "sender": self.user_id,
             "sender_device": self.device_id,
@@ -420,6 +429,8 @@ class Olm:
             "content": content,
         }
 
+        if sender_device_keys is not None:
+            payload["sender_device_keys"] = sender_device_keys
         olm_message = session.encrypt(Api.to_json(payload))
         self.store.save_session(recipient_device.curve25519, session)
 
@@ -773,11 +784,14 @@ class Olm:
                 if user_id == self.user_id and device_id == self.device_id:
                     continue
 
-                if payload["user_id"] != user_id or payload["device_id"] != device_id:
+                if (
+                    payload.get("user_id") != user_id
+                    or payload["device_id"] != device_id
+                ):
                     logger.warning(
                         "Mismatch in keys payload of device "
                         f"{payload['device_id']} "
-                        f"({device_id}) of user {payload['user_id']} "
+                        f"({device_id}) of user {payload.get('user_id')} "
                         f"({user_id}).",
                     )
                     continue
@@ -786,12 +800,12 @@ class Olm:
                     key_dict = payload["keys"]
                     signing_key = key_dict[f"ed25519:{device_id}"]
                     curve_key = key_dict[f"curve25519:{device_id}"]
-                    if "unsigned" in payload:
-                        display_name = payload["unsigned"].get(
-                            "device_display_name", ""
-                        )
-                    else:
-                        display_name = ""
+                    unsigned = payload.get("unsigned")
+                    display_name = (
+                        unsigned.get("device_display_name", "")
+                        if isinstance(unsigned, dict)
+                        else ""
+                    )
                 except KeyError as e:
                     logger.warning(
                         f"Invalid identity keys payload from device {device_id} of"
@@ -1051,7 +1065,9 @@ class Olm:
 
         self.merge_inbound_group_session(session)
 
-    def create_outbound_group_session(self, room_id: str, shared_history: bool = False) -> None:
+    def create_outbound_group_session(
+        self, room_id: str, shared_history: bool = False
+    ) -> None:
         logger.info(f"Creating outbound group session for {room_id}")
         session = OutboundGroupSession(shared_history=shared_history)
         self.outbound_group_sessions[room_id] = session
@@ -1060,7 +1076,12 @@ class Olm:
         fp_key = self.account.identity_keys["ed25519"]
 
         self.create_group_session(
-            id_key, fp_key, room_id, session.id, session.session_key, shared_history=shared_history
+            id_key,
+            fp_key,
+            room_id,
+            session.id,
+            session.session_key,
+            shared_history=shared_history,
         )
         logger.info(f"Created outbound group session for {room_id}")
 
@@ -1190,7 +1211,9 @@ class Olm:
 
         return None
 
-    def _verify_olm_payload(self, sender: str, payload: dict[Any, Any]) -> bool:
+    def _verify_olm_payload(
+        self, sender: str, sender_key: str, payload: dict[Any, Any]
+    ) -> bool:
         # Verify that the sender in the payload matches the sender of the event
         if sender != payload["sender"]:
             raise VerificationError("Mismatched sender in Olm payload")
@@ -1200,11 +1223,26 @@ class Olm:
             raise VerificationError("Mismatched recipient in Olm " "payload")
 
         # Verify that the recipient fingerprint key matches our own
-        if (
-            self.account.identity_keys["ed25519"]
-            != payload["recipient_keys"]["ed25519"]
+        if self.account.identity_keys["ed25519"] != payload["recipient_keys"].get(
+            "ed25519"
         ):
             raise VerificationError("Mismatched recipient key in " "Olm payload")
+
+        if "sender_device_keys" in payload:
+            device = payload["sender_device_keys"]
+            ed25519 = payload["keys"].get("ed25519")
+            if not isinstance(device, dict) or device.get("user_id") != sender:
+                raise VerificationError("Mismatched Olm sender device user")
+            device_id, keys = device.get("device_id"), device.get("keys")
+            if (
+                not isinstance(device_id, str)
+                or not isinstance(keys, dict)
+                or not isinstance(ed25519, str)
+                or keys.get(f"ed25519:{device_id}") != ed25519
+                or keys.get(f"curve25519:{device_id}") != sender_key
+                or not verify_json(device, ed25519, sender, device_id)
+            ):
+                raise VerificationError("Invalid Olm sender device keys")
 
         return True
 
@@ -1715,7 +1753,7 @@ class Olm:
         # sender/recipient/keys/recipient_keys and check if the sender device
         # is already verified by us
         try:
-            self._verify_olm_payload(sender, parsed_payload)
+            self._verify_olm_payload(sender, sender_key, parsed_payload)
 
         except VerificationError as e:
             # We found a mismatched property don't process the event any
@@ -1731,7 +1769,9 @@ class Olm:
         logger.info(f"Rotating outbound group session for room {room_id}")
         self.create_outbound_group_session(room_id)
 
-    def should_share_group_session(self, room_id: str, shared_history: bool = False) -> bool:
+    def should_share_group_session(
+        self, room_id: str, shared_history: bool = False
+    ) -> bool:
         """Should the client share a group session.
 
         Returns True if no session was shared or the session expired, False
@@ -1742,7 +1782,11 @@ class Olm:
         except KeyError:
             return True
 
-        return bool(session.expired) or not session.shared or session.shared_history != shared_history
+        return (
+            bool(session.expired)
+            or not session.shared
+            or session.shared_history != shared_history
+        )
 
     def group_encrypt(
         self,
@@ -1777,13 +1821,21 @@ class Olm:
         return payload_dict
 
     def share_group_session_parallel(
-        self, room_id: str, users: list[str], ignore_unverified_devices: bool = False,
-        *, shared_history: bool = False
+        self,
+        room_id: str,
+        users: list[str],
+        ignore_unverified_devices: bool = False,
+        *,
+        shared_history: bool = False,
     ) -> Iterator[tuple[set[tuple[str, str]], dict[str, Any]]]:
         logger.info(f"Sharing group session for room {room_id}")
 
         group_session = self.outbound_group_sessions.get(room_id)
-        if group_session is None or group_session.shared or group_session.shared_history != shared_history:
+        if (
+            group_session is None
+            or group_session.shared
+            or group_session.shared_history != shared_history
+        ):
             self.create_outbound_group_session(room_id, shared_history)
             group_session = self.outbound_group_sessions[room_id]
 
@@ -2008,48 +2060,7 @@ class Olm:
         signature = self.account.sign(Api.to_canonical_json(json_dict))
         return signature
 
-    # This function is copyrighted under the Apache 2.0 license Zil0
-    def verify_json(self, json, user_key, user_id, device_id):
-        """Verifies a signed key object's signature.
-        The object must have a 'signatures' key associated with an object of
-        the form `user_id: {key_id: signature}`.
-        Args:
-            json (dict): The JSON object to verify.
-            user_key (str): The public ed25519 key which was used to sign
-                the object.
-            user_id (str): The user who owns the device.
-            device_id (str): The device who owns the key.
-        Returns:
-            True if the verification was successful, False if not.
-        """
-        try:
-            signatures = json.pop("signatures")
-        except (KeyError, ValueError):
-            return False
-
-        key_id = f"ed25519:{device_id}"
-        try:
-            signature_base64 = signatures[user_id][key_id]
-        except KeyError:
-            json["signatures"] = signatures
-            return False
-
-        unsigned = json.pop("unsigned", None)
-
-        try:
-            user_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
-            signature = vodozemac.Ed25519Signature.from_base64(signature_base64)
-            message = Api.to_canonical_json(json).encode()
-            user_key.verify_signature(message, signature)
-            success = True
-        except (vodozemac.SignatureException, vodozemac.KeyException):
-            success = False
-
-        json["signatures"] = signatures
-        if unsigned:
-            json["unsigned"] = unsigned
-
-        return success
+    verify_json = staticmethod(verify_json)
 
     def mark_keys_as_published(self) -> None:
         self.account.mark_keys_as_published()

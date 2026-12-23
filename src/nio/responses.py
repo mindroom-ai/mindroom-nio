@@ -1731,6 +1731,8 @@ class KeysQueryResponse(Response):
     device_keys: dict = field()
     failures: dict = field()
     queried_users: set[str] | None = None
+    master_keys: dict = field(default_factory=dict)
+    self_signing_keys: dict = field(default_factory=dict)
     changed: dict[str, dict[str, Any]] = field(
         init=False,
         default_factory=dict,
@@ -1751,7 +1753,15 @@ class KeysQueryResponse(Response):
                 if user in user_set and user.partition(":")[2] not in failures
             }
 
-        return cls(device_keys, failures, user_set)
+        master = parsed_dict.get("master_keys")
+        signing = parsed_dict.get("self_signing_keys")
+        return cls(
+            device_keys,
+            failures,
+            user_set,
+            master if isinstance(master, dict) else {},
+            signing if isinstance(signing, dict) else {},
+        )
 
 
 @dataclass

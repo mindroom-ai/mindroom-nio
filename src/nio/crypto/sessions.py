@@ -406,7 +406,12 @@ class OutboundGroupSession:
 
     """
 
-    def __init__(self, session: vodozemac.GroupSession | None = None, *, shared_history: bool = False) -> None:
+    def __init__(
+        self,
+        session: vodozemac.GroupSession | None = None,
+        *,
+        shared_history: bool = False,
+    ) -> None:
         self.shared_history = shared_history
         self._session = session or vodozemac.GroupSession()
         self.max_age = timedelta(days=7)

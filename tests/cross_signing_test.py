@@ -122,3 +122,44 @@ class TestCrossSigning:
         identity.save(sidecar)
 
         assert (sidecar.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "device",
+        "self_signing",
+        "wrong_usage",
+        "extra_key",
+        "wrong_id",
+        "wrong_owner",
+    ],
+)
+def test_device_cross_signing_chain(change):
+    from nio.crypto import Olm
+    from nio.crypto.cross_signing import CrossSigningIdentity, is_cross_signed_device
+    from nio.store import SqliteMemoryStore
+
+    user = "@alice:example.org"
+    olm = Olm(user, "DEVICE", SqliteMemoryStore(user, "DEVICE"))
+    identity = CrossSigningIdentity.generate(user)
+    device = identity.signed_device_payload(olm.share_keys()["device_keys"])
+    master = identity.master_key_payload()
+    self_signing = identity.self_signing_key_payload()
+    if change == "device":
+        device["signatures"][user].clear()
+    elif change == "self_signing":
+        self_signing["signatures"][user].clear()
+    elif change == "wrong_usage":
+        master["usage"] = ["self_signing"]
+    elif change == "extra_key":
+        master["keys"].update(self_signing["keys"])
+    elif change == "wrong_id":
+        key = identity.master_public_key
+        master["keys"] = {"ed25519:other": key}
+    elif change == "wrong_owner":
+        master["user_id"] = "@mallory:example.org"
+    assert is_cross_signed_device(
+        user, device, {user: master}, {user: self_signing}
+    ) == (change is None)

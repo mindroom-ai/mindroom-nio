@@ -12,8 +12,11 @@ from .sliding_test import settings, settle, window
 
 def visibility(value):
     return {
-        "type": "m.room.history_visibility", "state_key": "", "sender": USER,
-        "event_id": f"$visibility-{value}", "origin_server_ts": 2,
+        "type": "m.room.history_visibility",
+        "state_key": "",
+        "sender": USER,
+        "event_id": f"$visibility-{value}",
+        "origin_server_ts": 2,
         "content": {"history_visibility": value},
     }
 
@@ -41,9 +44,12 @@ async def test_history_visibility_rotates_when_used(tmp_path):
             current = olm.outbound_group_sessions[ROOM]
             assert current is not previous
             assert current.shared_history == mark
-            assert olm.inbound_group_store.get(
-                ROOM, olm.account.identity_keys["curve25519"], current.id
-            ).shared_history == mark
+            assert (
+                olm.inbound_group_store.get(
+                    ROOM, olm.account.identity_keys["curve25519"], current.id
+                ).shared_history
+                == mark
+            )
             previous = current
         decline = member("$decline", "leave")
         decline["state_key"] = "@unknown:example.org"
