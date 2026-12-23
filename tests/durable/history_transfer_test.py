@@ -129,6 +129,10 @@ class HistoryServer:
             }
         )
 
+    async def invited_members(self, request):
+        self.events.append("invited members")
+        return web.json_response({"chunk": self.invites})
+
     async def http(self, request):
         if request.path.endswith("/upload"):
             self.events.append("upload")
@@ -192,10 +196,14 @@ class HistoryServer:
 
 
 @pytest_asyncio.fixture
-async def rig(tmp_path):
+async def rig(tmp_path, request):
     server = HistoryServer()
     async with homeserver(
-        server.sync, query=server.query, claim=server.claim, membership=server.http
+        server.sync,
+        query=server.query,
+        claim=server.claim,
+        membership=server.http,
+        invites=server.invited_members,
     ) as (url, _):
         sessions = []
 
@@ -207,7 +215,9 @@ async def rig(tmp_path):
             sessions.append(session)
             return session
 
-        alice, bob = open_client(USER), open_client(BOB)
+        alice, bob = open_client(USER, getattr(request, "param", None)), open_client(
+            BOB
+        )
         for session in (alice, bob):
             server.register(session)
         try:
@@ -1256,3 +1266,30 @@ async def test_history_wait_uses_durable_ack_after_caller_cancellation(
     finally:
         await bob.close()
         await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rig", [settings(room_subscriptions={ROOM: {}})], indirect=True
+)
+@pytest.mark.parametrize("value", ["shared", "invited", "joined"])
+async def test_sliding_shares_with_invitees_absent_from_lazy_state(rig, value):
+    server, alice, bob, _ = rig
+    server.invites = [member("$unseen", "invite", BOB)]
+    await alice._accept_response(
+        window(state=[member("$join", "join"), ENCRYPTION, visibility(value)])
+    )
+    await settle(alice)
+    assert BOB not in alice.client.rooms[ROOM].invited_users
+    encrypted = await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "sliding"},
+        ignore_unverified_devices=True,
+    )
+    if value == "joined":
+        assert "invited members" not in server.events and not server.inbox[BOB]
+    else:
+        assert "invited members" in server.events
+        await receive(bob, "keys", server.inbox[BOB])
+        assert decrypt(bob, encrypted).body == "sliding"

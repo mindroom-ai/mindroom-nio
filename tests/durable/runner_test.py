@@ -34,7 +34,7 @@ async def empty_json_response(_):
 
 
 @asynccontextmanager
-async def homeserver(sync, *, query=None, claim=None, membership=None):
+async def homeserver(sync, *, query=None, claim=None, membership=None, invites=None):
     requests = []
 
     async def handle(request):
@@ -51,6 +51,15 @@ async def homeserver(sync, *, query=None, claim=None, membership=None):
             return web.json_response({"device_keys": {USER: {}}})
         if request.path.endswith("/keys/claim") and claim is not None:
             return await claim(request)
+        if (
+            request.path.endswith("/members")
+            and request.query.get("membership") == "invite"
+        ):
+            return (
+                await invites(request)
+                if invites is not None
+                else web.json_response({"chunk": []})
+            )
         if membership is not None:
             return await membership(request)
         raise AssertionError(request.path)

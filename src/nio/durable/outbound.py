@@ -333,12 +333,35 @@ class OutboundCrypto:
             response = JoinedMembersResponse.from_dict(json.loads(body), room_id)
             if not isinstance(response, JoinedMembersResponse):
                 raise LocalProtocolError("invalid joined members response")
+            users = [member.user_id for member in response.members]
+            room = self.client.rooms.get(room_id)
+            if (
+                self.session._sliding is not None
+                and room
+                and room.history_visibility != "joined"
+            ):
+                # Sliding $LAZY state can omit invites which predate the window.
+                path = Api._build_path(
+                    ["rooms", room_id, "members"], {"membership": "invite"}
+                )
+                reply = json.loads(await self.session._transport.request("GET", path))
+                invites = reply.get("chunk") if isinstance(reply, dict) else None
+                if not isinstance(invites, list):
+                    raise LocalProtocolError("invalid invited members response")
+                users.extend(
+                    event["state_key"]
+                    for event in invites
+                    if isinstance(event, dict)
+                    and event.get("type") == "m.room.member"
+                    and isinstance(event.get("state_key"), str)
+                    and isinstance(event.get("content"), dict)
+                    and event["content"].get("membership") == "invite"
+                )
             await self.session._make_durable()
             if room_id not in self.member_cache:
                 raise RoomRecipientsChangedError(
                     "room membership changed during lookup"
                 )
-            users = [member.user_id for member in response.members]
             async with self.async_transaction():
                 if previous is None or set(previous) != set(users):
                     self.client.invalidate_outbound_session(room_id)
