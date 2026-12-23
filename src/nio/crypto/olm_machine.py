@@ -1051,16 +1051,16 @@ class Olm:
 
         self.merge_inbound_group_session(session)
 
-    def create_outbound_group_session(self, room_id: str) -> None:
+    def create_outbound_group_session(self, room_id: str, shared_history: bool = False) -> None:
         logger.info(f"Creating outbound group session for {room_id}")
-        session = OutboundGroupSession()
+        session = OutboundGroupSession(shared_history=shared_history)
         self.outbound_group_sessions[room_id] = session
 
         id_key = self.account.identity_keys["curve25519"]
         fp_key = self.account.identity_keys["ed25519"]
 
         self.create_group_session(
-            id_key, fp_key, room_id, session.id, session.session_key
+            id_key, fp_key, room_id, session.id, session.session_key, shared_history=shared_history
         )
         logger.info(f"Created outbound group session for {room_id}")
 
@@ -1731,7 +1731,7 @@ class Olm:
         logger.info(f"Rotating outbound group session for room {room_id}")
         self.create_outbound_group_session(room_id)
 
-    def should_share_group_session(self, room_id: str) -> bool:
+    def should_share_group_session(self, room_id: str, shared_history: bool = False) -> bool:
         """Should the client share a group session.
 
         Returns True if no session was shared or the session expired, False
@@ -1742,7 +1742,7 @@ class Olm:
         except KeyError:
             return True
 
-        return bool(session.expired) or not session.shared
+        return bool(session.expired) or not session.shared or session.shared_history != shared_history
 
     def group_encrypt(
         self,
@@ -1777,17 +1777,14 @@ class Olm:
         return payload_dict
 
     def share_group_session_parallel(
-        self, room_id: str, users: list[str], ignore_unverified_devices: bool = False
+        self, room_id: str, users: list[str], ignore_unverified_devices: bool = False,
+        *, shared_history: bool = False
     ) -> Iterator[tuple[set[tuple[str, str]], dict[str, Any]]]:
         logger.info(f"Sharing group session for room {room_id}")
 
-        if room_id not in self.outbound_group_sessions:
-            self.create_outbound_group_session(room_id)
-
-        group_session = self.outbound_group_sessions[room_id]
-
-        if group_session.shared:
-            self.create_outbound_group_session(room_id)
+        group_session = self.outbound_group_sessions.get(room_id)
+        if group_session is None or group_session.shared or group_session.shared_history != shared_history:
+            self.create_outbound_group_session(room_id, shared_history)
             group_session = self.outbound_group_sessions[room_id]
 
         key_content = {
@@ -1795,6 +1792,7 @@ class Olm:
             "room_id": room_id,
             "session_id": group_session.id,
             "session_key": group_session.session_key,
+            SHARED_HISTORY: group_session.shared_history,
         }
 
         already_shared_set = group_session.users_shared_with
@@ -1882,6 +1880,7 @@ class Olm:
             "room_id": room_id,
             "session_id": group_session.id,
             "session_key": group_session.session_key,
+            SHARED_HISTORY: group_session.shared_history,
         }
 
         to_device_dict: dict[str, Any] = {"messages": {}}

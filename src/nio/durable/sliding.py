@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 from ..api import Api
 from ..client.sliding_sync import live_event_count, timeline_provenance
 from ..event_provenance import TimelineEventProvenance
-from ..events import AccountDataEvent, InviteMemberEvent, MegolmEvent, RoomMemberEvent
+from ..events import AccountDataEvent, InviteMemberEvent, MegolmEvent, RoomHistoryVisibilityEvent, RoomMemberEvent
 from ..exceptions import LocalProtocolError
 from ..responses import SlidingSyncResponse, SlidingSyncRoom, SlidingSyncStateStub
 from .model import encode_json
@@ -52,6 +52,7 @@ class SlidingSource:
         self.generation = 0
         self.accepted_generation: int | None = None
         self.unknown_positions = 0
+        self.history_state: dict[str, bool] = {}
         self.baselines: dict[str, dict[str, Any]] = {
             key: json.loads(body)
             for key, body in session._store.database.execute_sql(
@@ -86,6 +87,7 @@ class SlidingSource:
                 ["m.room.create", ""],
                 ["m.room.power_levels", ""],
                 ["m.room.encryption", ""],
+                ["m.room.history_visibility", ""],
             ):
                 if selector not in state:
                     state.append(selector)
@@ -108,6 +110,7 @@ class SlidingSource:
 
     def clear_room(self, room_id: str) -> None:
         self.baselines.pop(room_id, None)
+        self.history_state.pop(room_id, None)
         self.session._store.database.execute_sql(
             "DELETE FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
             (room_id,),
@@ -260,6 +263,13 @@ class SlidingSource:
             proof, _ = self.membership(room_id, room)
             prior = self.baselines.get(room_id, {})
             if proof is not None and self.session._metadata[room_id].get("baseline"):
+                if room.initial:
+                    self.history_state[room_id] = False
+                if room_id in self.history_state and any(
+                    isinstance(event, RoomHistoryVisibilityEvent)
+                    for event in room.required_state
+                ):
+                    self.history_state[room_id] = True
                 prefix = state["sliding_history_prefixes"][room_id]
                 token = room.prev_batch
                 if (

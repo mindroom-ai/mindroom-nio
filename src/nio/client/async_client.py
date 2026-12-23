@@ -2417,7 +2417,7 @@ class AsyncClient(Client):
 
                 # A share another caller started may end without sharing, for
                 # example when that caller is cancelled, so check again after it.
-                while self.olm.should_share_group_session(room_id):
+                while self.olm.should_share_group_session(room_id, self._room_shares_history(room_id)):
                     awaited = True
                     if durable is not None:
                         http_binding.check(self)
@@ -2440,7 +2440,7 @@ class AsyncClient(Client):
                         )
                     if (
                         self.rooms.get(room_id) is not room
-                        or self.olm.should_share_group_session(room_id)
+                        or self.olm.should_share_group_session(room_id, self._room_shares_history(room_id))
                         or (
                             not room.members_synced
                             and durable._outbound.member_cache.get(room_id) is None

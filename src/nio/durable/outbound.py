@@ -394,10 +394,13 @@ class OutboundCrypto:
         try:
             if not room.members_synced:
                 await self.ensure_members(room_id)
-            users = (
-                list(room.users) if room.members_synced else self.member_cache[room_id]
-            )
-            assert users is not None
+            cached = self.member_cache.get(room_id)
+            joined = set(room.users) - room.invited_users.keys() if room.members_synced else set(cached or ())
+            shared_history = self.client._room_shares_history(room_id)
+            invited = set(room.invited_users) if shared_history else set()
+            users = sorted(joined | invited)
+            if untracked := invited - self.crypto.olm.tracked_users:
+                await self.keys_query(untracked)
             if missing := self.crypto.olm.get_missing_sessions(users):
                 http_binding.check(self.client)
                 await self.keys_claim(missing)
@@ -407,7 +410,7 @@ class OutboundCrypto:
                 olm = self.crypto.olm
                 shared_with: set[tuple[str, str]] = set()
                 chunks = olm.share_group_session_parallel(
-                    room_id, users, ignore_unverified_devices
+                    room_id, users, ignore_unverified_devices, shared_history=shared_history
                 )
                 group = None
 
@@ -415,11 +418,13 @@ class OutboundCrypto:
                     if (
                         self.client.rooms.get(room_id) is not room
                         or not room.encrypted
+                        or self.client._room_shares_history(room_id) != shared_history
+                        or (shared_history and invited != set(room.invited_users))
                         or (
                             not room.members_synced
-                            and self.member_cache.get(room_id) is not users
+                            and (cached is None or self.member_cache.get(room_id) is not cached)
                         )
-                        or (room.members_synced and users != list(room.users))
+                        or (room.members_synced and joined != set(room.users) - room.invited_users.keys())
                         or (
                             group is not None
                             and olm.outbound_group_sessions.get(room_id) is not group

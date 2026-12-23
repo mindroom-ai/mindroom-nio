@@ -597,6 +597,19 @@ class Client:
 
         return False
 
+    def _room_shares_history(self, room_id: str) -> bool:
+        session = self._durable_session
+        room = self.rooms.get(room_id)
+        if session is None or room is None:
+            return False
+        metadata = session._metadata.get(room_id, {})
+        return (
+            metadata.get("membership") == "join"
+            and bool(metadata.get("baseline"))
+            and room.history_visibility in ("shared", "world_readable")
+            and (session._sliding is None or session._sliding.history_state.get(room_id, False))
+        )
+
     def _invalidate_session_for_member_event(self, room_id: str):
         if not self.olm:
             return
