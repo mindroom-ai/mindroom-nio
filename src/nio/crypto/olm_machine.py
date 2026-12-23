@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from collections.abc import Iterator
+from copy import copy
 from datetime import datetime, timedelta
 from json.decoder import JSONDecodeError
 from typing import Any
@@ -27,7 +28,7 @@ from jsonschema import SchemaError, ValidationError
 from unpaddedbase64 import decode_base64, encode_base64
 
 from ..api import Api
-from ..crypto.sessions import Session
+from ..crypto.sessions import SHARED_HISTORY, Session, is_shared_history
 from ..event_builders import DummyMessage, RoomKeyRequestMessage, ToDeviceMessage
 from ..events import (
     AuthenticatedDevice,
@@ -1026,12 +1027,18 @@ class Olm:
         room_id: str,
         session_id: str,
         session_key: str,
+        *,
+        shared_history: bool = False,
     ) -> None:
         logger.info(f"Creating inbound group session for {room_id} from {sender_key}")
 
         try:
             session = InboundGroupSession(
-                session_key, sender_fp_key, sender_key, room_id
+                session_key,
+                sender_fp_key,
+                sender_key,
+                room_id,
+                shared_history=shared_history,
             )
             if session.id != session_id:
                 raise vodozemac.SessionCreationException(
@@ -1042,8 +1049,7 @@ class Olm:
             logger.warning(e)
             return
 
-        self.inbound_group_store.add(session)
-        self.save_inbound_group_session(session)
+        self.merge_inbound_group_session(session)
 
     def create_outbound_group_session(self, room_id: str) -> None:
         logger.info(f"Creating outbound group session for {room_id}")
@@ -1235,6 +1241,7 @@ class Olm:
             content["room_id"],
             content["session_id"],
             content["session_key"],
+            shared_history=is_shared_history(content),
         )
 
         return event
@@ -1309,13 +1316,13 @@ class Olm:
             session_sender_key,
             event.room_id,
             chain,
+            is_shared_history(content),
         )
 
-        if not session:
+        if not session or session.id != event.session_id:
             return None
 
-        if self.inbound_group_store.add(session):
-            self.save_inbound_group_session(session)
+        self.merge_inbound_group_session(session)
 
         key_request = self.outgoing_key_requests.pop(event.session_id)
         self.store.remove_outgoing_key_request(key_request)
@@ -1511,6 +1518,7 @@ class Olm:
         # If the message is from our own session mark it as verified
         if (
             event.sender == self.user_id
+            and not session.forwarding_chain
             and event.device_id == self.device_id
             and session.ed25519 == self.account.identity_keys["ed25519"]
             and event.sender_key == self.account.identity_keys["curve25519"]
@@ -1585,6 +1593,7 @@ class Olm:
         new_event.verified = verified
         new_event.sender_key = event.sender_key
         new_event.session_id = event.session_id
+        new_event.key_shared_by = session.shared_by
         setattr(new_event, "room_id", room_id)
 
         return new_event
@@ -1955,8 +1964,39 @@ class Olm:
     def save_session(self, curve_key: str, session: Session) -> None:
         self.store.save_session(curve_key, session)
 
-    def save_inbound_group_session(self, session: InboundGroupSession) -> None:
+    def merge_inbound_group_session(
+        self, session: InboundGroupSession
+    ) -> InboundGroupSession | None:
+        store = self.inbound_group_store
+        if session.shared_by is not None and store.has_other_origin(session):
+            return None
+        old = store.get(session.room_id, session.sender_key, session.id)
+        if old is not None:
+            more_trusted = session.origin_trust > old.origin_trust
+            index = max(old.first_known_index, session.first_known_index)
+            if old.export_session(index) != session.export_session(index):
+                if not more_trusted:
+                    return None
+            else:
+                origin = session if more_trusted else old
+                mark = origin.shared_history or (
+                    session.origin_trust == old.origin_trust and session.shared_history
+                )
+                ratchet = (
+                    session
+                    if session.first_known_index < old.first_known_index
+                    else old
+                )
+                if ratchet is old and origin is old and mark == old.shared_history:
+                    return None
+                session = copy(ratchet)
+                session.ed25519 = origin.ed25519
+                session.forwarding_chain = origin.forwarding_chain
+                session.shared_by = origin.shared_by
+                session.shared_history = mark
         self.store.save_inbound_group_session(session)
+        store.add(session)
+        return session
 
     def save_account(self, account: OlmAccount | None = None) -> None:
         if account:
@@ -2025,6 +2065,7 @@ class Olm:
                 "sender_key": session.sender_key,
                 "sender_claimed_keys": {"ed25519": session.ed25519},
                 "forwarding_curve25519_key_chain": session.forwarding_chain,
+                SHARED_HISTORY: session.shared_history,
                 "room_id": session.room_id,
                 "session_id": session.id,
                 "session_key": session.export_session(session.first_known_index),
@@ -2057,7 +2098,12 @@ class Olm:
 
     @staticmethod
     def _import_group_session(
-        session_key, sender_fp_key, sender_key, room_id, forwarding_chain
+        session_key,
+        sender_fp_key,
+        sender_key,
+        room_id,
+        forwarding_chain,
+        shared_history=False,
     ):
         try:
             return InboundGroupSession.import_session(
@@ -2066,6 +2112,7 @@ class Olm:
                 sender_key,
                 room_id,
                 forwarding_chain,
+                shared_history=shared_history,
             )
         except vodozemac.SessionKeyDecodeException as e:
             logger.warning(f"Error importing inbound group session: {e}")
@@ -2111,6 +2158,7 @@ class Olm:
                 session_dict["sender_key"],
                 session_dict["room_id"],
                 session_dict["forwarding_curve25519_key_chain"],
+                is_shared_history(session_dict),
             )
 
             if not session:
@@ -2143,8 +2191,7 @@ class Olm:
         for session in sessions:
             # This could be improved by writing everything to db at once at
             # the end
-            if self.inbound_group_store.add(session):
-                self.save_inbound_group_session(session)
+            self.merge_inbound_group_session(session)
 
         logger.info(f"Successfully imported encryption keys from {infile}")
 

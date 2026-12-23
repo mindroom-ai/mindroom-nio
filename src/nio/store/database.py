@@ -140,7 +140,7 @@ class MatrixStore:
         Keys,
         SyncTokens,
     ]
-    store_version = 10
+    store_version = 11
     user_id: str = field()
     device_id: str = field()
     store_path: str = field()
@@ -220,6 +220,21 @@ class MatrixStore:
         if store_version == 1:
             self.upgrade_to_v2()
             store_version = 2
+        if store_version < 11:
+            with self.database.atomic("IMMEDIATE"):
+                columns = {
+                    c.name for c in self.database.get_columns("megolminboundsessions")
+                }
+                for name, sql_type in (
+                    ("shared_history", "INTEGER NOT NULL DEFAULT 0"),
+                    ("shared_by", "TEXT"),
+                ):
+                    if columns and name not in columns:
+                        self.database.execute_sql(
+                            f"ALTER TABLE megolminboundsessions ADD COLUMN {name} {sql_type}"
+                        )
+                self._update_version(11)
+            store_version = 11
         if store_version < self.store_version:
             self._update_version(self.store_version)
 
@@ -367,7 +382,12 @@ class MatrixStore:
                 s.sender_key,
                 s.room_id,
                 self.pickle_key,
-                [chain.sender_key for chain in s.forwarded_chains],
+                [
+                    chain.sender_key
+                    for chain in s.forwarded_chains.order_by(ForwardedChains.id)
+                ],
+                shared_history=s.shared_history,
+                shared_by=s.shared_by,
             )
             store.add(session)
         return store
@@ -400,20 +420,33 @@ class MatrixStore:
         account = self._get_account()
         assert account
 
-        MegolmInboundSessions.insert(
+        row = MegolmInboundSessions.get_or_none(
+            MegolmInboundSessions.session_id == session.id
+        )
+        if row and (row.account_id, row.room_id, row.sender_key) != (
+            account.id,
+            session.room_id,
+            session.sender_key,
+        ):
+            # This table has only one slot per session id, unlike the in-memory store.
+            trust = (
+                0
+                if row.shared_by is not None
+                else 1 if row.forwarded_chains.exists() else 2
+            )
+            if session.origin_trust <= trust:
+                return
+
+        MegolmInboundSessions.replace(
             sender_key=session.sender_key,
             account=account,
             fp_key=session.ed25519,
             room_id=session.room_id,
             session=session.pickle(self.pickle_key),
             session_id=session.id,
-        ).on_conflict_ignore().execute()
-
-        MegolmInboundSessions.update(
-            {MegolmInboundSessions.session: session.pickle(self.pickle_key)}
-        ).where(MegolmInboundSessions.session_id == session.id).execute()
-
-        # TODO, use replace many here
+            shared_history=session.shared_history,
+            shared_by=session.shared_by,
+        ).execute()
         for chain in session.forwarding_chain:
             ForwardedChains.replace(sender_key=chain, session=session.id).execute()
 

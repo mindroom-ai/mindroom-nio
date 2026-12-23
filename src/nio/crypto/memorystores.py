@@ -53,6 +53,7 @@ class SessionStore:
 class GroupSessionStore:
     def __init__(self):
         self._entries = defaultdict(lambda: defaultdict(dict))
+        self._origins: defaultdict[str, set[tuple[str, str]]] = defaultdict(set)
 
     def __iter__(self) -> Iterator[InboundGroupSession]:
         for room_sessions in self._entries.values():
@@ -66,7 +67,14 @@ class GroupSessionStore:
             return False
 
         self._entries[room_id][sender_key][session.id] = session
+        self._origins[session.id].add((room_id, sender_key))
         return True
+
+    def has_other_origin(self, session: InboundGroupSession) -> bool:
+        return bool(
+            self._origins.get(session.id, set())
+            - {(session.room_id, session.sender_key)}
+        )
 
     def get(
         self, room_id: str, sender_key: str, session_id: str

@@ -70,6 +70,7 @@ class Event(BaseEvent):
     verified: bool = field(default=False, init=False)
     sender_key: str | None = field(default=None, init=False)
     session_id: str | None = field(default=None, init=False)
+    key_shared_by: str | None = field(default=None, init=False)
     transaction_id: str | None = field(default=None, init=False)
 
     def __post_init__(self):

@@ -157,6 +157,8 @@ class MegolmInboundSessions(Model):
     room_id = TextField()
     session = ByteField()
     session_id = TextField(primary_key=True)
+    shared_history = BooleanField(constraints=[SQL("DEFAULT 0")])
+    shared_by = TextField(null=True)
 
 
 class ForwardedChains(Model):

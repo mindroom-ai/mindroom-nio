@@ -3183,8 +3183,7 @@ class AsyncClient(Client):
             )
         ):
             for session in sessions:
-                if self.olm.inbound_group_store.add(session):
-                    self.store.save_inbound_group_session(session)
+                self.olm.merge_inbound_group_session(session)
 
     @logged_in_async
     async def room_create(
