@@ -25,7 +25,7 @@ from typing import Any, Self
 
 from jsonschema.exceptions import SchemaError, ValidationError
 
-from ._json_copy import copy_json, validate_json_text
+from ._json_copy import copy_json
 from .event_builders import ToDeviceMessage
 from .events import (
     AccountDataEvent,
@@ -418,8 +418,8 @@ class SlidingSyncRoom:
 @dataclass
 class RoomMember:
     user_id: str = field()
-    display_name: str = field()
-    avatar_url: str = field()
+    display_name: str | None = field()
+    avatar_url: str | None = field()
 
 
 @dataclass
@@ -1027,12 +1027,16 @@ class JoinedMembersResponse(Response):
         members = []
 
         for user_id, user_info in parsed_dict["joined"].items():
-            user = RoomMember(
-                user_id,
-                user_info.get("display_name", None),
-                user_info.get("avatar_url", None),
+            display_name, avatar_url = user_info.get("display_name"), user_info.get(
+                "avatar_url"
             )
-            members.append(user)
+            members.append(
+                RoomMember(
+                    user_id,
+                    display_name if isinstance(display_name, str) else None,
+                    avatar_url if isinstance(avatar_url, str) else None,
+                )
+            )
 
         return cls(members, room_id)
 
@@ -1756,11 +1760,8 @@ class KeysQueryResponse(Response):
                     validate_json(device, Schemas.device_key)
                 except ValidationError:
                     logger.warning("Ignoring malformed device in keys query response")
-                    continue
-                if not validate_json_text([user, device_id, device]):
-                    logger.warning("Ignoring non-UTF-8 device in keys query response")
-                    continue
-                valid[device_id] = device
+                else:
+                    valid[device_id] = device
 
         return cls(device_keys, failures, user_set)
 

@@ -233,7 +233,7 @@ class BadEvent(BaseEvent):
             or type(timestamp) is not int
         ):
             raise KeyError("Invalid event envelope")
-        timestamp = max(0, timestamp)
+        timestamp = min(2**53 - 1, max(0, timestamp))
         return cls(
             parsed_dict,
             parsed_dict["event_id"],

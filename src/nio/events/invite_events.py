@@ -85,8 +85,7 @@ class InviteEvent:
         if event_dict["type"] == "m.room.member":
             return InviteMemberEvent.from_dict(event_dict)
         if event_dict["type"] == "m.room.encryption":
-            bad = validate_or_badevent(event_dict, Schemas.room_encryption)
-            return bad or InviteEvent(event_dict, event_dict["sender"])
+            return validate_or_badevent(event_dict, Schemas.room_encryption)
         unsigned = event_dict.get("unsigned")
         if isinstance(unsigned, dict) and "redacted_because" in unsigned:
             return None
@@ -132,7 +131,7 @@ class InviteMemberEvent(InviteEvent):
     membership: str = field()
     prev_membership: str | None = field()
     content: dict = field()
-    prev_content: dict | None = None
+    prev_content: dict | None = field(default_factory=dict)
 
     @classmethod
     @verify(Schemas.room_membership)

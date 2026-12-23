@@ -26,7 +26,6 @@ from cachetools import LRUCache
 from jsonschema import SchemaError, ValidationError
 from unpaddedbase64 import decode_base64, encode_base64
 
-from .._json_copy import validate_json_text
 from ..api import Api
 from ..crypto.sessions import Session
 from ..event_builders import DummyMessage, RoomKeyRequestMessage, ToDeviceMessage
@@ -723,7 +722,6 @@ class Olm:
                     not device
                     or not isinstance(key_object, dict)
                     or not isinstance(key_object.get("key"), str)
-                    or not validate_json_text(key_object)
                     or not self.verify_json(
                         key_object, device.ed25519, user_id, device_id
                     )
@@ -1990,20 +1988,18 @@ class Olm:
         """
         try:
             signature_base64 = json["signatures"][user_id][f"ed25519:{device_id}"]
-            user_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
+        except (KeyError, TypeError):
+            return False
+        if not isinstance(user_key, str) or not isinstance(signature_base64, str):
+            return False
+        message = Api.to_canonical_json(
+            {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
+        ).encode()
+        try:
+            public_key = vodozemac.Ed25519PublicKey.from_base64(user_key)
             signature = vodozemac.Ed25519Signature.from_base64(signature_base64)
-            message = Api.to_canonical_json(
-                {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
-            ).encode()
-            user_key.verify_signature(message, signature)
-        except (
-            KeyError,
-            TypeError,
-            ValueError,
-            RecursionError,
-            vodozemac.SignatureException,
-            vodozemac.KeyException,
-        ):
+            public_key.verify_signature(message, signature)
+        except (vodozemac.SignatureException, vodozemac.KeyException):
             return False
         return True
 

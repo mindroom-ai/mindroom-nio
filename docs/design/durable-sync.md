@@ -301,8 +301,8 @@ room-state events as observations without replacing the last usable state; it
 can also retain bad events in recovery pages with valid page envelopes and event
 identities. Valid membership still applies even when ancillary fields are
 unusable. The wire type `m.room.encryption` marks the room encrypted even if the
-state is malformed or redacted, including in invited rooms. Unusable to-device
-events and key entries do not prevent processing their well-formed siblings.
+state is malformed or redacted. Unusable or oversized to-device events
+and unusable key entries do not prevent processing their well-formed siblings.
 A malformed response envelope, a broken invariant, or a database failure is not
 an ignorable event error.
 Token cycles, unavailable history, and oversized single events terminate as

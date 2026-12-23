@@ -1,11 +1,11 @@
 """Durable crypto retries retain private material and exact encrypted output."""
 
 import json
-from copy import deepcopy
 from uuid import UUID
 
 import pytest
 import vodozemac
+from aiohttp import web
 from unpaddedbase64 import decode_base64
 
 from nio import AsyncClient
@@ -22,6 +22,8 @@ from nio.responses import (
     KeysUploadResponse,
 )
 from nio.store import SqliteMemoryStore
+
+from .client_test import open_session
 
 USER = "@alice:example.org"
 CONSUMER = UUID("6a45b5a6-906d-4aeb-8aa1-494b3ef9b5fd")
@@ -378,7 +380,8 @@ def test_waiting_share_and_signed_claim_survive_restart(tmp_path, trusted):
                 claim,
                 {
                     "one_time_keys": {
-                        USER: {"OTHER": {f"signed_curve25519:{key_id}": signed_key}}
+                        "@other:example.org": [],
+                        USER: {"OTHER": {f"signed_curve25519:{key_id}": signed_key}},
                     }
                 },
             )
@@ -528,7 +531,6 @@ def test_unknown_device_cancellation_does_not_block_restart(
         {},
         {"signed_curve25519:k": {"key": "invalid", "signatures": []}},
         "invalid",
-        "surrogate",
     ],
 )
 def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
@@ -537,15 +539,10 @@ def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
     bad_peer = Olm(USER, "BAD", SqliteMemoryStore(USER, "BAD"))
     keys = peer.share_keys()
     bad_keys = bad_peer.share_keys()
-    surrogate = malformed_claim == "surrogate"
     if malformed_claim == "invalid":
         key = {"key": "invalid"}
         key["signatures"] = {USER: {"ed25519:BAD": bad_peer.sign_json(key)}}
         malformed_claim = {"signed_curve25519:k": key}
-    elif malformed_claim == "surrogate":
-        # Unsigned data is outside the signature, but the entry is still unusable.
-        key = next(iter(bad_keys["one_time_keys"].values()))
-        malformed_claim = {"signed_curve25519:k": key | {"unsigned": "\ud800"}}
     try:
         with store.transaction():
             request = maintenance.enqueue_query({USER})
@@ -563,19 +560,6 @@ def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
             )
             assert isinstance(response, KeysQueryResponse)
             assert set(olm.device_store[USER]) == {"BAD", "OTHER"}
-            if surrogate:
-                invalid_device = deepcopy(bad_keys["device_keys"])
-                invalid_device["unsigned"] = {"device_display_name": "\ud800"}
-                request = maintenance.enqueue_query({USER})
-                response, _ = maintenance.apply(
-                    request,
-                    {
-                        "device_keys": {
-                            USER: {"BAD": invalid_device, "OTHER": keys["device_keys"]}
-                        }
-                    },
-                )
-                assert set(response.device_keys[USER]) == {"OTHER"}
             request = maintenance.enqueue_claim({USER: ["BAD", "OTHER"]})
             response, _ = maintenance.apply(
                 request,
@@ -593,3 +577,45 @@ def test_malformed_key_answers_keep_good_device(tmp_path, malformed_claim):
         assert not olm.session_store.get(bad_peer.account.identity_keys["curve25519"])
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_durable_keys_clean_unsigned_display_name_without_accepting_changed_signature(
+    tmp_path,
+):
+    from .runner_test import homeserver
+
+    peers = {
+        dev: Olm(USER, dev, SqliteMemoryStore(USER, dev)) for dev in ("GOOD", "BAD")
+    }
+    keys = {dev: peer.share_keys() for dev, peer in peers.items()}
+    devices = {dev: key["device_keys"] for dev, key in keys.items()}
+    devices["GOOD"]["unsigned"] = {"device_display_name": "bad \ud800 name"}
+    claims = {
+        dev: dict([next(iter(key["one_time_keys"].items()))])
+        for dev, key in keys.items()
+    }
+    next(iter(claims["BAD"].values()))["key"] += "\ud800"
+
+    async def query(_):
+        return web.json_response({"device_keys": {USER: devices}})
+
+    async def claim(_):
+        return web.json_response({"one_time_keys": {USER: claims}})
+
+    async with homeserver(None, query=query, claim=claim) as (url, _):
+        session = open_session(tmp_path)
+        session.client.homeserver = url
+        try:
+            await session.client.keys_query({USER})
+            assert (
+                session.client.device_store[USER]["GOOD"].display_name == "bad � name"
+            )
+            await session.client.keys_claim({USER: list(peers)})
+            sessions = session.client.olm.session_store
+            assert sessions.get(peers["GOOD"].account.identity_keys["curve25519"])
+            assert not sessions.get(peers["BAD"].account.identity_keys["curve25519"])
+            assert not session.poisoned
+        finally:
+            await session.close()
+            await session.client.close()

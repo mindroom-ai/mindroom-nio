@@ -146,6 +146,34 @@ class TestClass:
         response = JoinedMembersResponse.from_dict(parsed_dict, "!testroom")
         assert isinstance(response, JoinedMembersResponse)
 
+    def test_joined_members_ignore_malformed_profiles(self):
+        user = "@alice:example.org"
+        response = JoinedMembersResponse.from_dict(
+            {"joined": {user: {"display_name": [], "avatar_url": {}}}}, "!testroom"
+        )
+        assert isinstance(response, JoinedMembersResponse)
+        [member] = response.members
+        assert (member.user_id, member.display_name, member.avatar_url) == (
+            user,
+            None,
+            None,
+        )
+
+    @pytest.mark.parametrize("device_id", ["", "\n"])
+    def test_device_key_values_are_strings_for_every_device_id(self, device_id):
+        user = "@alice:example.org"
+        device = {
+            "algorithms": [],
+            "user_id": user,
+            "device_id": device_id,
+            "keys": {f"curve25519:{device_id}": []},
+        }
+        response = KeysQueryResponse.from_dict(
+            {"device_keys": {user: {device_id: device}}}
+        )
+        assert isinstance(response, KeysQueryResponse)
+        assert response.device_keys == {user: {}}
+
     def test_joined_fail(self):
         parsed_dict = {}
         response = JoinedMembersResponse.from_dict(parsed_dict, "!testroom")

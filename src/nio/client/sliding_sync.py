@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from ..event_provenance import TimelineEventProvenance
 from ..events import BadEventType, EphemeralEvent, Event, PowerLevels, RoomMemberEvent
@@ -192,9 +192,11 @@ def iter_sliding_sync(
             and info.membership not in ("join", "leave", "ban")
         )
         if invited:
-            yield from client._iter_invited_state(
-                room_id, info.stripped_state, encrypted_rooms
-            )
+            invited_room = client._get_invited_room(room_id)
+            yield _SyncItem(room=invited_room, section="invite")
+            for invite_event in info.stripped_state:
+                invited_room.handle_event(cast(Event | BadEventType, invite_event))
+                yield _SyncItem("invite", invite_event, invited_room, "invite")
             continue
         leaving = info.membership in ("leave", "ban")
         if leaving and not include_left:

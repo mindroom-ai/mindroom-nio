@@ -335,10 +335,10 @@ def test_malformed_sliding_event_is_not_a_response_error(section):
         {"pos": "p", "rooms": {"!r:x": {section: [42, {"type": "m.room.name"}]}}}
     )
     assert isinstance(response, nio.SlidingSyncResponse)
-    assert all(
-        isinstance(event, nio.UnknownBadEvent)
-        for event in response.rooms["!r:x"].stripped_state
-    )
+    first, second = response.rooms["!r:x"].stripped_state
+    assert isinstance(first, nio.UnknownBadEvent)
+    assert isinstance(second, nio.UnknownBadEvent)
+    assert second.source["type"] == "m.room.name"
 
 
 @pytest.mark.parametrize(

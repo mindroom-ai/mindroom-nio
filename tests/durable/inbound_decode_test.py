@@ -9,6 +9,7 @@ from unpaddedbase64 import encode_base64
 from nio import BadEvent, OlmEvent, RoomMemberEvent
 from nio.api import Api
 from nio.crypto import OlmAccount
+from nio.durable import DurableSyncConfig
 from nio.durable.codec import restore_event
 from nio.durable.model import RecordKind
 
@@ -84,12 +85,17 @@ def encrypted_payload(session, variation):
             },
         ),
         ("timeline", {"content": None}),
+        ("json-limit", {"value": "__large_integer__"}),
+        ("json-limit", {"value": "__deep_value__"}),
+        ("oversized-to-device", {"value": "x" * 3000}),
     ],
 )
 async def test_durable_sync_keeps_well_formed_siblings(
     tmp_path, sliding, kind, content
 ):
-    config = settings() if sliding else None
+    config = DurableSyncConfig(
+        max_batch_bytes=1024, sliding=settings().sliding if sliding else None
+    )
     session = open_session(tmp_path, config=config)
     body = json.loads(window("$message-0") if sliding else response())
     if sliding:
@@ -103,7 +109,7 @@ async def test_durable_sync_keeps_well_formed_siblings(
     undecryptable_olm = kind == "olm" or (
         kind == "olm-clear" and content in ("sender-key", "recipient-keys")
     )
-    odd_json = kind == "json"
+    special_kind = kind
     if kind == "timeline":
         timeline.insert(0, message("$other") | content)
     elif kind == "megolm":
@@ -142,9 +148,12 @@ async def test_durable_sync_keeps_well_formed_siblings(
     }
     to_device.append(good)
     try:
-        await session._accept_response(
-            json.dumps(body).encode().replace(b"Infinity", b"1e999")
+        wire = json.dumps(body).encode().replace(b"Infinity", b"1e999")
+        wire = wire.replace(b'"__large_integer__"', b"9" * 5000).replace(
+            b'"__deep_value__"',
+            b"[" * 1400 + json.dumps('[]{}"').encode() + b"]" * 1400,
         )
+        await session._accept_response(wire)
         assert not session.poisoned
     finally:
         await session.close()
@@ -171,7 +180,7 @@ async def test_durable_sync_keeps_well_formed_siblings(
             ]
             assert envelope.kind == RecordKind.TO_DEVICE
             assert isinstance(restore_event(envelope), OlmEvent)
-        if odd_json:
+        if special_kind == "json":
             [odd] = [
                 r.source["content"] for r in records if r.source.get("type") == "json"
             ]
@@ -181,6 +190,17 @@ async def test_durable_sync_keeps_well_formed_siblings(
                 "literal": r"\ud800",
                 "overflow": None,
             }
+        if special_kind == "json-limit":
+            [value] = [
+                r.source["content"]["value"]
+                for r in records
+                if r.source.get("type") == special_kind
+            ]
+            while isinstance(value, list):
+                [value] = value
+            assert value is None
+        if special_kind == "oversized-to-device":
+            assert not any(r.source.get("type") == special_kind for r in records)
         assert not reopened.poisoned
     finally:
         await reopened.close()
@@ -188,19 +208,23 @@ async def test_durable_sync_keeps_well_formed_siblings(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True], ids=["classic", "sliding"])
-@pytest.mark.parametrize("membership", ["join", "invite", "leave", "ban"])
+@pytest.mark.parametrize(
+    "membership", ["join", "invite", "leave", "ban", "redacted-leave"]
+)
 async def test_durable_membership_ignores_ancillary_fields(
     tmp_path, sliding, membership
 ):
     config = settings() if sliding else None
     session = open_session(tmp_path, config=config)
     user = "@old:example.org" if not sliding else "@other:example.org"
-    event = member("$changed", membership, user)
+    event = member("$changed", membership.removeprefix("redacted-"), user)
     event.update(
         origin_server_ts=-1,
         unsigned={"prev_content": {"membership": "join", "displayname": 1}},
     )
     event["content"].update(reason=[], avatar_url={}, displayname=2)
+    if membership == "redacted-leave":
+        event["unsigned"]["redacted_because"] = {}
     parsed = RoomMemberEvent.from_dict(event)
     assert isinstance(parsed, RoomMemberEvent)
     assert parsed.prev_content == {"membership": "join"}
@@ -250,9 +274,8 @@ async def test_durable_membership_ignores_ancillary_fields(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
-@pytest.mark.parametrize("invited", [False, True])
 @pytest.mark.parametrize("redacted", [False, True])
-async def test_encryption_state_fails_closed(tmp_path, sliding, invited, redacted):
+async def test_encryption_state_fails_closed(tmp_path, sliding, redacted):
     config = settings() if sliding else None
     event = message("$encryption") | {
         "type": "m.room.encryption",
@@ -261,17 +284,7 @@ async def test_encryption_state_fails_closed(tmp_path, sliding, invited, redacte
     }
     if redacted:
         event.update(content={}, unsigned={"redacted_because": {}})
-    if invited and sliding:
-        body = {
-            "pos": "p1",
-            "rooms": {ROOM: {"membership": "invite", "stripped_state": [event]}},
-        }
-    elif invited:
-        body = {
-            "next_batch": "s1",
-            "rooms": {"invite": {ROOM: {"invite_state": {"events": [event]}}}},
-        }
-    elif sliding:
+    if sliding:
         body = json.loads(window(state=[member("$join", "join"), event]))
     else:
         body = json.loads(response())
@@ -283,8 +296,7 @@ async def test_encryption_state_fails_closed(tmp_path, sliding, invited, redacte
         await session.close()
     reopened = open_session(tmp_path, config=config)
     try:
-        rooms = reopened.client.invited_rooms if invited else reopened.client.rooms
-        assert rooms[ROOM].encrypted
+        assert reopened.client.rooms[ROOM].encrypted
         assert ROOM in reopened.client.encrypted_rooms
     finally:
         await reopened.close()

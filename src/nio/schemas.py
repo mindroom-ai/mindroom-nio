@@ -20,7 +20,6 @@ from jsonschema import Draft4Validator, FormatChecker, validators
 
 RoomRegex = "^!.+$"
 UserIdRegex = "^@.*:.+$"
-EventTypeRegex = r"^.+\..+"
 Base64Regex = r"[^-A-Za-z0-9+/=]|=[^=]|={3,}$"
 KeyRegex = r"(ed25519|curve25519):.+"
 
@@ -1201,12 +1200,12 @@ class Schemas:
                     "events": {
                         "type": "object",
                         "default": {},
-                        "patternProperties": {EventTypeRegex: {"type": "integer"}},
+                        "additionalProperties": {"type": "integer"},
                     },
                     "users": {
                         "type": "object",
                         "default": {},
-                        "patternProperties": {UserIdRegex: {"type": "integer"}},
+                        "additionalProperties": {"type": "integer"},
                     },
                     "notifications": {
                         "type": "object",
@@ -1214,6 +1213,7 @@ class Schemas:
                         "properties": {
                             "room": {"type": "integer", "default": 50},
                         },
+                        "additionalProperties": {"type": "integer"},
                     },
                 },
             },
@@ -1471,7 +1471,7 @@ class Schemas:
             "user_id": {"type": "string"},
             "keys": {
                 "type": "object",
-                "patternProperties": {KeyRegex: {"type": "string"}},
+                "additionalProperties": {"type": "string"},
             },
             "signatures": {
                 "type": "object",
@@ -1558,19 +1558,7 @@ class Schemas:
     joined_members = {
         "type": "object",
         "properties": {
-            "joined": {
-                "type": "object",
-                "patternProperties": {
-                    UserIdRegex: {
-                        "type": "object",
-                        "properties": {
-                            "avatar_url": {"type": ["string", "null"]},
-                            "display_name": {"type": ["string", "null"]},
-                        },
-                        "required": [],
-                    }
-                },
-            }
+            "joined": {"type": "object", "additionalProperties": {"type": "object"}}
         },
         "required": ["joined"],
     }

@@ -18,20 +18,53 @@ def copy_json(value: Any) -> Any:
     return json.loads(json.dumps(value))
 
 
-def validate_json_text(value: Any) -> bool:
-    """Reject values that cannot be represented as UTF-8 JSON without rewriting."""
-    try:
-        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
-    except (ValueError, RecursionError):
-        return False
-    return True
-
-
 def decode_event_json(body: bytes) -> Any:
     """Keep event JSON encodable without changing valid surrogate pairs."""
     if b"\\ud" in body or b"\\uD" in body:
         body = _SURROGATE_ESCAPE.sub(_replace_surrogate, body)
-    return json.loads(body, parse_float=_finite_float, parse_constant=lambda _: None)
+    options = {"parse_float": _finite_float, "parse_constant": lambda _: None}
+    try:
+        return json.loads(body, **options)
+    except RecursionError:
+        pass
+    except ValueError as error:
+        if "for integer string conversion" not in str(error):
+            raise
+    return json.loads(_limit_depth(body), parse_int=_bounded_int, **options)
+
+
+def _bounded_int(value: str) -> int | None:
+    try:
+        return int(value)
+    except ValueError:  # The JSON scanner already checked the integer syntax.
+        return None
+
+
+_JSON_CONTAINER = re.compile(rb'"(?:[^"\\]|\\[\s\S])*"|["{}\[\]]')
+_MAX_FALLBACK_DEPTH = 64
+
+
+def _limit_depth(body: bytes) -> bytes:
+    """Replace deeply nested containers while respecting JSON strings and escapes."""
+    stack: list[bytes] = []
+    parts: list[bytes] = []
+    cursor = 0
+    for token in _JSON_CONTAINER.finditer(body):
+        char = token[0]
+        if char in (b"{", b"["):
+            if len(stack) == _MAX_FALLBACK_DEPTH:
+                parts.extend((body[cursor : token.start()], b"null"))
+            stack.append(b"}" if char == b"{" else b"]")
+        elif char in (b"}", b"]"):
+            if not stack or stack.pop() != char:
+                raise ValueError("unbalanced JSON container")
+            if len(stack) == _MAX_FALLBACK_DEPTH:
+                cursor = token.end()
+        elif char == b'"':
+            raise ValueError("unterminated JSON string")
+    if stack:
+        raise ValueError("unbalanced JSON container")
+    return b"".join([*parts, body[cursor:]])
 
 
 def _finite_float(value: str) -> float | None:

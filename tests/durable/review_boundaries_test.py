@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from copy import deepcopy
 from uuid import uuid4
 
 import pytest
@@ -362,21 +363,39 @@ async def test_quiesce_discards_a_completed_but_unaccepted_poll(tmp_path, monkey
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sliding", [False, True])
 @pytest.mark.parametrize("location", ["state", "timeline"])
-@pytest.mark.parametrize("bad", ["membership", "power"])
+@pytest.mark.parametrize("bad", ["membership", "events", "users", "notifications"])
 async def test_malformed_state_keeps_last_known_room_state(
     tmp_path, sliding, location, bad
 ):
     config = settings() if sliding else None
     session = open_session(tmp_path, config=config)
-    await session._accept_response(window("$old") if sliding else response())
+    power = message("$power") | {
+        "type": "m.room.power_levels",
+        "state_key": "",
+        "content": {
+            "events": {"m.room.name": 30},
+            "users": {USER: 75},
+            "notifications": {"room": 45},
+        },
+    }
+    initial = json.loads(
+        window("$old", state=[member("$join", "join"), power])
+        if sliding
+        else response()
+    )
+    if not sliding:
+        initial["rooms"]["join"][ROOM]["state"]["events"].append(power)
+    await session._accept_response(json.dumps(initial).encode())
     await settle(session)
-    previous = session.client.rooms[ROOM].power_levels
+    previous = deepcopy(session.client.rooms[ROOM].power_levels)
     event = member("$invalid", "leave")
     if bad == "membership":
         event["content"]["membership"] = "not-a-membership"
     else:
         event.update(
-            type="m.room.power_levels", state_key="", content={"users": "invalid"}
+            type="m.room.power_levels",
+            state_key="",
+            content={bad: {"custom": {"not": "a level"}}},
         )
     root = json.loads(
         window("$after", pos="p2", initial=False, num_live=1, state=[])

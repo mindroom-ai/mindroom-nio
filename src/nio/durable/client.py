@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
@@ -41,6 +42,9 @@ from .transport import HttpError, Transport
 
 if TYPE_CHECKING:
     from ..client.async_client import AsyncClient, _HttpBinding
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -321,6 +325,11 @@ class DurableSync:
         size = len(encoded.encode())
         if size > self.config.max_batch_bytes:
             if len(records) <= 1:
+                if records and records[0].kind is RecordKind.TO_DEVICE:
+                    logger.warning(
+                        "Ignoring to-device event exceeding the durable batch bound"
+                    )
+                    return pending_bytes
                 raise LocalProtocolError(
                     "prepared event exceeds the durable batch bound"
                 )

@@ -966,3 +966,35 @@ class TestClass:
         bob_mac_event.keys = "fake_keys"
         olm_machine.handle_key_verification(bob_mac_event)
         assert alice_sas.verified
+
+
+@pytest.mark.parametrize("valid_key", [False, True])
+def test_sas_key_and_mac_before_acceptance(valid_key):
+    alice = Sas(alice_id, alice_device_id, alice_keys["ed25519"], bob_device)
+    start = KeyVerificationStart.from_dict(
+        {"sender": alice_id, "content": alice.start_verification().content}
+    )
+    bob = Sas.from_key_verification_start(
+        bob_id, bob_device_id, bob_keys["ed25519"], alice_device, start
+    )
+    key = alice.share_key().content
+    if not valid_key:
+        key["key"] = "invalid"
+    bob.receive_key_event(
+        KeyVerificationKey.from_dict({"sender": alice_id, "content": key})
+    )
+    mac = KeyVerificationMac.from_dict(
+        {
+            "sender": alice_id,
+            "content": {
+                "transaction_id": alice.transaction_id,
+                "mac": {},
+                "keys": "unused",
+            },
+        }
+    )
+    bob.receive_mac_event(mac)
+    assert bob.canceled
+    assert bob.cancel_code == (
+        "m.unexpected_message" if valid_key else "m.invalid_message"
+    )

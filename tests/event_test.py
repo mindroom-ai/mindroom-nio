@@ -276,6 +276,19 @@ class TestClass:
         event.pop("sender")
         assert isinstance(InviteEvent.parse_event(event), UnknownBadEvent)
 
+    def test_event_timestamp_is_clamped_to_safe_integer(self):
+        payload = TestClass._load_response("tests/data/events/member.json")
+        payload["origin_server_ts"] = 2**60
+        event = Event.parse_event(payload)
+        assert isinstance(event, RoomMemberEvent)
+        assert event.server_timestamp == 2**53 - 1
+
+    def test_invite_parser_ignores_usable_encryption_state(self):
+        payload = TestClass._load_response("tests/data/events/room_encryption.json")
+        assert InviteEvent.parse_event(payload) is None
+        payload["content"] = []
+        assert isinstance(InviteEvent.parse_event(payload), BadEvent)
+
     def test_redaction(self):
         parsed_dict = TestClass._load_response("tests/data/events/redaction.json")
         event = RedactionEvent.from_dict(parsed_dict)
