@@ -947,10 +947,10 @@ class Client:
             if room.handle_membership(event):
                 self._invalidate_session_for_member_event(room_id)
 
-        elif isinstance(event, (UnknownBadEvent, BadEvent)):
-            pass
-
-        else:
+        elif (
+            not isinstance(event, (UnknownBadEvent, BadEvent))
+            or event.source.get("type") == "m.room.history_visibility"
+        ):
             room.handle_event(event)
 
         return None

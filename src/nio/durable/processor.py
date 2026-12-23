@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, cast
 
 from ..client.base_client import _SyncItem
 from ..event_provenance import TimelineEventProvenance
-from ..events import InviteMemberEvent, RoomHistoryVisibilityEvent, RoomMemberEvent
+from ..events import InviteMemberEvent, RoomMemberEvent
 from ..responses import SlidingSyncStateStub
 from ..rooms import MatrixRoom
 from .codec import freeze_event
@@ -119,11 +119,12 @@ class Processor:
                     session._metadata[room_id]["baseline"] = False
                     if room_id not in self.history_rooms:
                         self.history_rooms.append(room_id)
+                source = item.source or getattr(item.event, "source", {})
                 visibility_changed = False
                 if (
                     not (historical or decrypted)
-                    and isinstance(item.event, RoomHistoryVisibilityEvent)
-                    and item.event.source.get("state_key") == ""
+                    and source.get("type") == "m.room.history_visibility"
+                    and source.get("state_key") == ""
                 ):
                     metadata = session._metadata.setdefault(room_id, {})
                     visibility_changed = (

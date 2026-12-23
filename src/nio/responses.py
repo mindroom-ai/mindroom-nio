@@ -348,8 +348,11 @@ class SlidingSyncRoom:
         events: list[Event | BadEventType | SlidingSyncStateStub] = []
 
         for event_dict in parsed_dicts:
-            # MSC4186 uses StateStub responses without content to signal deleted state.
-            if "content" not in event_dict:
+            # A full visibility event missing content is not a deletion stub.
+            if "content" not in event_dict and not (
+                event_dict.get("type") == "m.room.history_visibility"
+                and "event_id" in event_dict
+            ):
                 events.append(SlidingSyncStateStub.from_dict(event_dict))
             else:
                 events.append(Event.parse_event(event_dict))

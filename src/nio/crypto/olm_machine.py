@@ -2131,12 +2131,7 @@ class Olm:
                 {k: v for k, v in json.items() if k not in ("signatures", "unsigned")}
             ).encode()
             public_key.verify_signature(message, signature)
-        except (
-            ValueError,
-            RecursionError,
-            vodozemac.SignatureException,
-            vodozemac.KeyException,
-        ):
+        except (vodozemac.SignatureException, vodozemac.KeyException):
             return False
         return True
 

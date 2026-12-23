@@ -316,3 +316,75 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
             await asyncio.gather(runner, return_exceptions=True)
             await bob_sync.close()
             await sender.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["classic-state", "classic-timeline", "sliding"])
+async def test_unusable_visibility_rotates_and_persists_until_valid(tmp_path, path):
+    sliding = path == "sliding"
+    config = settings() if sliding else None
+    session = open_session(tmp_path, config=config)
+
+    async def sync(session, token, event=None, *, initial=False):
+        state = [member(f"$join-{token}", "join"), ENCRYPTION] if initial else []
+        if event is not None:
+            state.append(event)
+        if sliding:
+            body = window(pos=token, initial=initial, state=state)
+        else:
+            payload = json.loads(response(token=token, messages=0))
+            room = payload["rooms"]["join"][ROOM]
+            room["state"]["events"] = state
+            if path == "classic-timeline" and not initial:
+                room["state"]["events"] = []
+                room["timeline"]["events"] = state
+            body = json.dumps(payload).encode()
+        await session._accept_response(body)
+        await settle(session)
+
+    try:
+        await sync(session, "s1", visibility("shared"), initial=True)
+        for token, event in (
+            ("s2", visibility("unknown")),
+            ("s4", {**visibility("missing"), "content": {}}),
+            (
+                "s6",
+                {k: v for k, v in visibility("no-content").items() if k != "content"},
+            ),
+        ):
+            assert session.client._room_shares_history(ROOM)
+            session.client.rooms[ROOM].members_synced = True
+            await session.client.share_group_session(ROOM)
+            session._outbound.member_cache[ROOM] = [USER]
+            await sync(session, token, event)
+            assert not session.poisoned
+            assert session.client.rooms[ROOM].history_visibility == "joined"
+            assert not session.client._room_shares_history(ROOM)
+            assert ROOM not in session.client.olm.outbound_group_sessions
+            assert ROOM not in session._outbound.member_cache
+            if token != "s6":
+                valid = visibility("world_readable") | {
+                    "event_id": f"$redacted-{token}",
+                    "unsigned": {"redacted_because": {"sender": USER, "content": {}}},
+                }
+                await sync(session, token + "-valid", valid)
+                assert session.client.rooms[ROOM].history_visibility == "world_readable"
+    finally:
+        await session.close()
+
+    reopened = open_session(tmp_path, config=config)
+    try:
+        assert reopened.client.rooms[ROOM].history_visibility == "joined"
+        if sliding:
+            await sync(reopened, "s7", visibility("unknown"), initial=True)
+            assert reopened.client.rooms[ROOM].history_visibility == "joined"
+            await sync(
+                reopened, "s8", {"type": "m.room.history_visibility", "state_key": ""}
+            )
+            assert reopened.client.rooms[ROOM].history_visibility == "shared"
+            await sync(reopened, "s9", visibility("unknown"))
+            assert reopened.client.rooms[ROOM].history_visibility == "joined"
+            await sync(reopened, "s10", initial=True)
+            assert reopened.client.rooms[ROOM].history_visibility == "shared"
+    finally:
+        await reopened.close()

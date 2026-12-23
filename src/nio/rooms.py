@@ -403,6 +403,12 @@ class MatrixRoom:
         ):
             self.history_visibility = event.history_visibility
 
+        elif (
+            event.source.get("type") == "m.room.history_visibility"
+            and event.source.get("state_key") == ""
+        ):
+            self.history_visibility = "joined"
+
         elif isinstance(event, RoomJoinRulesEvent):
             self.join_rule = event.join_rule
 
