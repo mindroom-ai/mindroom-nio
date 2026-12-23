@@ -539,9 +539,9 @@ async def test_recovery_boundaries_and_loss_fence(tmp_path, mode):
             records = await drain_sync(session)
             await runner
             loss = [r for r in records if r.kind is RecordKind.LOSS]
-            assert bool(loss) == (
-                mode in {"missing", "cycle", "forbidden", "cap", "malformed"}
-            )
+            assert bool(loss) == (mode in {"missing", "cycle", "forbidden", "cap"})
+            if mode == "malformed":
+                assert any(r.source.get("event_id") == "$bad-member" for r in records)
             tail = next(r for r in records if r.source.get("event_id") == "$tail")
             assert tail.provenance is (
                 TimelineEventProvenance.HISTORY
