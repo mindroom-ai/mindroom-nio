@@ -3377,6 +3377,9 @@ class AsyncClient(Client):
         self,
         room_id: str,
         user_id: str,
+        *,
+        reason: str | None = None,
+        share_history: bool = True,
     ) -> RoomInviteResponse | RoomInviteError:
         """Invite a user to a room.
 
@@ -3389,13 +3392,26 @@ class AsyncClient(Client):
             room_id (str): The room id of the room that the user will be
                 invited to.
             user_id (str): The user id of the user that should be invited.
+            reason: Optional reason sent with the invite.
+            share_history: Try to send shareable encrypted history first when
+                using durable sync. A failed history share does not stop the invite.
         """
+        durable = self._durable_session
+        shared = (
+            await durable._history.share(room_id, user_id)
+            if durable and share_history
+            else False
+        )
         method, path, data = Api.room_invite(
             self.access_token,
             room_id,
             user_id,
+            reason=reason,
         )
-        return await self._send(RoomInviteResponse, method, path, data)
+        response = await self._send(RoomInviteResponse, method, path, data)
+        if shared and isinstance(response, RoomInviteError):
+            self.invalidate_outbound_session(room_id)
+        return response
 
     @logged_in_async
     async def room_leave(self, room_id: str) -> RoomLeaveResponse | RoomLeaveError:

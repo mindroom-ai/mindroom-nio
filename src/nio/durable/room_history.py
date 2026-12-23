@@ -18,9 +18,16 @@ from uuid import uuid4
 import vodozemac
 
 from ..api import Api
-from ..crypto import InboundGroupSession, Olm, decrypt_attachment, logger
-from ..exceptions import EncryptionError, LocalProtocolError
-from ..responses import KeysQueryResponse
+from ..crypto import (
+    InboundGroupSession,
+    Olm,
+    decrypt_attachment,
+    encrypt_attachment,
+    logger,
+)
+from ..crypto.olm_machine import chunks
+from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
+from ..responses import KeysQueryResponse, UploadResponse
 from .model import RecordKind, SyncRecord, decode_records, encode_json
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
@@ -78,6 +85,35 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
             keys.append(session)
     logger.debug("Room history bundle withheld %d keys", len(root.get("withheld", [])))
     return keys
+
+
+def make_bundle(
+    sessions: list[InboundGroupSession], device_id: str
+) -> tuple[bytes, dict]:
+    """Serialize and encrypt a snapshot containing no unmarked session keys."""
+    keys, withheld = [], []
+    for session in sessions:
+        entry = {
+            "algorithm": Olm._megolm_algorithm,
+            "room_id": session.room_id,
+            "session_id": session.id,
+            "sender_key": session.sender_key,
+        }
+        if session.shared_history:
+            keys.append(
+                {
+                    **entry,
+                    "session_key": session.export_session(session.first_known_index),
+                    "sender_claimed_keys": {"ed25519": session.ed25519},
+                }
+            )
+        else:
+            withheld.append(
+                {**entry, "device_id": device_id, "code": "m.history_not_shared"}
+            )
+    return encrypt_attachment(
+        encode_json({"room_keys": keys, "withheld": withheld}).encode()
+    )
 
 
 class History:
@@ -268,6 +304,7 @@ class History:
     ) -> None:
         session = self.session
         invite = self.invites.get(room)
+        keys: list[InboundGroupSession] | None
         try:
             async with asyncio.timeout(60):
                 keys = await self.fetch(room, bundle)
@@ -328,3 +365,133 @@ class History:
                 self.pending[room] = session._store.publish((record,)).sequence
         self.retry.pop(bundle["id"], None)
         session._changed.set()
+
+    async def share(self, room_id: str, user_id: str) -> bool:
+        """Try one invite-time share, reporting whether the recipient may have received it."""
+        client = self.session.client
+        outbound = self.session._outbound
+        olm = outbound.crypto.olm
+        room = client.rooms.get(room_id)
+        if not room or not room.encrypted or not client._room_shares_history(room_id):
+            logger.debug("Not sharing room history: room state does not allow it")
+            return False
+        attempted = False
+        try:
+            async with asyncio.timeout(60), outbound._locked() as http_binding:
+                identity = client.cross_signing_identity
+                if (
+                    not identity
+                    or not identity.uploaded
+                    or olm.device_id not in identity.signed_devices
+                ):
+                    logger.debug(
+                        "Not sharing room history: local device is not cross-signed"
+                    )
+                    return False
+                sessions = [
+                    session
+                    for by_id in olm.inbound_group_store[room_id].values()
+                    for session in by_id.values()
+                ]
+                if not sessions:
+                    return False
+
+                query = await outbound._keys_query({user_id})
+                devices = []
+                for device in olm.device_store.active_user_devices(user_id):
+                    raw = query.device_keys.get(user_id, {}).get(device.id)
+                    if (
+                        not device.blacklisted
+                        and (user_id, device.id) != (olm.user_id, olm.device_id)
+                        and raw
+                        and raw["device_id"] == device.id
+                        and raw["keys"].get(f"curve25519:{device.id}")
+                        == device.curve25519
+                        and raw["keys"].get(f"ed25519:{device.id}") == device.ed25519
+                        and olm.verify_json(raw, device.ed25519, user_id, device.id)
+                        and olm.is_cross_signed_device(
+                            user_id, raw, query.master_keys, query.self_signing_keys
+                        )
+                    ):
+                        devices.append(device)
+                if not devices:
+                    logger.debug(
+                        "Not sharing room history: no eligible recipient device"
+                    )
+                    return False
+
+                encrypted, file = await asyncio.to_thread(
+                    make_bundle, sessions, olm.device_id
+                )
+                http_binding.check(client)
+                upload, _ = await client.upload(
+                    lambda *_: encrypted, filesize=len(encrypted)
+                )
+                if not isinstance(upload, UploadResponse):
+                    raise LocalProtocolError("room history upload failed")
+                file["url"] = upload.content_uri
+                missing = [
+                    device.id
+                    for device in devices
+                    if not olm.session_store.get(device.curve25519)
+                ]
+                if missing:
+                    http_binding.check(client)
+                    await outbound._keys_claim({user_id: missing})
+                sender_keys = client._own_device_keys_payload()
+                own_signature = olm.sign_json(sender_keys)
+                sender_keys = identity.signed_device_payload(sender_keys)
+                sender_keys["signatures"][olm.user_id][
+                    f"ed25519:{olm.device_id}"
+                ] = own_signature
+                for chunk in chunks(devices, olm._maxToDeviceMessagesPerRequest):
+
+                    def check() -> None:
+                        if (
+                            client.rooms.get(room_id) is not room
+                            or not room.encrypted
+                            or not client._room_shares_history(room_id)
+                            or any(
+                                device.deleted
+                                or device.blacklisted
+                                or olm.device_store[user_id].get(device.id)
+                                is not device
+                                for device in chunk
+                            )
+                        ):
+                            raise RoomRecipientsChangedError(
+                                "room history recipients changed"
+                            )
+
+                    check()
+                    async with outbound.async_transaction():
+                        messages = {}
+                        for device in chunk:
+                            if olm_session := olm.session_store.get(device.curve25519):
+                                messages[device.id] = olm._olm_encrypt(
+                                    olm_session,
+                                    device,
+                                    "m.room_key_bundle",
+                                    {"room_id": room_id, "file": file},
+                                    sender_device_keys=sender_keys,
+                                )
+                        if not messages:
+                            continue
+                        request = outbound.crypto.enqueue_to_device(
+                            "m.room.encrypted", {"messages": {user_id: messages}}
+                        )
+                        outbound._unsent_check = (request, check)
+                    await outbound._revalidate_unsent(request, reraise=True)
+                    attempted = True
+                    try:
+                        await outbound._send(request, http_binding=http_binding)
+                    except HttpError as error:
+                        if error.status not in (408, 429) and error.status < 500:
+                            async with outbound.async_transaction():
+                                outbound.crypto.discard_unsent_to_device(request)
+                        raise
+        except DatabaseError:
+            raise
+        except Exception as error:
+            logger.warning("Could not share room history for %s: %s", room_id, error)
+        return attempted
