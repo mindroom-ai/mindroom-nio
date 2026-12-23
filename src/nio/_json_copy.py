@@ -24,13 +24,13 @@ def decode_event_json(body: bytes) -> Any:
         body = _SURROGATE_ESCAPE.sub(_replace_surrogate, body)
     try:
         return json.loads(
-            body, parse_float=_finite_float, parse_constant=lambda _: None
+            body,
+            parse_int=_bounded_int,
+            parse_float=_finite_float,
+            parse_constant=lambda _: None,
         )
     except RecursionError:
         pass
-    except ValueError as error:
-        if "for integer string conversion" not in str(error):
-            raise
     return json.loads(
         _limit_depth(body),
         parse_int=_bounded_int,

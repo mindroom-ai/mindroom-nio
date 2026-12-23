@@ -8,6 +8,7 @@ from aiohttp import web
 from unpaddedbase64 import encode_base64
 
 from nio import BadEvent, OlmEvent, RoomMemberEvent
+from nio._json_copy import decode_event_json
 from nio.api import Api
 from nio.crypto import OlmAccount
 from nio.durable import DurableSyncConfig
@@ -18,6 +19,8 @@ from .client_test import ROOM, USER, open_session, response
 from .recovery_test import baseline, limited, member, message
 from .runner_test import homeserver
 from .sliding_test import settings, window
+
+NESTED_VALUE = "[" * 600 + json.dumps('[]{}"') + "]" * 600
 
 
 def encrypted_payload(session, variation):
@@ -86,6 +89,8 @@ def encrypted_payload(session, variation):
             },
         ),
         ("timeline", {"content": None}),
+        ("m.sticker", None),
+        ("account-data", {"value": "__deep_value__"}),
         ("json-limit", {"value": "__large_integer__"}),
         ("json-limit", {"value": "__deep_value__", "int": "__large_integer__"}),
         ("oversized-to-device", {"value": "x" * 3000}),
@@ -113,6 +118,16 @@ async def test_durable_sync_keeps_well_formed_siblings(
     special_kind = kind
     if kind == "timeline":
         timeline.insert(0, message("$other") | content)
+    elif kind == "m.sticker":
+        sticker = message("$other") | {"type": kind}
+        del sticker["content"]
+        timeline.insert(0, sticker)
+    elif kind == "account-data":
+        events = [{"type": kind, "content": content}]
+        if sliding:
+            body["extensions"]["account_data"] = {"global": events}
+        else:
+            body["account_data"] = {"events": events}
     elif kind == "megolm":
         timeline.insert(
             0,
@@ -152,7 +167,7 @@ async def test_durable_sync_keeps_well_formed_siblings(
         wire = json.dumps(body).encode().replace(b"Infinity", b"1e999")
         wire = wire.replace(b'"__large_integer__"', b"9" * 5000).replace(
             b'"__deep_value__"',
-            b"[" * 1400 + json.dumps('[]{}"').encode() + b"]" * 1400,
+            NESTED_VALUE.encode(),
         )
         await session._accept_response(wire)
         assert not session.poisoned
@@ -191,20 +206,40 @@ async def test_durable_sync_keeps_well_formed_siblings(
                 "literal": r"\ud800",
                 "overflow": None,
             }
-        if special_kind == "json-limit":
-            [value] = [
-                r.source["content"]["value"]
-                for r in records
-                if r.source.get("type") == special_kind
-            ]
-            while isinstance(value, list):
-                [value] = value
-            assert value is None
+        if special_kind == "m.sticker":
+            [record] = [r for r in records if r.source.get("type") == special_kind]
+            assert isinstance(restore_event(record), BadEvent)
+        if special_kind in ("json-limit", "account-data"):
+            [record] = [r for r in records if r.source.get("type") == special_kind]
+            if special_kind == "account-data":
+                assert record.kind == RecordKind.GLOBAL_ACCOUNT_DATA
+                value = restore_event(record).content["value"]
+            else:
+                value = record.source["content"]["value"]
+            if "__deep_value__" in content.values():
+                assert json.dumps(value) == NESTED_VALUE
+            else:
+                assert value is None
+            if "int" in content:
+                assert record.source["content"]["int"] is None
         if special_kind == "oversized-to-device":
             assert not any(r.source.get("type") == special_kind for r in records)
         assert not reopened.poisoned
     finally:
         await reopened.close()
+
+
+def test_decode_recovers_from_recursion_limit():
+    # Exceed both the Python recursion limit and newer JSON decoder limits.
+    body = b'{"value":' + b"[" * 100_000 + b"0" + b"]" * 100_000 + b',"next":1}'
+    with pytest.raises(RecursionError):
+        json.loads(body)
+    decoded = decode_event_json(body)
+    assert decoded["next"] == 1
+    value = decoded["value"]
+    while isinstance(value, list):
+        [value] = value
+    assert value is None
 
 
 @pytest.mark.asyncio

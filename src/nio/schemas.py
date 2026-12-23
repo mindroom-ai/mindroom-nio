@@ -1279,7 +1279,7 @@ class Schemas:
                 "required": ["body", "url"],
             },
         },
-        "required": ["sender"],
+        "required": ["sender", "content"],
     }
 
     reaction = {

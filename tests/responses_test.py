@@ -5,6 +5,7 @@ from typing import Type
 
 import pytest
 
+from nio.events import TypingNoticeEvent
 from nio.responses import (
     ChangePasswordError,
     ChangePasswordResponse,
@@ -60,6 +61,30 @@ TEST_ROOM_ID = "!test:example.org"
 
 def _load_response(filename):
     return json.loads(Path(filename).read_text())
+
+
+def test_sync_response_keeps_typing_with_deep_extra_content():
+    root = _load_response("tests/data/sync.json")
+    [room_id] = root["rooms"]["join"]
+    nested = "leaf"
+    for _ in range(600):
+        nested = [nested]
+    root["rooms"]["join"][room_id]["ephemeral"] = {
+        "events": [
+            {
+                "type": "m.typing",
+                "content": {
+                    "user_ids": ["@alice:example.org"],
+                    "org.example.extra": nested,
+                },
+            }
+        ]
+    }
+    response = SyncResponse.from_dict(root)
+    assert isinstance(response, SyncResponse)
+    [event] = response.rooms.join[room_id].ephemeral
+    assert isinstance(event, TypingNoticeEvent)
+    assert event.users == ["@alice:example.org"]
 
 
 class TestClass:
