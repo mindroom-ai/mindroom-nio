@@ -15,7 +15,6 @@ from sqlite3 import Error as DatabaseError
 from time import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 import vodozemac
 
@@ -164,10 +163,9 @@ class History:
     ) -> None:
         """Keep the newest authenticated notice for this room and sender."""
         key = encode_json([room, sender])
-        if old := self.bundles.get(key):
-            self.retry.pop(old["id"], None)
+        old = self.bundles.get(key)
+        self.retry.pop(key, None)
         bundle = {
-            "id": uuid4().hex,
             "received_at": time(),
             "sender": sender,
             "sender_key": sender_key,
@@ -254,11 +252,12 @@ class History:
                         if entries.get(key) is value:
                             self.write(kind, key, None)
                             del entries[key]
-                            self.retry.pop(value.get("id", ""), None)
+                            if kind == "history_bundle":
+                                self.retry.pop(key, None)
             delays = []
             for room in list(self.invites):
                 if due := self.due(room):
-                    attempt, deadline = self.retry.get(due[1]["id"], (0, 0))
+                    attempt, deadline = self.retry.get(due[0], (0, 0))
                     if deadline <= now:
                         await self.import_bundle(room, *due, attempt)
                         break
@@ -344,7 +343,7 @@ class History:
             keys = []
         if keys is None:
             if self.bundles.get(key) is bundle:
-                self.retry[bundle["id"]] = (
+                self.retry[key] = (
                     attempt + 1,
                     time() + min(2 ** min(attempt, 9), 300),
                 )
@@ -362,13 +361,10 @@ class History:
                         session._crypto.olm.merge_inbound_group_session(inbound)
                         is not None
                     )
-                if (
-                    saved
-                    and not bundle.get("saved")
-                    and self.bundles.get(key) is bundle
-                ):
-                    bundle["saved"] = True
-                    self.write("history_bundle", key, bundle)
+                current = self.bundles.get(key)
+                if saved and current is not None and not current.get("saved"):
+                    current["saved"] = True
+                    self.write("history_bundle", key, current)
             await asyncio.sleep(0)
         async with session._store.async_transaction(
             phase="history", on_body_error=session._poison
@@ -385,7 +381,7 @@ class History:
                     RecordKind.ROOM_HISTORY, room, {"sender": bundle["sender"]}
                 )
                 self.pending[room] = session._store.publish((record,)).sequence
-        self.retry.pop(bundle["id"], None)
+        self.retry.pop(key, None)
         session._changed.set()
 
     def choose_invite_devices(

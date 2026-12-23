@@ -428,6 +428,8 @@ class OutboundCrypto:
                 )
                 if joined is None:
                     return None
+                if self.session._sliding is not None and not room.members_synced:
+                    return set(joined)
                 if room.history_visibility == "joined":
                     return set(joined) - room.invited_users.keys()
                 return set(joined) | room.invited_users.keys()

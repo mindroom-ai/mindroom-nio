@@ -758,7 +758,7 @@ class DurableSync:
             await self._make_durable()
             due = self._history.due(room_id)
             if self._history.pending.get(room_id, 0) <= self._store.acked_sequence and (
-                not due or due[1]["id"] in self._history.retry
+                not due or due[0] in self._history.retry
             ):
                 return
             self._changed.clear()

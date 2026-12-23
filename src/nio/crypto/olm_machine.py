@@ -813,6 +813,13 @@ class Olm:
                     )
                     continue
 
+                if not isinstance(display_name, str):
+                    display_name = ""
+                try:
+                    display_name.encode()
+                except UnicodeEncodeError:
+                    display_name = ""
+
                 verified = self.verify_json(payload, signing_key, user_id, device_id)
 
                 if not verified:
@@ -871,7 +878,6 @@ class Olm:
                         device.ed25519 = signing_key
                         device.curve25519 = curve_key
                         device.display_name = display_name
-                        device.deleted = False
                         if device.trust_state == TrustState.blacklisted:
                             # Re-anchor the blacklist to the new identity so
                             # it also survives in file-backed stores, which
@@ -881,11 +887,13 @@ class Olm:
                             device.trust_state = TrustState.unset
 
                     elif (
-                        device.curve25519 == curve_key
+                        not device.deleted
+                        and device.curve25519 == curve_key
                         and device.display_name == display_name
                     ):
                         continue
 
+                    device.deleted = False
                     if device.curve25519 != curve_key:
                         device.curve25519 = curve_key
                         logger.info(

@@ -485,7 +485,12 @@ class TestClass:
         assert room.history_visibility == "shared"
         room.handle_event(
             RoomHistoryVisibilityEvent(
-                {"event_id": "event_id", "sender": BOB_ID, "origin_server_ts": 0},
+                {
+                    "event_id": "event_id",
+                    "sender": BOB_ID,
+                    "origin_server_ts": 0,
+                    "state_key": "",
+                },
                 "invited",
             )
         )

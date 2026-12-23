@@ -1036,6 +1036,8 @@ async def assert_sync_continues(server, session):
         "bad signature",
         "bad key",
         "bad curve",
+        "null name",
+        "surrogate name",
     ],
 )
 async def test_hostile_invitee_keys_do_not_break_send_or_restart(
@@ -1055,7 +1057,10 @@ async def test_hostile_invitee_keys_do_not_break_send_or_restart(
         device["signatures"][BOB].update(
             identity.signed_device_payload(device)["signatures"][BOB]
         )
-    if problem in ("query", "bad curve"):
+    bad_names = {"null name": None, "surrogate name": "\ud800"}
+    if problem in bad_names:
+        device["unsigned"] = {"device_display_name": bad_names[problem]}
+    if problem in ("query", "bad curve") or problem in bad_names:
         server.query_answer = lambda users: web.json_response(
             {
                 "device_keys": {
@@ -1075,7 +1080,7 @@ async def test_hostile_invitee_keys_do_not_break_send_or_restart(
                 "self_signing_keys": {BOB: identity.self_signing_key_payload()},
             }
         )
-    if problem != "query":
+    if problem != "query" and problem not in bad_names:
         otk = next(iter(keys["one_time_keys"].items()))
         key = {"key": "invalid"} if problem == "bad key" else {}
         key["signatures"] = {BOB: {"ed25519:BOB": bob.client.olm.sign_json(key)}}
@@ -1104,6 +1109,8 @@ async def test_hostile_invitee_keys_do_not_break_send_or_restart(
         )
         assert isinstance(result, RoomSendResponse)
     assert not alice.poisoned
+    if problem in bad_names:
+        assert alice.client.device_store[BOB]["BOB"].display_name == ""
     await alice.close()
     await assert_sync_continues(server, reopen(USER))
 
@@ -1200,7 +1207,10 @@ async def test_changed_accepted_invite_does_not_discard_inflight_bundle(rig):
 
 
 @pytest.mark.asyncio
-async def test_replacement_bundle_keeps_saved_progress_after_reopen(rig, monkeypatch):
+@pytest.mark.parametrize("during_download", [False, True])
+async def test_replacement_bundle_keeps_saved_progress_after_reopen(
+    rig, monkeypatch, during_download
+):
     server, alice, bob, reopen = rig
     await joined_state(alice, "shared", [ENCRYPTION])
     old = new_history(alice, 1)
@@ -1220,11 +1230,16 @@ async def test_replacement_bundle_keeps_saved_progress_after_reopen(rig, monkeyp
             yield
 
     monkeypatch.setattr(bob._store, "async_transaction", before_publish)
+    if during_download:
+        server.failure = "hold download"
     runner = asyncio.create_task(bob.run())
     try:
-        await asyncio.wait_for(saved.wait(), 5)
+        checkpoint = server.download if during_download else saved
+        await asyncio.wait_for(checkpoint.wait(), 5)
         await alice.client.room_invite(ROOM, BOB)
         await receive(bob, "replacement", server.inbox.pop(BOB))
+        server.release_download.set()
+        await asyncio.wait_for(saved.wait(), 5)
     finally:
         await bob.close()
         await asyncio.gather(runner, return_exceptions=True)
@@ -1293,3 +1308,61 @@ async def test_sliding_shares_with_invitees_absent_from_lazy_state(rig, value):
         assert "invited members" in server.events
         await receive(bob, "keys", server.inbox[BOB])
         assert decrypt(bob, encrypted).body == "sliding"
+
+
+@pytest.mark.asyncio
+async def test_invite_shares_with_device_that_returns_with_same_keys(rig):
+    server, alice, _, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    new_history(alice, 1)
+    await alice.client.keys_query({BOB})
+    assert not alice.client.device_store[BOB]["BOB"].deleted
+    server.query_answer = lambda _: web.json_response(
+        {"device_keys": {BOB: {"BOB": []}}}
+    )
+    await alice.client.keys_query({BOB})
+    assert alice.client.device_store[BOB]["BOB"].deleted
+    server.query_answer = None
+    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
+    assert not alice.client.device_store[BOB]["BOB"].deleted
+    assert len(server.inbox[BOB]) == 1
+
+
+@pytest.mark.asyncio
+async def test_nonempty_visibility_state_key_cannot_share_history(rig):
+    server, alice, _, _ = rig
+    await joined_state(alice, "joined", [ENCRYPTION, visibility("joined")])
+    await alice.client.share_group_session(ROOM)
+    group = alice.client.olm.outbound_group_sessions[ROOM]
+    await joined_state(alice, "other", [dict(visibility("shared"), state_key="other")])
+    assert alice.client.rooms[ROOM].history_visibility == "joined"
+    assert alice.client.olm.outbound_group_sessions[ROOM] is group
+    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
+    assert not server.inbox[BOB]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rig", [settings(room_subscriptions={ROOM: {}})], indirect=True
+)
+async def test_sliding_recipient_lookup_excludes_stale_local_invites(rig):
+    server, alice, _, _ = rig
+    await alice._accept_response(
+        window(
+            state=[
+                member("$join", "join"),
+                ENCRYPTION,
+                member("$invited", "invite", BOB),
+            ]
+        )
+    )
+    await settle(alice)
+    assert BOB in alice.client.rooms[ROOM].invited_users
+    await alice.client.room_encrypt(
+        ROOM,
+        "m.room.message",
+        {"msgtype": "m.text", "body": "after decline"},
+        ignore_unverified_devices=True,
+    )
+    assert "invited members" in server.events
+    assert not server.inbox[BOB]

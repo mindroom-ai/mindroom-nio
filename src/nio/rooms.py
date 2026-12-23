@@ -397,7 +397,10 @@ class MatrixRoom:
         elif isinstance(event, RoomGuestAccessEvent):
             self.guest_access = event.guest_access
 
-        elif isinstance(event, RoomHistoryVisibilityEvent):
+        elif (
+            isinstance(event, RoomHistoryVisibilityEvent)
+            and event.source.get("state_key") == ""
+        ):
             self.history_visibility = event.history_visibility
 
         elif isinstance(event, RoomJoinRulesEvent):

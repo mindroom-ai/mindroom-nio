@@ -143,8 +143,10 @@ class Processor:
                     if room_id not in self.history_rooms:
                         self.history_rooms.append(room_id)
                 visibility_changed = False
-                if not (historical or decrypted) and isinstance(
-                    item.event, RoomHistoryVisibilityEvent
+                if (
+                    not (historical or decrypted)
+                    and isinstance(item.event, RoomHistoryVisibilityEvent)
+                    and item.event.source.get("state_key") == ""
                 ):
                     metadata = session._metadata.setdefault(room_id, {})
                     visibility_changed = (
