@@ -2408,11 +2408,13 @@ class AsyncClient(Client):
                     awaited = True
                     if durable is not None:
                         await durable._outbound.ensure_members(room_id)
-                        http_binding.check(self)
-                        await durable._outbound.ensure_keys()
                     else:
                         await self.joined_members(room_id)
-                        if self.should_query_keys:
+                    if self.should_query_keys:
+                        if durable is not None:
+                            http_binding.check(self)
+                            await durable._outbound.ensure_keys()
+                        else:
                             await self.keys_query()
 
                 # A share another caller started may end without sharing, for

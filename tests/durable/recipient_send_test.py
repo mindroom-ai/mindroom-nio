@@ -37,6 +37,44 @@ ENCRYPTION = {
 }
 
 
+async def emit_room_event(nio_client, operation, sent, content, tx_id):
+    if operation == "room_send":
+        result = await nio_client.room_send(
+            ROOM,
+            "m.room.message",
+            content,
+            tx_id=tx_id,
+            ignore_unverified_devices=True,
+        )
+        assert isinstance(result, RoomSendResponse)
+        assert result.event_id == "$sent"
+    else:
+        sent.append(
+            await nio_client.room_encrypt(
+                ROOM, "m.room.message", content, ignore_unverified_devices=True
+            )
+        )
+
+
+async def expect_denied(request):
+    with pytest.raises(HttpError) as failure:
+        await request
+    assert failure.value.status == 403
+
+
+def inbound_room_key(account, share_message):
+    encrypted = share_message["ciphertext"][account.identity_keys["curve25519"]]
+    message = vodozemac.AnyOlmMessage.from_parts(
+        encrypted["type"], decode_base64(encrypted["body"])
+    )
+    _, clear = account.create_inbound_session(share_message["sender_key"], message)
+    share = json.loads(clear)
+    assert share["type"] == "m.room_key"
+    return vodozemac.InboundGroupSession(
+        vodozemac.SessionKey(share["content"]["session_key"])
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
 @pytest.mark.parametrize(
@@ -72,11 +110,6 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
     shared = []
     maintenance = None
     content = {"msgtype": "m.text", "body": "fresh recipient secret"}
-
-    async def expect_denied(request):
-        with pytest.raises(HttpError) as failure:
-            await request
-        assert failure.value.status == 403
 
     async def query(request):
         requested = set((await request.json())["device_keys"])
@@ -148,25 +181,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
         nio_client.rooms[ROOM] = room
 
         async def emit(tx_id="fresh-send"):
-            if operation == "room_send":
-                result = await nio_client.room_send(
-                    ROOM,
-                    "m.room.message",
-                    content,
-                    tx_id=tx_id,
-                    ignore_unverified_devices=True,
-                )
-                assert isinstance(result, RoomSendResponse)
-                assert result.event_id == "$sent"
-            else:
-                sent.append(
-                    await nio_client.room_encrypt(
-                        ROOM,
-                        "m.room.message",
-                        content,
-                        ignore_unverified_devices=True,
-                    )
-                )
+            await emit_room_event(nio_client, operation, sent, content, tx_id)
 
         try:
             if query_case == "retained":
@@ -186,21 +201,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
             if maintenance is not None:
                 await maintenance
             assert len(shared) == 1
-            share_message = shared[0]
-            encrypted = share_message["ciphertext"][
-                peer.account.identity_keys["curve25519"]
-            ]
-            message = vodozemac.AnyOlmMessage.from_parts(
-                encrypted["type"], decode_base64(encrypted["body"])
-            )
-            _, clear = peer.account.create_inbound_session(
-                share_message["sender_key"], message
-            )
-            share = json.loads(clear)
-            assert share["type"] == "m.room_key"
-            inbound = vodozemac.InboundGroupSession(
-                vodozemac.SessionKey(share["content"]["session_key"])
-            )
+            inbound = inbound_room_key(peer.account, shared[0])
             assert len(sent) == (2 if query_case == "shared-with-retained" else 1)
             for event in sent:
                 assert event["algorithm"] == "m.megolm.v1.aes-sha2"
@@ -222,6 +223,110 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
                 await asyncio.gather(maintenance, return_exceptions=True)
             await session.close()
             await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
+async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
+    tmp_path, operation
+):
+    recipient = "@peer:example.org"
+    devices = {
+        device: Olm(recipient, device, SqliteMemoryStore(recipient, device))
+        for device in ("OLD", "NEW")
+    }
+    keys = {device: peer.share_keys() for device, peer in devices.items()}
+    queries = 0
+    sent = []
+    shares = []
+
+    async def query(request):
+        nonlocal queries
+        assert set((await request.json())["device_keys"]) == {recipient}
+        queries += 1
+        if queries == 2:
+            return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+        device = "OLD" if queries == 1 else "NEW"
+        return web.json_response(
+            {"device_keys": {recipient: {device: keys[device]["device_keys"]}}}
+        )
+
+    async def claim(request):
+        device = "OLD" if queries == 1 else "NEW"
+        assert (await request.json())["one_time_keys"] == {
+            recipient: {device: "signed_curve25519"}
+        }
+        key_id, key = next(iter(keys[device]["one_time_keys"].items()))
+        return web.json_response(
+            {"one_time_keys": {recipient: {device: {key_id: key}}}}
+        )
+
+    async def http(request):
+        if request.path.endswith("/joined_members"):
+            return web.json_response({"joined": {recipient: {}}})
+        if "/sendToDevice/m.room.encrypted/" in request.path:
+            shares.append((await request.json())["messages"][recipient])
+            return web.json_response({})
+        if "/send/m.room.encrypted/" in request.path:
+            sent.append(await request.json())
+            return web.json_response({"event_id": "$sent"})
+        raise AssertionError(request.path)
+
+    async with homeserver(None, query=query, claim=claim, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        nio_client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
+
+        async def emit(body):
+            content = {"msgtype": "m.text", "body": body}
+            await emit_room_event(nio_client, operation, sent, content, body)
+
+        try:
+            await emit("before")
+            assert not nio_client.olm.should_share_group_session(ROOM)
+            await session._accept_response(
+                json.dumps(
+                    {"next_batch": "devices", "device_lists": {"changed": [recipient]}}
+                ).encode()
+            )
+            await settle(session)
+            await session._make_durable()
+            assert nio_client.should_query_keys
+            assert not nio_client.olm.should_share_group_session(ROOM)
+
+            async with asyncio.TaskGroup() as tasks:
+                async with session._crypto_lock:
+                    # Preparation queues for the cached roster first, then
+                    # maintenance takes the lock before the key query can.
+                    tasks.create_task(emit("after"))
+                    await asyncio.sleep(0)
+                    tasks.create_task(expect_denied(session._outbound.maintain()))
+                    await asyncio.sleep(0)
+
+            before, after = sent
+            assert before["session_id"] != after["session_id"]
+            assert queries == 3
+            assert [set(share) for share in shares] == [{"OLD"}, {"NEW"}]
+            old = inbound_room_key(devices["OLD"].account, shares[0]["OLD"])
+            new = inbound_room_key(devices["NEW"].account, shares[1]["NEW"])
+            original = vodozemac.MegolmMessage.from_base64(before["ciphertext"])
+            assert json.loads(old.decrypt(original).plaintext)["content"] == {
+                "msgtype": "m.text",
+                "body": "before",
+            }
+            ciphertext = vodozemac.MegolmMessage.from_base64(after["ciphertext"])
+            with pytest.raises(vodozemac.MegolmDecryptionException):
+                old.decrypt(ciphertext)
+            assert json.loads(new.decrypt(ciphertext).plaintext)["content"] == {
+                "msgtype": "m.text",
+                "body": "after",
+            }
+        finally:
+            await session.close()
+            await nio_client.close()
+            for peer in devices.values():
+                peer.store.database.close()
 
 
 @pytest.mark.asyncio
