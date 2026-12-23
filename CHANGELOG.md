@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Durable sync can send and import Matrix encrypted room history at invitation time. `AsyncClient.room_invite()` accepts `reason` and `share_history`; a failed history share does not stop the invite. Use `RecordKind.ROOM_HISTORY` and `DurableSync.wait_for_room_history()` to refresh history after import. Messages decrypted with imported bundle keys are not verified and expose `key_shared_by`.
+- Upgrade SQLite crypto stores in place to version 11. Store and export Megolm history marks, and merge keys by provenance without losing the earliest connected ratchet.
+
 ## 1.4.13
 
 - Reconcile unobserved local joins and leaves omitted by Sliding Sync and local leaves omitted by filtered Classic Sync. Clear stale `sliding_room` checkpoints and unblock `wait_for_membership_idle()` (#128).

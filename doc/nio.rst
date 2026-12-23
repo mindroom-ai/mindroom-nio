@@ -201,6 +201,37 @@ Encryption
 ----------
 .. automodule:: nio.crypto
 
+Encrypted room history for invitees
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+With durable sync, ``AsyncClient.room_invite(room_id, user_id, *, reason=None,
+share_history=True)`` tries to share past encrypted messages before sending the
+invite. The room must be joined, encrypted, and known to have ``shared`` or
+``world_readable`` history visibility. The inviter and recipient devices must
+be cross-signed. Only keys marked shareable by their original senders can be
+included; existing keys without a mark are not shared. In such rooms, messages
+you send may be readable by users invited later. Pass ``share_history=False``
+to skip the history bundle for this invitation. This does not change live room
+key distribution. If sharing fails or reaches its 60-second limit, nio still
+sends the invite. Ordinary (non-durable) clients can store received shareable
+marks and use the common key merge rule, but do not mark their own keys or send
+or import history bundles.
+
+The receiving durable client imports a bundle only from the inviter for a
+recent invite it accepted. Imported keys let it read old messages; they do not
+verify those messages. ``Event.key_shared_by`` and
+``CryptoEvidence.key_shared_by`` identify the inviter when such a key was used.
+A successful import queues a ``RecordKind.ROOM_HISTORY`` record with the room
+ID and ``source={"sender": inviter}``. Use that record to refresh cached history,
+not as a new timeline message.
+
+Call ``await durable.wait_for_room_history(room_id)`` before reading history
+if you want to wait for a due bundle and its record's acknowledgement. It
+returns immediately if nothing is due or pending, and a transient import error
+lets the caller continue while the runner retries. Keep the durable runner and
+batch consumer active while waiting; do not wait from a callback that is
+holding an unacknowledged batch.
+
 .. autoclass:: nio.crypto.DeviceStore
     :members:
 
