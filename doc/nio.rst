@@ -217,6 +217,10 @@ sends the invite. Ordinary (non-durable) clients can store received shareable
 marks and use the common key merge rule, but do not mark their own keys or send
 or import history bundles.
 
+If you use a custom Classic ``sync_filter``, it must keep
+``m.room.history_visibility`` events: nio relies on them to decide whether it
+can share encrypted history.
+
 The receiving durable client imports a bundle only from the inviter for a
 recent invite it accepted. Imported keys let it read old messages; they do not
 verify those messages. ``Event.key_shared_by`` and

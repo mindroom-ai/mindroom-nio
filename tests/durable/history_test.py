@@ -113,7 +113,7 @@ async def test_pending_history_batch_survives_reopen(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_join", [False, True])
+@pytest.mark.parametrize("after_join", [None, ROOM, "#room:example.org"])
 async def test_import_history_from_inviter_and_replace_with_later_direct_key(
     tmp_path, after_join
 ):
@@ -241,7 +241,7 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
                 json.dumps({"next_batch": "i", "rooms": invitation}).encode()
             )
             await settle(alice)
-            assert isinstance(await alice.client.join(ROOM), nio.JoinResponse)
+            assert isinstance(await alice.client.join(after_join), nio.JoinResponse)
             await consume_bundle(alice, "joined-bundle")
         else:
             await consume_bundle(alice, "bundle", invitation)

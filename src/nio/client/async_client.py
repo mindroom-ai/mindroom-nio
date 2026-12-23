@@ -3322,11 +3322,18 @@ class AsyncClient(Client):
             room_id: The room id or alias of the room to join.
         """
         durable = self._durable_session
-        invited = self.invited_rooms.get(room_id)
-        inviter = invited.inviter if invited else None
+        inviters = (
+            {room: invite.inviter for room, invite in self.invited_rooms.items()}
+            if durable
+            else {}
+        )
         method, path = Api.join(self.access_token, room_id)
         response = await self._send(JoinResponse, method, path)
-        if durable and inviter and isinstance(response, JoinResponse):
+        if (
+            durable
+            and isinstance(response, JoinResponse)
+            and (inviter := inviters.get(response.room_id))
+        ):
             await durable._history.accept_direct(response.room_id, inviter)
         return response
 
@@ -3408,7 +3415,12 @@ class AsyncClient(Client):
                 self.access_token, room_id, user_id, reason=reason
             )
             response = await self._send(RoomInviteResponse, method, path, data)
-            success = isinstance(response, RoomInviteResponse)
+            transport = response.transport_response
+            success = (
+                isinstance(response, RoomInviteResponse)
+                and isinstance(transport, ClientResponse)
+                and transport.status in range(200, 300)
+            )
             return response
         finally:
             if attempted and not success and self.olm:

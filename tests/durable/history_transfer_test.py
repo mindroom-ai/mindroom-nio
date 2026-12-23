@@ -186,6 +186,12 @@ class HistoryServer:
                 request.transport.close()
             if self.failure == "invite":
                 return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+            if self.failure == "invite empty error":
+                return web.Response(status=403)
+            if self.failure == "invite html error":
+                return web.Response(
+                    status=502, text="<h1>Error</h1>", content_type="text/html"
+                )
             return web.json_response({})
         if "/join/" in request.path:
             self.events.append("join")
@@ -348,6 +354,8 @@ async def test_invite_sends_history_between_durable_clients(rig, count):
         "unsigned recipient",
         "upload",
         "invite",
+        "invite empty error",
+        "invite html error",
     ],
 )
 async def test_invite_falls_back_and_only_refusal_rotates(rig, condition):
@@ -371,6 +379,9 @@ async def test_invite_falls_back_and_only_refusal_rotates(rig, condition):
     assert server.events[-1] == "invite"
     if condition == "invite":
         assert isinstance(result, RoomInviteError)
+    elif condition.startswith("invite "):
+        assert isinstance(result, RoomInviteResponse)
+    if condition.startswith("invite"):
         assert (
             server.inbox[BOB] and ROOM not in alice.client.olm.outbound_group_sessions
         )
