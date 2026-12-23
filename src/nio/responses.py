@@ -1739,6 +1739,7 @@ class KeysQueryResponse(Response):
         init=False,
         default_factory=dict,
     )
+    dropped_device_ids: dict[str, set[str]] = field(init=False, default_factory=dict)
 
     @classmethod
     @verify(Schemas.keys_query, KeysQueryError, pass_arguments=False)
@@ -1748,6 +1749,7 @@ class KeysQueryResponse(Response):
         # device_keys is optional; servers may omit it when every queried server failed.
         device_keys: dict[str, dict] = {}
         failures = parsed_dict.get("failures", {})
+        response = cls(device_keys, failures, user_set)
         for user, devices in parsed_dict.get("device_keys", {}).items():
             if not isinstance(devices, dict) or (
                 user_set is not None
@@ -1759,11 +1761,12 @@ class KeysQueryResponse(Response):
                 try:
                     validate_json(device, Schemas.device_key)
                 except ValidationError:
+                    response.dropped_device_ids.setdefault(user, set()).add(device_id)
                     logger.warning("Ignoring malformed device in keys query response")
                 else:
                     valid[device_id] = device
 
-        return cls(device_keys, failures, user_set)
+        return response
 
 
 @dataclass

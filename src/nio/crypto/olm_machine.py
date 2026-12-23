@@ -884,11 +884,12 @@ class Olm:
 
                 changed[user_id][device_id] = user_devices[device_id]
 
-            current_devices = set(device_dict.keys())
             stored_devices = {
                 device.id for device in self.device_store.active_user_devices(user_id)
             }
-            deleted_devices = stored_devices - current_devices
+            deleted_devices = stored_devices.difference(
+                device_dict, response.dropped_device_ids.get(user_id, ())
+            )
 
             for device_id in deleted_devices:
                 device = self.device_store[user_id][device_id]

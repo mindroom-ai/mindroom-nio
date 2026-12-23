@@ -144,6 +144,40 @@ def test_query_response_preserves_newer_invalidation_after_restart(tmp_path):
         store.close()
 
 
+def test_query_does_not_delete_a_known_device_with_an_unusable_entry(tmp_path):
+    devices = {
+        dev: Olm(USER, dev, SqliteMemoryStore(USER, dev)).share_keys()["device_keys"]
+        for dev in ("PRESENT", "ABSENT")
+    }
+    store, olm, maintenance = open_crypto(tmp_path)
+    try:
+        with store.transaction():
+            request = maintenance.enqueue_query({USER})
+            maintenance.apply(request, {"device_keys": {USER: devices}})
+            assert set(olm.device_store[USER]) == set(devices)
+            request = maintenance.enqueue_query({USER})
+            response, _ = maintenance.apply(
+                request, {"device_keys": {USER: {"PRESENT": {}}}}
+            )
+            assert isinstance(response, KeysQueryResponse)
+            assert response.device_keys == {USER: {}}
+    finally:
+        store.close()
+
+    store, olm, maintenance = open_crypto(tmp_path)
+    try:
+        assert olm.device_store[USER]["ABSENT"].deleted
+        assert not olm.device_store[USER]["PRESENT"].deleted
+        with store.transaction():
+            request = maintenance.enqueue_query({USER})
+            maintenance.apply(
+                request, {"device_keys": {USER: {"PRESENT": devices["PRESENT"]}}}
+            )
+        assert not olm.device_store[USER]["PRESENT"].deleted
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("body", [{}, {"errcode": "M_FORBIDDEN", "error": "denied"}])
 def test_failed_upload_response_retains_pending_request(tmp_path, body):
     store, olm, maintenance = open_crypto(tmp_path)
