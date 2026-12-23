@@ -219,7 +219,6 @@ class MatrixStore:
         # Update the store if it's an old version here.
         if store_version == 1:
             self.upgrade_to_v2()
-            store_version = 2
         if store_version < 11:
             with self.database.atomic("IMMEDIATE"):
                 columns = {
@@ -233,9 +232,8 @@ class MatrixStore:
                         self.database.execute_sql(
                             f"ALTER TABLE megolminboundsessions ADD COLUMN {name} {sql_type}"
                         )
-                self._update_version(11)
-            store_version = 11
-        if store_version < self.store_version:
+                self._update_version(max(11, self.store_version))
+        elif store_version < self.store_version:
             self._update_version(self.store_version)
 
         with self.database.bind_ctx(self.models):

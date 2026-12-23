@@ -73,7 +73,8 @@ def load_keys(body: bytes, bundle: dict, room: str) -> list[InboundGroupSession]
             key.get(field) for field in ("session_key", "sender_key", "session_id")
         )
         if not all(
-            isinstance(value, str) and value.isascii() and value for value in (session_key, signing, sender_key, session_id)
+            isinstance(value, str) and value.isascii() and value
+            for value in (session_key, signing, sender_key, session_id)
         ):
             continue
         try:
@@ -191,7 +192,9 @@ class History:
             phase=phase, on_body_error=self.session._poison
         )
 
-    async def accept_direct(self, invite: MatrixInvitedRoom, previous: dict | None) -> None:
+    async def accept_direct(
+        self, invite: MatrixInvitedRoom, previous: dict | None
+    ) -> None:
         room = invite.room_id
         async with self.transaction():
             membership = self.session._metadata.get(room, {}).get("membership")
@@ -202,7 +205,10 @@ class History:
                 or self.invites.get(room) is not previous
                 or not (
                     membership == "join"
-                    or (membership == "invite" and self.session.client.invited_rooms.get(room) is invite)
+                    or (
+                        membership == "invite"
+                        and self.session.client.invited_rooms.get(room) is invite
+                    )
                 )
             ):
                 return
@@ -363,7 +369,9 @@ class History:
                     current["saved"] = True
                     self.write("history_bundle", key, current)
             await asyncio.sleep(0)
-        records = (SyncRecord(RecordKind.ROOM_HISTORY, room, {"sender": bundle["sender"]}),)
+        records = (
+            SyncRecord(RecordKind.ROOM_HISTORY, room, {"sender": bundle["sender"]}),
+        )
         encoded = encode_records(records) if saved else None
         if encoded is not None:
             size = len(encoded.encode())

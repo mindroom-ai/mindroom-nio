@@ -172,7 +172,9 @@ async def test_expanded_window_keeps_older_membership_context_historical(
                 if record.kind is RecordKind.TIMELINE
             }
             assert timeline["$warm"].provenance is (
-                TimelineEventProvenance.RECOVERED if initial else TimelineEventProvenance.LIVE
+                TimelineEventProvenance.RECOVERED
+                if initial
+                else TimelineEventProvenance.LIVE
             )
             assert timeline["$warm"].membership_epoch == 0
             assert timeline["$ancient"].provenance is TimelineEventProvenance.HISTORY

@@ -93,12 +93,7 @@ from .sas import Sas
 _EXPORT_SHARED_BY = "io.github.matrix-nio.shared_by"
 
 DecryptedOlmT = (
-    RoomKeyBundleEvent
-    | RoomKeyEvent
-    | BadEvent
-    | UnknownBadEvent
-    | UnknownToDeviceEvent
-    | None
+    RoomKeyBundleEvent | RoomKeyEvent | BadEventType | UnknownToDeviceEvent | None
 )
 
 
@@ -1543,7 +1538,7 @@ class Olm:
 
     def _decrypt_megolm_no_error(
         self, event: MegolmEvent, room_id: str | None = None
-    ) -> Event | BadEvent | UnknownBadEvent | None:
+    ) -> Event | BadEventType | None:
         try:
             return self.decrypt_megolm_event(event, room_id)
         except EncryptionError:
@@ -1551,7 +1546,7 @@ class Olm:
 
     def decrypt_megolm_event(
         self, event: MegolmEvent, room_id: str | None = None
-    ) -> Event | BadEvent | UnknownBadEvent:
+    ) -> Event | BadEventType:
         room_id = room_id or event.room_id
 
         if not room_id:
@@ -1675,14 +1670,7 @@ class Olm:
         self,
         event: EncryptedToDeviceEvent | MegolmEvent,
         room_id: str | None = None,
-    ) -> (
-        Event
-        | RoomKeyBundleEvent
-        | RoomKeyEvent
-        | UnknownToDeviceEvent
-        | BadEventType
-        | None
-    ):
+    ) -> Event | DecryptedOlmT:
         logger.debug(f"Decrypting event of type {type(event).__name__}")
         if isinstance(event, OlmEvent):
             own_key = self.account.identity_keys["curve25519"]
@@ -1817,11 +1805,7 @@ class Olm:
     def should_share_group_session(
         self, room_id: str, shared_history: bool = False
     ) -> bool:
-        """Should the client share a group session.
-
-        Returns True if no session was shared or the session expired, False
-        otherwise.
-        """
+        """Whether the current session is missing, unshared, expired, or has a different shareable-history mark."""
         try:
             session = self.outbound_group_sessions[room_id]
         except KeyError:
@@ -1865,6 +1849,31 @@ class Olm:
 
         return payload_dict
 
+    def _room_key_content(
+        self, room_id: str, group_session: OutboundGroupSession
+    ) -> dict[str, Any]:
+        return {
+            "algorithm": self._megolm_algorithm,
+            "room_id": room_id,
+            "session_id": group_session.id,
+            "session_key": group_session.session_key,
+            SHARED_HISTORY: group_session.shared_history,
+        }
+
+    def _encrypt_room_keys(
+        self,
+        user_map: list[tuple[str, OlmDevice, Session]],
+        key_content: dict[str, Any],
+    ) -> tuple[set[tuple[str, str]], dict[str, Any]]:
+        messages: dict[str, dict[str, Any]] = {}
+        sharing_with = set()
+        for user_id, device, session in user_map:
+            messages.setdefault(user_id, {})[device.id] = self._olm_encrypt(
+                session, device, "m.room_key", key_content
+            )
+            sharing_with.add((user_id, device.id))
+        return sharing_with, {"messages": messages}
+
     def share_group_session_parallel(
         self,
         room_id: str,
@@ -1884,13 +1893,7 @@ class Olm:
             self.create_outbound_group_session(room_id, shared_history)
             group_session = self.outbound_group_sessions[room_id]
 
-        key_content = {
-            "algorithm": self._megolm_algorithm,
-            "room_id": room_id,
-            "session_id": group_session.id,
-            "session_key": group_session.session_key,
-            SHARED_HISTORY: group_session.shared_history,
-        }
+        key_content = self._room_key_content(room_id, group_session)
 
         already_shared_set = group_session.users_shared_with
         ignored_set = group_session.users_ignored
@@ -1942,19 +1945,7 @@ class Olm:
             self.store.ignore_devices(mark_as_ignored)
 
         for user_map_chunk in chunks(user_map, self._maxToDeviceMessagesPerRequest):
-            to_device_dict: dict[str, Any] = {"messages": {}}
-            sharing_with = set()
-
-            for user_id, device, session in user_map_chunk:
-                olm_dict = self._olm_encrypt(session, device, "m.room_key", key_content)
-                sharing_with.add((user_id, device.id))
-
-                if user_id not in to_device_dict["messages"]:
-                    to_device_dict["messages"][user_id] = {}
-
-                to_device_dict["messages"][user_id][device.id] = olm_dict
-
-            yield (sharing_with, to_device_dict)
+            yield self._encrypt_room_keys(user_map_chunk, key_content)
 
     def share_group_session(
         self,
@@ -1972,15 +1963,7 @@ class Olm:
         if group_session.shared:
             raise LocalProtocolError("Group session already shared")
 
-        key_content = {
-            "algorithm": self._megolm_algorithm,
-            "room_id": room_id,
-            "session_id": group_session.id,
-            "session_key": group_session.session_key,
-            SHARED_HISTORY: group_session.shared_history,
-        }
-
-        to_device_dict: dict[str, Any] = {"messages": {}}
+        key_content = self._room_key_content(room_id, group_session)
 
         already_shared_set = group_session.users_shared_with
         ignored_set = group_session.users_ignored
@@ -2035,21 +2018,10 @@ class Olm:
             if len(user_map) >= self._maxToDeviceMessagesPerRequest:
                 break
 
-        sharing_with = set()
-
         if mark_as_ignored:
             self.store.ignore_devices(mark_as_ignored)
 
-        for user_id, device, session in user_map:
-            olm_dict = self._olm_encrypt(session, device, "m.room_key", key_content)
-            sharing_with.add((user_id, device.id))
-
-            if user_id not in to_device_dict["messages"]:
-                to_device_dict["messages"][user_id] = {}
-
-            to_device_dict["messages"][user_id][device.id] = olm_dict
-
-        return sharing_with, to_device_dict
+        return self._encrypt_room_keys(user_map, key_content)
 
     def load(self) -> None:
         self.session_store = self.store.load_sessions()
