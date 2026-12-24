@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## 1.4.14
 
-- Share room keys with devices that a key query finds while an encrypted send is being prepared, instead of skipping them until the next key rotation. If claiming a key for such a device fails, the send fails and can be retried (#133).
+- In durable mode, share room keys with devices that a key query finds while an encrypted send is being prepared, instead of skipping them until the next key rotation. If claiming a key for such a device fails, the send fails and can be retried (#133).
 - Let durable room sends and encryption proceed when background key maintenance has already refreshed device keys (#132).
 - Keep Classic and Sliding durable sync moving past malformed events and key answers. Apply valid membership despite malformed optional fields, and require encryption even when room encryption state is malformed or redacted (#131).
 
