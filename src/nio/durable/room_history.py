@@ -162,7 +162,6 @@ class History:
     ) -> None:
         """Keep the newest authenticated notice for this room and sender."""
         key = encode_json([room, sender])
-        old = self.bundles.get(key)
         self.retry.pop(key, None)
         bundle = {
             "received_at": time(),
@@ -170,7 +169,6 @@ class History:
             "sender_key": sender_key,
             "device": device,
             "file": file,
-            "saved": bool(old and old.get("saved")),
         }
         self.write("history_bundle", key, bundle)
         self.bundles[key] = bundle
@@ -326,20 +324,12 @@ class History:
                 )
             session._changed.set()
             return
-        saved = bundle.get("saved", False)
         for chunk in chunks(keys, CHUNK):
             async with self.transaction("history_keys"):
                 if self.invites.get(room) is not invite or not self.due(room):
-                    break
+                    return
                 for inbound in chunk:
-                    saved |= (
-                        session._crypto.olm.merge_inbound_group_session(inbound)
-                        is not None
-                    )
-                current = self.bundles.get(key)
-                if saved and current is not None and not current.get("saved"):
-                    current["saved"] = True
-                    self.write("history_bundle", key, current)
+                    session._crypto.olm.merge_inbound_group_session(inbound)
             await asyncio.sleep(0)
         async with self.transaction():
             if (
@@ -349,7 +339,7 @@ class History:
             ):
                 self.write("history_bundle", key, None)
                 del self.bundles[key]
-            if saved:
+            if keys:
                 record = SyncRecord(
                     RecordKind.ROOM_HISTORY, room, {"sender": bundle["sender"]}
                 )

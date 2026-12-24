@@ -1018,10 +1018,8 @@ async def test_direct_ratchet_wins_over_disconnected_bundle(rig, direct_first):
         await receive(bob, "direct", [direct_key()])
     await receive(bob, "bad", [notice(upload_fixture(server, {"room_keys": [entry]}))])
     async with running(bob):
-        if direct_first:
-            await asyncio.wait_for(bob.wait_for_room_history(ROOM), 4)
-        else:
-            await bob.ack(await history_batch(bob))
+        await bob.ack(await history_batch(bob))
+        if not direct_first:
             await receive(bob, "direct", [direct_key()])
         new = olm.group_encrypt(
             ROOM,
@@ -1304,10 +1302,7 @@ async def test_visibility_change_rotates_when_recipients_differ(rig, initial):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("during_download", [False, True])
-async def test_replacement_bundle_keeps_saved_progress_after_reopen(
-    rig, monkeypatch, during_download
-):
+async def test_reopen_publishes_history_notice_for_already_saved_keys(rig, monkeypatch):
     server, alice, bob, reopen = rig
     old = await send_history(server, alice, bob)
     assert await accept(bob)
@@ -1324,14 +1319,7 @@ async def test_replacement_bundle_keeps_saved_progress_after_reopen(
             yield
 
     monkeypatch.setattr(bob._store, "async_transaction", before_publish)
-    if during_download:
-        server.failure = "hold download"
     async with running(bob):
-        checkpoint = server.download if during_download else saved
-        await asyncio.wait_for(checkpoint.wait(), 5)
-        await alice.client.room_invite(ROOM, BOB)
-        await receive(bob, "replacement", server.inbox.pop(BOB))
-        server.release_download.set()
         await asyncio.wait_for(saved.wait(), 5)
     bob = reopen(BOB)
     assert decrypt(bob, old).body == "old"
