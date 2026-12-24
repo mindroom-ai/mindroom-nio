@@ -423,6 +423,27 @@ class OutboundCrypto:
                         missing[user] = needed
                 return missing
 
+            olm = self.crypto.olm
+            group = None
+
+            def check_recipients() -> None:
+                if (
+                    self.client.rooms.get(room_id) is not room
+                    or not room.encrypted
+                    or (
+                        not room.members_synced
+                        and self.member_cache.get(room_id) is not users
+                    )
+                    or (room.members_synced and users != list(room.users))
+                    or (
+                        group is not None
+                        and olm.outbound_group_sessions.get(room_id) is not group
+                    )
+                ):
+                    raise RoomRecipientsChangedError(
+                        "room membership changed while sharing"
+                    )
+
             while True:
                 if missing := newly_missing():
                     http_binding.check(self.client)
@@ -436,33 +457,12 @@ class OutboundCrypto:
                     if newly_missing():
                         # Replay or maintenance may have found a device. Claim in
                         # its own lock turn so maintenance can run before sharing.
+                        check_recipients()
                         continue
-                    olm = self.crypto.olm
                     shared_with: set[tuple[str, str]] = set()
                     chunks = olm.share_group_session_parallel(
                         room_id, users, ignore_unverified_devices
                     )
-                    group = None
-
-                    def check_recipients() -> None:
-                        if (
-                            self.client.rooms.get(room_id) is not room
-                            or not room.encrypted
-                            or (
-                                not room.members_synced
-                                and self.member_cache.get(room_id) is not users
-                            )
-                            or (room.members_synced and users != list(room.users))
-                            or (
-                                group is not None
-                                and olm.outbound_group_sessions.get(room_id)
-                                is not group
-                            )
-                        ):
-                            raise RoomRecipientsChangedError(
-                                "room membership changed while sharing"
-                            )
-
                     while True:
                         trust_error = None
                         http_binding.check(self.client)

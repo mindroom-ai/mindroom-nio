@@ -12,8 +12,14 @@ from nio.crypto import Olm
 from nio.rooms import MatrixRoom
 from nio.store import SqliteMemoryStore
 
-from .client_test import ROOM, USER, client, open_session
-from .recipient_send_test import emit_room_event, expect_denied, inbound_room_key
+from .client_test import ROOM, USER, client, open_session, response
+from .recipient_send_test import (
+    ENCRYPTION,
+    emit_room_event,
+    expect_denied,
+    inbound_room_key,
+)
+from .recovery_test import member
 from .runner_test import homeserver
 from .sliding_test import settle
 
@@ -179,6 +185,42 @@ async def test_send_during_inflight_maintenance_query(tmp_path):
 
         await peer.assert_delivery("FIRST")
         assert peer.queries == 1
+
+
+@pytest.mark.asyncio
+async def test_peer_leaves_during_retained_query_replay(tmp_path):
+    async with recipient(tmp_path, members_synced=True) as peer:
+        initial = json.loads(response(messages=0))
+        initial["rooms"]["join"][ROOM]["state"]["events"].extend(
+            [member("$peer-join", "join", PEER), ENCRYPTION]
+        )
+        await peer.session._accept_response(
+            json.dumps(initial).encode(), full_state=True
+        )
+        await settle(peer.session)
+        assert peer.client.rooms[ROOM].members_synced
+        assert PEER in peer.client.rooms[ROOM].users
+        peer.query_failures = {1}
+        await expect_denied(peer.client.keys_query({PEER}))
+
+        async def leave():
+            sync = json.loads(response(token="peer-left", messages=0))
+            sync["rooms"]["join"][ROOM]["state"]["events"] = [
+                member("$peer-leave", "leave", PEER)
+            ]
+            await peer.session._accept_response(json.dumps(sync).encode())
+            await settle(peer.session)
+            assert set(peer.client.rooms[ROOM].users) == {USER}
+
+        peer.before_query = leave
+        peer.claim_failures = {1}
+        await peer.emit()
+
+        assert peer.queries == 2
+        assert not peer.claims and not peer.shares
+        [event] = peer.sent
+        assert event["algorithm"] == "m.megolm.v1.aes-sha2"
+        assert event["ciphertext"]
 
 
 @pytest.mark.asyncio
