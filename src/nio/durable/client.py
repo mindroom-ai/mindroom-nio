@@ -820,10 +820,6 @@ class DurableSync:
                         raise LocalProtocolError(
                             "another local membership command is pending"
                         )
-                    if current_membership == "join" and (
-                        invited := self.client.invited_rooms.get(room_id)
-                    ):
-                        intent["inviter"] = invited.inviter
                     self._store.save_local_intent(intent, create=True)
                 while self._store.has_input():
                     self._changed.clear()
@@ -850,7 +846,10 @@ class DurableSync:
                     self._store.delete_local_intent()
                     return False
                 # Only a nonjoined observation at this exact boundary proves
-                # a join. Save it before HTTP; a retry must not refresh it.
+                # a join. Save it and the inviter before HTTP so retries use
+                # the same view of the room.
+                invited = self.client.invited_rooms.get(room_id)
+                intent["inviter"] = invited.inviter if invited else None
                 metadata = self._metadata.get(room_id, {})
                 intent["join_baseline_cursor"] = (
                     self.cursor

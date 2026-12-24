@@ -1675,6 +1675,47 @@ async def test_live_departure_and_rejoin_retires_accepted_history(rig):
 
 
 @pytest.mark.asyncio
+async def test_local_join_uses_invite_from_captured_sync_tail(rig, monkeypatch):
+    server, alice, bob, _ = rig
+    await joined_state(alice, "shared", [ENCRYPTION])
+    old = new_history(alice, 1)
+    await alice.client.room_invite(ROOM, BOB)
+    await receive(bob, "before-invite")
+    payload = json.loads(response(token="with-invite", messages=0))
+    rooms = payload["rooms"]
+    unrelated = rooms["join"].pop(ROOM)
+    unrelated["timeline"].update(limited=True, prev_batch="gap")
+    rooms["join"]["!other:example.org"] = unrelated
+    rooms["invite"] = {
+        ROOM: {"invite_state": {"events": [member("$invite", "invite", BOB)]}}
+    }
+    payload["to_device"] = {"events": server.inbox.pop(BOB)}
+    await bob._capture_response(json.dumps(payload).encode())
+    assert ROOM not in bob.client.invited_rooms and not bob._input_prepared()
+
+    waiting_for_input = asyncio.Event()
+    wait = bob._changed.wait
+
+    async def wait_for_input():
+        waiting_for_input.set()
+        await wait()
+
+    monkeypatch.setattr(bob._changed, "wait", wait_for_input)
+    join = asyncio.create_task(accept(bob))
+    try:
+        await asyncio.wait_for(waiting_for_input.wait(), 5)
+        async with running(bob):
+            await drain_sync(bob)
+            assert await asyncio.wait_for(join, 5)
+            assert bob._history.invites[ROOM]["sender"] == USER
+            await bob.ack(await history_batch(bob))
+            assert decrypt(bob, old).body == "old"
+    finally:
+        join.cancel()
+        await asyncio.gather(join, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_direct_join_does_not_adopt_another_inviter_while_waiting(rig):
     server, _, bob, _ = rig
     await receive(bob, "first-invite", invite=True)
