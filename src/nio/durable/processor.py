@@ -128,12 +128,7 @@ class Processor:
                         change = session._change_membership(room_id, "leave")
                 if change is not None and change.previous == "join":
                     # A first joined response can include a pre-invite leave.
-                    if (
-                        room_id in accepted_joins
-                        and item.event is not None
-                        and self.provenance is TimelineEventProvenance.LIVE
-                        and item.provenance in (None, TimelineEventProvenance.LIVE)
-                    ):
+                    if room_id in accepted_joins and item.event is not None:
                         session._history.leave(room_id)
                     session._metadata[room_id]["baseline"] = False
                     if room_id not in self.history_rooms:

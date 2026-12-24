@@ -768,6 +768,8 @@ async def test_recovery_continues_after_departure_to_find_rejoin_on_later_page(
         nio_client.homeserver = url
         session = open_session(tmp_path, nio_client)
         await baseline(session)
+        async with session._store.async_transaction(phase="history"):
+            session._history.accept(ROOM, "@bob:example.org")
         await session._capture_response(limited())
         session._quiescing = True
         runner = asyncio.create_task(session.run())
@@ -780,6 +782,7 @@ async def test_recovery_continues_after_departure_to_find_rejoin_on_later_page(
             ]
             assert "$after-rejoin" in [r.source.get("event_id") for r in records]
             assert session._metadata[ROOM]["membership_epoch"] == 1
+            assert ROOM not in session._history.invites
         finally:
             await session.close()
             await nio_client.close()
