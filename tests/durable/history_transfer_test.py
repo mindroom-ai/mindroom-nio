@@ -30,6 +30,7 @@ from nio.exceptions import EncryptionError, OlmUnverifiedDeviceError
 
 from .client_test import ROOM, USER, held_commit, open_session, response
 from .history_test import visibility
+from .missed_room_key_test import PEER, recipient
 from .recipient_send_test import ENCRYPTION
 from .recovery_test import member
 from .runner_test import drain_sync, homeserver
@@ -469,6 +470,28 @@ async def test_messages_while_invited_and_rotation_on_decline(rig, visibility_va
         ignore_unverified_devices=True,
     )
     assert encrypted["session_id"] != replacement["session_id"]
+
+
+@pytest.mark.asyncio
+async def test_pending_invitee_device_discovered_during_claim_gets_room_key(tmp_path):
+    async with recipient(tmp_path, members_synced=True) as peer:
+        room = peer.client.rooms[ROOM]
+        room.remove_member(PEER)
+        room.add_member(PEER, None, None, invited=True)
+
+        async def add_device():
+            if len(peer.claims) == 1:
+                peer.advertised.add("SECOND")
+                await peer.changed()
+                tasks.create_task(peer.session._outbound.maintain())
+                await asyncio.sleep(0)
+
+        peer.before_claim = add_device
+        async with asyncio.TaskGroup() as tasks:
+            await peer.emit()
+
+        await peer.assert_delivery("FIRST", "SECOND")
+        assert peer.claims == [{"FIRST"}, {"SECOND"}]
 
 
 @pytest.mark.asyncio

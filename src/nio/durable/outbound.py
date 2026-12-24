@@ -452,75 +452,100 @@ class OutboundCrypto:
                 & room.invited_users.keys() - self.crypto.olm.tracked_users
             ):
                 await self.keys_query(untracked)
-            if missing := self.crypto.olm.get_missing_sessions(sorted(users)):
-                http_binding.check(self.client)
-                await self.keys_claim(missing)
-            async with self.session._crypto_lock:
-                http_binding.check(self.client)
-                await self._finish_pending(http_binding)
-                olm = self.crypto.olm
-                shared_with: set[tuple[str, str]] = set()
-                chunks = olm.share_group_session_parallel(
-                    room_id,
-                    sorted(users),
-                    ignore_unverified_devices,
-                    shared_history=shared_history,
-                )
-                group = None
+            claimed: set[str] = set()
 
-                def check_recipients() -> None:
-                    if (
-                        current_recipients() != users
-                        or self.client._room_shares_history(room_id) != shared_history
-                        or (
-                            group is not None
-                            and olm.outbound_group_sessions.get(room_id) is not group
-                        )
-                    ):
-                        raise RoomRecipientsChangedError(
-                            "room membership changed while sharing"
-                        )
+            def newly_missing() -> dict[str, dict[str, str]]:
+                """Return devices with no session and no claim tried in this share."""
+                missing = {}
+                for user, ids in self.crypto.olm.get_missing_sessions(sorted(users)).items():
+                    store = self.crypto.olm.device_store[user]
+                    needed = {
+                        device: key
+                        for device in ids
+                        if (key := store[device].curve25519) not in claimed
+                    }
+                    if needed:
+                        missing[user] = needed
+                return missing
 
-                while True:
-                    trust_error = None
+            olm = self.crypto.olm
+            group = None
+
+            def check_recipients() -> None:
+                if (
+                    current_recipients() != users
+                    or self.client._room_shares_history(room_id) != shared_history
+                    or (
+                        group is not None
+                        and olm.outbound_group_sessions.get(room_id) is not group
+                    )
+                ):
+                    raise RoomRecipientsChangedError(
+                        "room membership changed while sharing"
+                    )
+
+            while True:
+                if missing := newly_missing():
                     http_binding.check(self.client)
-                    await self.session._make_durable()
-                    check_recipients()
-                    async with self.async_transaction():
-                        try:
-                            chunk = next(chunks, None)
-                        except OlmUnverifiedDeviceError as error:
-                            # nio checks recipients before encrypting any chunk.
-                            # Keep the newly created local group session; no
-                            # ratchet mutation or send needs rolling back.
-                            trust_error = error
-                        else:
-                            group = group or olm.outbound_group_sessions[room_id]
-                            if chunk is not None:
-                                recipients, content = chunk
-                                request = self.crypto.enqueue_to_device(
-                                    "m.room.encrypted", content
-                                )
-                                self._unsent_check = (request, check_recipients)
-                    if trust_error is not None:
-                        raise trust_error
-                    if chunk is None:
-                        break
+                    claimed.update(
+                        key for devices in missing.values() for key in devices.values()
+                    )
+                    await self.keys_claim(missing)
+                async with self.session._crypto_lock:
+                    http_binding.check(self.client)
+                    await self._finish_pending(http_binding)
+                    if newly_missing():
+                        # Replay or maintenance may have found a device. Claim in
+                        # its own lock turn so maintenance can run before sharing.
+                        check_recipients()
+                        continue
+                    shared_with: set[tuple[str, str]] = set()
+                    chunks = olm.share_group_session_parallel(
+                        room_id,
+                        sorted(users),
+                        ignore_unverified_devices,
+                        shared_history=shared_history,
+                    )
+                    while True:
+                        trust_error = None
+                        http_binding.check(self.client)
+                        await self.session._make_durable()
+                        check_recipients()
+                        async with self.async_transaction():
+                            try:
+                                chunk = next(chunks, None)
+                            except OlmUnverifiedDeviceError as error:
+                                # nio checks recipients before encrypting any chunk.
+                                # Keep the newly created local group session; no
+                                # ratchet mutation or send needs rolling back.
+                                trust_error = error
+                            else:
+                                group = group or olm.outbound_group_sessions[room_id]
+                                if chunk is not None:
+                                    recipients, content = chunk
+                                    request = self.crypto.enqueue_to_device(
+                                        "m.room.encrypted", content
+                                    )
+                                    self._unsent_check = (request, check_recipients)
+                        if trust_error is not None:
+                            raise trust_error
+                        if chunk is None:
+                            break
+                        assert group is not None
+                        await self._revalidate_unsent(request, reraise=True)
+                        await self._send(request, http_binding=http_binding)
+                        if olm.outbound_group_sessions.get(room_id) is not group:
+                            raise RoomRecipientsChangedError(
+                                "outbound group session changed while sharing"
+                            )
+                        group.users_shared_with.update(recipients)
+                        shared_with.update(recipients)
                     assert group is not None
-                    await self._revalidate_unsent(request, reraise=True)
-                    await self._send(request, http_binding=http_binding)
                     if olm.outbound_group_sessions.get(room_id) is not group:
                         raise RoomRecipientsChangedError(
                             "outbound group session changed while sharing"
                         )
-                    group.users_shared_with.update(recipients)
-                    shared_with.update(recipients)
-                assert group is not None
-                if olm.outbound_group_sessions.get(room_id) is not group:
-                    raise RoomRecipientsChangedError(
-                        "outbound group session changed while sharing"
-                    )
-                group.shared = True
-                return ShareGroupSessionResponse(room_id, shared_with)
+                    group.shared = True
+                    return ShareGroupSessionResponse(room_id, shared_with)
         finally:
             self.client.sharing_session.pop(room_id).set()
