@@ -16,7 +16,6 @@ from unpaddedbase64 import decode_base64, encode_base64
 from nio import (
     AsyncClient,
     Event,
-    JoinResponse,
     RoomInviteError,
     RoomInviteResponse,
     RoomSendResponse,
@@ -62,8 +61,6 @@ class HistoryServer:
         self.joined = {USER: {}}
         self.invite_started = asyncio.Event()
         self.release_invite = asyncio.Event()
-        self.join_started = asyncio.Event()
-        self.release_join = asyncio.Event()
 
     def register(self, session):
         client = session.client
@@ -205,14 +202,6 @@ class HistoryServer:
             return web.json_response({})
         if "/join/" in request.path:
             self.events.append("join")
-            self.join_started.set()
-            if self.failure == "hold join":
-                await self.release_join.wait()
-            if self.failure == "join":
-                return web.json_response(
-                    {"errcode": "M_FORBIDDEN", "error": "Denied", "room_id": ROOM},
-                    status=403,
-                )
             return web.json_response({"room_id": ROOM})
         if request.path.endswith("/joined_members"):
             return web.json_response({"joined": self.joined})
@@ -254,7 +243,6 @@ async def rig(tmp_path, request):
             server.release_upload.set()
             server.release_bundle.set()
             server.release_invite.set()
-            server.release_join.set()
             for session in reversed(sessions):
                 await session.close()
                 await session.client.close()
@@ -566,43 +554,16 @@ async def test_history_wait_distinguishes_transient_definite_and_ignored(rig, fa
 
 
 @pytest.mark.asyncio
-async def test_quiesce_owns_history_import_until_restart(rig, monkeypatch):
+async def test_quiesce_owns_history_import_until_restart(rig):
     server, alice, bob, reopen = rig
     old = await send_history(server, alice, bob)
+    assert await accept(bob)
+    await settle(bob)
     server.failure = "hold download"
-    cancelling, release = asyncio.Event(), asyncio.Event()
-    starts = 0
-    original = bob._history.run
-
-    async def observe_importer():
-        nonlocal starts
-        starts += 1
-        try:
-            await original()
-        except asyncio.CancelledError:
-            cancelling.set()
-            await release.wait()
-            raise
-
-    monkeypatch.setattr(bob._history, "run", observe_importer)
-    runner = asyncio.create_task(bob.run())
-    stopping = None
-    try:
-        async with asyncio.timeout(5):
-            await bob.client.join(ROOM)
-            await server.download.wait()
-            stopping = asyncio.create_task(bob.quiesce())
-            await cancelling.wait()
-            await bob.client.join(ROOM)
-            await asyncio.sleep(0)
-            assert starts == 1
-    finally:
-        release.set()
-        server.release_download.set()
-        if stopping is not None:
-            await stopping
-        await bob.close()
-        await asyncio.gather(runner, return_exceptions=True)
+    async with running(bob):
+        await asyncio.wait_for(server.download.wait(), 5)
+        await bob.quiesce()
+    server.release_download.set()
 
     bob = reopen(BOB)
     async with running(bob):
@@ -619,7 +580,8 @@ async def test_history_notice_waits_for_pending_queue_space(
     server, alice, bob, _ = rig
     backlog = outcome != "tiny-limit"
     old = await send_history(server, alice, bob)
-    await bob.client.join(ROOM)
+    assert await accept(bob)
+    await settle(bob)
     if backlog:
         await bob._accept_response(response(token="pending", messages=1))
         pending = await bob.next_batch()
@@ -824,7 +786,7 @@ def change_at(tree, path, value):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_join", [None, ROOM, "#room:example.org"])
+@pytest.mark.parametrize("after_join", [False, True])
 async def test_import_history_from_inviter_and_replace_with_later_direct_key(
     rig, after_join
 ):
@@ -839,7 +801,8 @@ async def test_import_history_from_inviter_and_replace_with_later_direct_key(
 
     if after_join:
         await receive(bob, "invite", invite=True)
-        assert isinstance(await bob.client.join(after_join), JoinResponse)
+        assert await accept(bob)
+        await settle(bob)
     records = await receive(bob, "notice", [bundle], invite=not after_join)
     record = next(record for record in records if record.codec == "room_key_bundle")
     assert restore_event(record).room_id == ROOM
@@ -1396,21 +1359,6 @@ async def test_visibility_change_rotates_when_recipients_differ(rig, initial):
 
 
 @pytest.mark.asyncio
-async def test_changed_accepted_invite_does_not_discard_inflight_bundle(rig):
-    server, alice, bob, _ = rig
-    old = await send_history(server, alice, bob)
-    server.failure = "hold download"
-    async with running(bob):
-        await bob.client.join(ROOM)
-        await asyncio.wait_for(server.download.wait(), 5)
-        await bob.client.join(ROOM)
-        server.release_download.set()
-        await bob.ack(await history_batch(bob))
-        assert decrypt(bob, old).body == "old"
-        assert server.events.count("download") == 2
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("during_download", [False, True])
 async def test_replacement_bundle_keeps_saved_progress_after_reopen(
     rig, monkeypatch, during_download
@@ -1557,157 +1505,6 @@ async def test_sliding_recipient_lookup_excludes_stale_local_invites(rig):
 
 
 @pytest.mark.asyncio
-async def test_join_requires_http_success_to_accept_history(rig):
-    server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    new_history(alice, 1)
-    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
-    await receive(bob, "notice", server.inbox.pop(BOB), invite=True)
-    server.failure = "join"
-    assert isinstance(await bob.client.join("#room:example.org"), JoinResponse)
-    assert ROOM not in bob._history.invites
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("leave_in_state", [True, False], ids=["state", "timeline"])
-async def test_direct_rejoin_imports_history_after_sync(rig, leave_in_state):
-    server, alice, bob, _ = rig
-    old = await send_history(server, alice, bob)
-    assert isinstance(await bob.client.join(ROOM), JoinResponse)
-
-    payload = json.loads(response(token="joined", messages=0))
-    room = payload["rooms"]["join"][ROOM]
-    leave = member("$old-leave", "leave", BOB)
-    room["state"]["events"] = [ENCRYPTION, leave] if leave_in_state else [ENCRYPTION]
-    timeline = [] if leave_in_state else [member("$old-join", "join", BOB), leave]
-    room["timeline"]["events"] = timeline + [
-        member("$invite", "invite", BOB),
-        member("$join", "join", BOB),
-    ]
-    await bob._accept_response(json.dumps(payload).encode())
-    await settle(bob)
-    assert bob._history.due(ROOM)
-
-    async with running(bob):
-        batch = await history_batch(bob)
-        await bob.ack(batch)
-        assert decrypt(bob, old).body == "old"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fresh_invite_only", [False, True])
-@pytest.mark.parametrize("order", ["reply-first", "sync-first", "late-reply"])
-async def test_membership_boundary_clears_history_acceptance(
-    rig, fresh_invite_only, order
-):
-    server, alice, bob, _ = rig
-    await send_history(server, alice, bob)
-
-    async def sync_join():
-        await joined_state(bob, "joined", [member("$join", "join", BOB)])
-
-    async def sync_departure_and_invite():
-        if not fresh_invite_only:
-            room = {"timeline": {"events": [member("$leave", "leave", BOB)]}}
-            await bob._accept_response(
-                json.dumps(
-                    {"next_batch": "left", "rooms": {"leave": {ROOM: room}}}
-                ).encode()
-            )
-            await settle(bob)
-            assert ROOM not in bob._history.invites
-        await receive(bob, "fresh-invite", invite=True)
-
-    if order != "reply-first":
-        server.failure = "hold join"
-        join = asyncio.create_task(bob.client.join("#room:example.org"))
-        try:
-            await asyncio.wait_for(server.join_started.wait(), 5)
-            await sync_join()
-            if order == "late-reply":
-                await sync_departure_and_invite()
-        finally:
-            server.release_join.set()
-            assert isinstance(await join, JoinResponse)
-    else:
-        assert isinstance(await bob.client.join(ROOM), JoinResponse)
-        await receive(bob, "invite-echo", invite=True)
-        assert bob._history.due(ROOM)
-        await sync_join()
-
-    if order != "late-reply":
-        assert bob._history.due(ROOM)
-        await sync_departure_and_invite()
-    assert ROOM not in bob._history.invites
-    assert not bob._history.due(ROOM)
-    assert server.events.count("download") == 0
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "rig", [None, (None, settings())], ids=["classic", "sliding"], indirect=True
-)
-async def test_live_departure_and_rejoin_retires_accepted_history(rig):
-    server, alice, bob, _ = rig
-    await joined_state(alice, "shared", [ENCRYPTION])
-    new_history(alice, 1)
-    assert isinstance(await alice.client.room_invite(ROOM, BOB), RoomInviteResponse)
-    events = server.inbox.pop(BOB)
-    invite = member("$invite", "invite", BOB)
-    state = [ENCRYPTION, member("$first-join", "join", BOB)]
-    if bob._sliding is None:
-        await receive(bob, "invited", events, invite=True)
-    else:
-        await bob._accept_response(
-            json.dumps(
-                {
-                    "pos": "invited",
-                    "rooms": {
-                        ROOM: {"membership": "invite", "stripped_state": [invite]}
-                    },
-                    "extensions": {
-                        "to_device": {"next_batch": "td1", "events": events}
-                    },
-                }
-            ).encode()
-        )
-        await settle(bob)
-    assert isinstance(await bob.client.join(ROOM), JoinResponse)
-    if bob._sliding is None:
-        joined = json.loads(response(token="joined", messages=0))
-        joined["rooms"]["join"][ROOM]["state"]["events"] = state
-        await bob._accept_response(json.dumps(joined).encode(), full_state=True)
-    else:
-        await bob._accept_response(window(pos="joined", state=state))
-    await settle(bob)
-    assert bob._metadata[ROOM]["baseline"] and bob._history.due(ROOM)
-
-    timeline = [
-        member(f"$next-{value}", value, BOB) for value in ("leave", "invite", "join")
-    ]
-    if bob._sliding is None:
-        raw = json.loads(response(token="rejoined", messages=0))
-        room = raw["rooms"]["join"][ROOM]
-        room["state"]["events"] = []
-        room["timeline"]["events"] = timeline
-    else:
-        raw = json.loads(
-            window(pos="rejoined", initial=False, state=[], num_live=len(timeline))
-        )
-        raw["rooms"][ROOM]["timeline"] = timeline
-    await bob._accept_response(json.dumps(raw).encode())
-    records = await settle(bob)
-    assert [record.membership.current for record in records if record.membership] == [
-        "leave",
-        "invite",
-        "join",
-    ]
-    assert bob._metadata[ROOM]["membership"] == "join"
-    assert ROOM not in bob._history.invites
-    assert not bob._history.due(ROOM)
-
-
-@pytest.mark.asyncio
 async def test_local_join_uses_invite_from_captured_sync_tail(rig, monkeypatch):
     server, alice, bob, _ = rig
     await joined_state(alice, "shared", [ENCRYPTION])
@@ -1749,21 +1546,6 @@ async def test_local_join_uses_invite_from_captured_sync_tail(rig, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_direct_join_does_not_adopt_another_inviter_while_waiting(rig):
-    server, _, bob, _ = rig
-    await receive(bob, "first-invite", invite=True)
-    server.failure = "hold join"
-    join = asyncio.create_task(bob.client.join(ROOM))
-    try:
-        await asyncio.wait_for(server.join_started.wait(), 5)
-        await receive(bob, "second-invite", invite=True, inviter="@carol:example.org")
-    finally:
-        server.release_join.set()
-        assert isinstance(await join, JoinResponse)
-    assert ROOM not in bob._history.invites
-
-
-@pytest.mark.asyncio
 async def test_classic_joined_roster_supersedes_stale_invite(rig):
     server, alice, bob, _ = rig
     await joined_state(
@@ -1772,7 +1554,7 @@ async def test_classic_joined_roster_supersedes_stale_invite(rig):
         [ENCRYPTION, visibility("joined"), member("$invited", "invite", BOB)],
     )
     assert BOB in alice.client.rooms[ROOM].invited_users
-    assert isinstance(await bob.client.join(ROOM), JoinResponse)
+    assert await accept(bob)
     server.joined[BOB] = {}
     content = await alice.client.room_encrypt(
         ROOM,

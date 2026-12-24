@@ -31,7 +31,7 @@ from ..crypto import (
 from ..crypto.olm_machine import chunks
 from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
 from ..responses import KeysClaimResponse, KeysQueryResponse, UploadResponse
-from ..rooms import MatrixInvitedRoom, MatrixRoom
+from ..rooms import MatrixRoom
 from .model import RecordKind, SyncRecord, decode_records, encode_json, encode_records
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
@@ -175,9 +175,9 @@ class History:
         self.write("history_bundle", key, bundle)
         self.bundles[key] = bundle
 
-    def accept(self, room: str, sender: str, *, direct: bool = False) -> None:
+    def accept(self, room: str, sender: str) -> None:
         """Record an invite this client accepted, in the membership transaction."""
-        invite = {"sender": sender, "accepted_at": time(), "direct": direct}
+        invite = {"sender": sender, "accepted_at": time()}
         self.write("history_invite", room, invite)
         self.invites[room] = invite
 
@@ -190,27 +190,6 @@ class History:
             phase=phase, on_body_error=self.session._poison
         )
 
-    async def accept_direct(
-        self, invite: MatrixInvitedRoom, sender: str, previous: dict | None
-    ) -> None:
-        room = invite.room_id
-        async with self.transaction():
-            membership = self.session._metadata.get(room, {}).get("membership")
-            # Sync may confirm the join before the HTTP reply. An invite still
-            # showing in sync must be the same one this request accepted.
-            if self.invites.get(room) is not previous or not (
-                membership == "join"
-                or (
-                    membership == "invite"
-                    and invite.inviter == sender
-                    and self.session.client.invited_rooms.get(room) is invite
-                )
-            ):
-                return
-            self.accept(room, sender, direct=True)
-        self.wake.set()
-        self.session._changed.set()
-
     def due(self, room: str) -> tuple[str, dict] | None:
         """Return a matching recent accepted invite and bundle, without disk I/O."""
         invite = self.invites.get(room)
@@ -218,9 +197,7 @@ class History:
         if (
             not invite
             or time() - invite["accepted_at"] >= INVITE_AGE
-            or not (
-                membership == "join" or (membership == "invite" and invite["direct"])
-            )
+            or membership != "join"
         ):
             return None
         key = encode_json([room, invite["sender"]])

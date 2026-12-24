@@ -3328,26 +3328,8 @@ class AsyncClient(Client):
         Args:
             room_id: The room id or alias of the room to join.
         """
-        durable = self._durable_session
-        invited = (
-            {
-                room: (invite, sender, durable._history.invites.get(room))
-                for room, invite in self.invited_rooms.items()
-                if (sender := invite.inviter)
-            }
-            if durable
-            else {}
-        )
         method, path = Api.join(self.access_token, room_id)
-        response = await self._send(JoinResponse, method, path)
-        if (
-            durable
-            and isinstance(response, JoinResponse)
-            and _http_succeeded(response)
-            and (invitation := invited.get(response.room_id)) is not None
-        ):
-            await durable._history.accept_direct(*invitation)
-        return response
+        return await self._send(JoinResponse, method, path)
 
     @logged_in_async
     async def room_knock(

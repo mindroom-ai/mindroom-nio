@@ -238,8 +238,9 @@ If you use a custom Classic ``sync_filter``, it must keep
 can share encrypted history.
 
 The receiving durable client imports a bundle only from the inviter for a
-recent invite it accepted. Imported keys let it read old messages; they do not
-verify those messages. ``Event.key_shared_by`` and
+recent invite it accepted with ``DurableSync.change_membership()``, not
+``AsyncClient.join()``. Imported keys let it read old messages; they do not verify
+those messages. ``Event.key_shared_by`` and
 ``CryptoEvidence.key_shared_by`` identify the inviter when such a key was used.
 A successful import queues a ``RecordKind.ROOM_HISTORY`` record with the room
 ID and ``source={"sender": inviter}``. Use that record to refresh cached history,
