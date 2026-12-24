@@ -78,7 +78,8 @@ def test_merge_keeps_earliest_ratchet_and_best_origin(tmp_path, before, after):
         )
 
     old = make(before, True, "first")
-    assert olm.merge_inbound_group_session(old) is not None
+    olm.merge_inbound_group_session(old)
+    assert olm.inbound_group_store.get(ROOM, "sender", old.id) is old
     first = outbound.encrypt("first")
     new = make(after, False, "second")
     olm.merge_inbound_group_session(new)

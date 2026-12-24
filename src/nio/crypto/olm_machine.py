@@ -548,6 +548,7 @@ class Olm:
             "sender_claimed_ed25519_key": group_session.ed25519,
             "sender_key": group_session.sender_key,
             "session_id": group_session.id,
+            SHARED_HISTORY: group_session.shared_history,
             "session_key": group_session.export_session(
                 group_session.first_known_index
             ),
@@ -2030,19 +2031,18 @@ class Olm:
     def save_session(self, curve_key: str, session: Session) -> None:
         self.store.save_session(curve_key, session)
 
-    def merge_inbound_group_session(
-        self, session: InboundGroupSession
-    ) -> InboundGroupSession | None:
+    def merge_inbound_group_session(self, session: InboundGroupSession) -> None:
+        """Store the best available ratchet and origin for this session."""
         store = self.inbound_group_store
         if session.shared_by is not None and store.has_other_origin(session):
-            return None
+            return
         old = store.get(session.room_id, session.sender_key, session.id)
         if old is not None:
             more_trusted = session.origin_trust > old.origin_trust
             index = max(old.first_known_index, session.first_known_index)
             if old.export_session(index) != session.export_session(index):
                 if not more_trusted:
-                    return None
+                    return
             else:
                 origin = session if more_trusted else old
                 mark = origin.shared_history or (
@@ -2054,7 +2054,7 @@ class Olm:
                     else old
                 )
                 if ratchet is old and origin is old and mark == old.shared_history:
-                    return None
+                    return
                 session = copy(ratchet)
                 session.ed25519 = origin.ed25519
                 session.forwarding_chain = origin.forwarding_chain
@@ -2062,7 +2062,6 @@ class Olm:
                 session.shared_history = mark
         self.store.save_inbound_group_session(session)
         store.add(session)
-        return session
 
     def save_account(self, account: OlmAccount | None = None) -> None:
         if account:
