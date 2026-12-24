@@ -2,11 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 1.5.0
 
-- Durable sync can send and import Matrix encrypted room history at invitation time. `AsyncClient.room_invite()` accepts an optional `reason`; a failed history share does not stop the invite. To import history, accept the invite with `DurableSync.change_membership()`, not `AsyncClient.join()`. Use `RecordKind.ROOM_HISTORY` and `DurableSync.wait_for_room_history()` to refresh history after import. Messages decrypted with imported bundle keys are not verified and expose `key_shared_by`.
-- Live room keys include pending invitees as visibility allows, subject to normal device verification.
-- Upgrade SQLite crypto stores in place to version 11. Store and export Megolm history marks, and merge keys by provenance without losing the earliest connected ratchet.
+- Durable sync can send and import Matrix encrypted room history at invitation time. `AsyncClient.room_invite()` accepts an optional `reason`; a failed history share does not stop the invite. To import history, accept the invite with `DurableSync.change_membership()`, not `AsyncClient.join()`. Use `RecordKind.ROOM_HISTORY` and `DurableSync.wait_for_room_history()` to refresh history after import. Messages decrypted with imported bundle keys are not verified and expose `key_shared_by` (#130).
+- Live room keys include pending invitees as visibility allows, subject to normal device verification (#130).
+- Upgrade SQLite crypto stores in place to version 11. Store and export Megolm history marks, and merge keys by provenance without losing the earliest connected ratchet (#130).
 
 ## 1.4.14
 
