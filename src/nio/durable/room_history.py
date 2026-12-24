@@ -501,7 +501,6 @@ class History:
                 )
                 async with outbound._locked():
                     http_binding.check(client)
-                    await outbound._finish_pending(http_binding)
                     devices = [
                         device
                         for device_id, device in self.choose_invite_devices(
