@@ -457,7 +457,9 @@ class OutboundCrypto:
             def newly_missing() -> dict[str, dict[str, str]]:
                 """Return devices with no session and no claim tried in this share."""
                 missing = {}
-                for user, ids in self.crypto.olm.get_missing_sessions(sorted(users)).items():
+                for user, ids in self.crypto.olm.get_missing_sessions(
+                    sorted(users)
+                ).items():
                     store = self.crypto.olm.device_store[user]
                     needed = {
                         device: key
