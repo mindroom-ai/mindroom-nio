@@ -573,61 +573,6 @@ async def test_quiesce_owns_history_import_until_restart(rig):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["full-queue", "tiny-limit", "close"])
-async def test_history_notice_waits_for_pending_queue_space(
-    rig, monkeypatch, caplog, outcome
-):
-    server, alice, bob, _ = rig
-    backlog = outcome != "tiny-limit"
-    old = await send_history(server, alice, bob)
-    assert await accept(bob)
-    await settle(bob)
-    if backlog:
-        await bob._accept_response(response(token="pending", messages=1))
-        pending = await bob.next_batch()
-        assert pending is not None
-    bound = bob._store.pending_bytes if backlog else 1
-    assert bound > 0
-    bob.config = replace(bob.config, max_pending_bytes=bound)
-    ready, runner_waiting = asyncio.Event(), asyncio.Event()
-    importer = None
-    original_import = bob._history.import_bundle
-    original_wait = bob._changed.wait
-
-    async def observe_import(*args):
-        nonlocal importer
-        importer = asyncio.current_task()
-        await original_import(*args)
-        ready.set()
-
-    async def observe_wait():
-        if asyncio.current_task() is importer:
-            ready.set()
-        elif outcome == "close":
-            # Exercise close waking the importer before it wakes the sync runner.
-            await ready.wait()
-            runner_waiting.set()
-        await original_wait()
-
-    monkeypatch.setattr(bob._history, "import_bundle", observe_import)
-    monkeypatch.setattr(bob._changed, "wait", observe_wait)
-    async with running(bob):
-        await asyncio.wait_for(ready.wait(), 5)
-        assert decrypt(bob, old).body == "old"
-        if backlog:
-            assert bob._store.pending_bytes == bound
-            assert not bob._history.pending
-            if outcome == "close":
-                await asyncio.wait_for(runner_waiting.wait(), 5)
-                await bob.close()
-                assert "Room history task failed" not in caplog.text
-                return
-            await bob.ack(pending)
-        await bob.ack(await history_batch(bob))
-        assert not bob.poisoned
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("age", [2 * 86_400, BUNDLE_AGE + 1])
 async def test_old_bundle_can_outlive_unaccepted_invite(rig, age):
     server, alice, bob, _ = rig

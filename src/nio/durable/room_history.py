@@ -32,7 +32,7 @@ from ..crypto.olm_machine import chunks
 from ..exceptions import EncryptionError, LocalProtocolError, RoomRecipientsChangedError
 from ..responses import KeysClaimResponse, KeysQueryResponse, UploadResponse
 from ..rooms import MatrixRoom
-from .model import RecordKind, SyncRecord, decode_records, encode_json, encode_records
+from .model import RecordKind, SyncRecord, decode_records, encode_json
 from .transport import ConnectionRetriesExhausted, HttpError, ResponseTooLarge
 
 if TYPE_CHECKING:
@@ -341,22 +341,6 @@ class History:
                     current["saved"] = True
                     self.write("history_bundle", key, current)
             await asyncio.sleep(0)
-        records = (
-            SyncRecord(RecordKind.ROOM_HISTORY, room, {"sender": bundle["sender"]}),
-        )
-        encoded = encode_records(records) if saved else None
-        if encoded is not None:
-            size = len(encoded.encode())
-            while True:
-                await session._make_durable()
-                # A tiny limit must still allow one control record to make progress.
-                pending = session._store.pending_bytes
-                if not pending or pending + size <= session.config.max_pending_bytes:
-                    break
-                session._changed.clear()
-                await session._changed.wait()
-                if session.closing:
-                    return
         async with self.transaction():
             if (
                 self.bundles.get(key) is bundle
@@ -365,10 +349,11 @@ class History:
             ):
                 self.write("history_bundle", key, None)
                 del self.bundles[key]
-            if encoded is not None:
-                self.pending[room] = session._store.publish(
-                    records, encoded_records=encoded
-                ).sequence
+            if saved:
+                record = SyncRecord(
+                    RecordKind.ROOM_HISTORY, room, {"sender": bundle["sender"]}
+                )
+                self.pending[room] = session._store.publish((record,)).sequence
         self.retry.pop(key, None)
         session._changed.set()
 
