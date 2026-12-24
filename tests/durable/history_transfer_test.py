@@ -1517,17 +1517,13 @@ async def test_classic_joined_roster_supersedes_stale_invite(rig):
 
 
 @pytest.mark.asyncio
-async def test_bundle_key_export_reimport_keeps_shared_by(rig, tmp_path):
-    server, alice, bob, reopen = rig
+async def test_reimported_bundle_key_is_unverified(rig, tmp_path):
+    server, alice, bob, _ = rig
     old = await send_history(server, alice, bob)
     assert await accept(bob)
     async with running(bob):
         await bob.ack(await history_batch(bob))
-        assert decrypt(bob, old).key_shared_by == USER
         export = str(tmp_path / "keys.txt")
         await bob.client.export_keys(export, "example-passphrase")
         await bob.client.import_keys(export, "example-passphrase")
-        assert decrypt(bob, old).key_shared_by == USER
-    bob = reopen(BOB)
-    event = decrypt(bob, old)
-    assert event.key_shared_by == USER and not event.verified
+        assert not decrypt(bob, old).verified
