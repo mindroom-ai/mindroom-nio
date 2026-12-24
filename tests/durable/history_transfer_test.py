@@ -1505,6 +1505,22 @@ async def test_sliding_recipient_lookup_excludes_stale_local_invites(rig):
 
 
 @pytest.mark.asyncio
+async def test_leaving_room_drops_history_acceptance(rig):
+    server, alice, bob, _ = rig
+    await send_history(server, alice, bob)
+    assert await accept(bob)
+    await settle(bob)
+    await joined_state(bob, "joined", [member("$join", "join", BOB)])
+    assert bob._history.due(ROOM)
+    room = {"timeline": {"events": [member("$leave", "leave", BOB)]}}
+    await bob._accept_response(
+        json.dumps({"next_batch": "left", "rooms": {"leave": {ROOM: room}}}).encode()
+    )
+    await settle(bob)
+    assert ROOM not in bob._history.invites
+
+
+@pytest.mark.asyncio
 async def test_local_join_uses_invite_from_captured_sync_tail(rig, monkeypatch):
     server, alice, bob, _ = rig
     await joined_state(alice, "shared", [ENCRYPTION])
