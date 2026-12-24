@@ -704,3 +704,26 @@ async def test_invalid_encrypted_send_never_starts_http(tmp_path, durable, inval
     ):
         with pytest.raises(LocalProtocolError):
             await nio_client.encrypted_to_device(message, recipient_ed25519="pinned")
+
+
+@pytest.mark.asyncio
+async def test_durable_key_query_ignores_missing_user_and_malformed_unsigned(
+    tmp_path, peer
+):
+    _, keys = peer
+
+    async def query(request):
+        body = query_body(keys)
+        devices = body["device_keys"][PEER]
+        devices["MISSING"] = {
+            key: value for key, value in devices["OTHER"].items() if key != "user_id"
+        }
+        devices["MISSING"]["device_id"] = "MISSING"
+        devices["OTHER"]["unsigned"] = []
+        return web.json_response(body)
+
+    async with homeserver(None, query=query) as (url, _):
+        async with transport_client(tmp_path, url, True) as (nio_client, owner):
+            await owner._outbound.keys_query({PEER})
+            assert set(nio_client.device_store[PEER]) == {"OTHER"}
+            assert not owner.poisoned

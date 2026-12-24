@@ -14,6 +14,7 @@ from ..events import (
     InviteEvent,
     KeyVerificationCancel,
     MegolmEvent,
+    RoomKeyBundleEvent,
     RoomKeyEvent,
     ToDeviceEvent,
     UnknownToDeviceEvent,
@@ -46,6 +47,8 @@ def freeze_event(item: _SyncItem) -> SyncRecord:
         codec = "invite"
     elif isinstance(event, ForwardedRoomKeyEvent):
         codec = "forwarded_room_key"
+    elif isinstance(event, RoomKeyBundleEvent):
+        codec = "room_key_bundle"
     elif isinstance(event, RoomKeyEvent):
         codec = "room_key"
     elif isinstance(event, DummyEvent):
@@ -80,6 +83,7 @@ def freeze_event(item: _SyncItem) -> SyncRecord:
             or envelope_content.get("sender_key", ""),
             getattr(event, "session_id", None),
             getattr(event, "authenticated_sender", None),
+            getattr(event, "key_shared_by", None),
         )
     # Plaintext observations normally share the parsed event source. Detach
     # that tree only once, without comparing potentially large event bodies.
@@ -146,6 +150,13 @@ def restore_event(record: SyncRecord) -> object:
             content["session_id"],
             content["algorithm"],
         )
+    if record.codec == "room_key_bundle" and record.crypto is not None:
+        return RoomKeyBundleEvent(
+            payload,
+            payload["sender"],
+            record.crypto.sender_key,
+            payload["content"]["room_id"],
+        )
     if record.codec == "invite":
         return InviteEvent.parse_event(payload)
     if record.codec == "state_stub":
@@ -203,4 +214,5 @@ def restore_event(record: SyncRecord) -> object:
         event.verified = record.crypto.verified  # type: ignore[assignment]
         event.sender_key = record.crypto.sender_key
         event.session_id = record.crypto.session_id
+        event.key_shared_by = record.crypto.key_shared_by
     return event

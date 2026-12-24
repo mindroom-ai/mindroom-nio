@@ -314,6 +314,11 @@ AsyncFileType = AsyncBufferedReader | AsyncTextIOWrapper
 logger = logging.getLogger(__name__)
 
 
+def _http_succeeded(response: Response) -> bool:
+    transport = response.transport_response
+    return isinstance(transport, ClientResponse) and transport.status in range(200, 300)
+
+
 @dataclass
 class _CallbackScope:
     active: bool = True
@@ -2419,7 +2424,10 @@ class AsyncClient(Client):
 
                 # A share another caller started may end without sharing, for
                 # example when that caller is cancelled, so check again after it.
-                while self.olm.should_share_group_session(room_id):
+                while self.olm.should_share_group_session(
+                    room_id,
+                    self._room_shares_history(room_id),
+                ):
                     awaited = True
                     if durable is not None:
                         http_binding.check(self)
@@ -2442,7 +2450,10 @@ class AsyncClient(Client):
                         )
                     if (
                         self.rooms.get(room_id) is not room
-                        or self.olm.should_share_group_session(room_id)
+                        or self.olm.should_share_group_session(
+                            room_id,
+                            self._room_shares_history(room_id),
+                        )
                         or (
                             not room.members_synced
                             and durable._outbound.member_cache.get(room_id) is None
@@ -3185,8 +3196,7 @@ class AsyncClient(Client):
             )
         ):
             for session in sessions:
-                if self.olm.inbound_group_store.add(session):
-                    self.store.save_inbound_group_session(session)
+                self.olm.merge_inbound_group_session(session)
 
     @logged_in_async
     async def room_create(
@@ -3370,8 +3380,13 @@ class AsyncClient(Client):
         self,
         room_id: str,
         user_id: str,
+        *,
+        reason: str | None = None,
     ) -> RoomInviteResponse | RoomInviteError:
         """Invite a user to a room.
+
+        With durable sync, nio tries to send shareable encrypted history first.
+        A failed history share does not stop the invite.
 
         Calls receive_response() to update the client state if necessary.
 
@@ -3382,13 +3397,25 @@ class AsyncClient(Client):
             room_id (str): The room id of the room that the user will be
                 invited to.
             user_id (str): The user id of the user that should be invited.
+            reason: Optional reason sent with the invite.
         """
-        method, path, data = Api.room_invite(
-            self.access_token,
-            room_id,
-            user_id,
-        )
-        return await self._send(RoomInviteResponse, method, path, data)
+        durable = self._durable_session
+        attempted: set[str] = set()
+        success = False
+        try:
+            if durable:
+                await durable._history.share(room_id, user_id, attempted)
+            method, path, data = Api.room_invite(
+                self.access_token, room_id, user_id, reason=reason
+            )
+            response = await self._send(RoomInviteResponse, method, path, data)
+            success = isinstance(response, RoomInviteResponse) and _http_succeeded(
+                response
+            )
+            return response
+        finally:
+            if attempted and not success and self.olm:
+                self.olm.outbound_group_sessions.pop(room_id, None)
 
     @logged_in_async
     async def room_leave(self, room_id: str) -> RoomLeaveResponse | RoomLeaveError:

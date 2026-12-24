@@ -71,6 +71,7 @@ class Event(BaseEvent):
     verified: bool = field(default=False, init=False)
     sender_key: str | None = field(default=None, init=False)
     session_id: str | None = field(default=None, init=False)
+    key_shared_by: str | None = field(default=None, init=False)
     transaction_id: str | None = field(default=None, init=False)
 
     def __post_init__(self):
@@ -109,6 +110,9 @@ class Event(BaseEvent):
         if event_dict["type"] == "m.room.member":
             return RoomMemberEvent.from_dict(event_dict)
 
+        if event_dict["type"] == "m.room.history_visibility":
+            return RoomHistoryVisibilityEvent.from_dict(event_dict)
+
         if "unsigned" in event_dict:
             if "redacted_because" in event_dict["unsigned"]:
                 return RedactedEvent.from_dict(event_dict)
@@ -121,8 +125,6 @@ class Event(BaseEvent):
             return RoomGuestAccessEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.join_rules":
             return RoomJoinRulesEvent.from_dict(event_dict)
-        elif event_dict["type"] == "m.room.history_visibility":
-            return RoomHistoryVisibilityEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.canonical_alias":
             return RoomAliasEvent.from_dict(event_dict)
         elif event_dict["type"] == "m.room.name":

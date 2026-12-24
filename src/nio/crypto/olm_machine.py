@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from copy import copy
 from datetime import datetime, timedelta
 from json.decoder import JSONDecodeError
 from typing import Any
@@ -27,7 +28,7 @@ from jsonschema import SchemaError, ValidationError
 from unpaddedbase64 import decode_base64, encode_base64
 
 from ..api import Api
-from ..crypto.sessions import Session
+from ..crypto.sessions import SHARED_HISTORY, Session, is_shared_history
 from ..event_builders import DummyMessage, RoomKeyRequestMessage, ToDeviceMessage
 from ..events import (
     AuthenticatedDevice,
@@ -46,6 +47,7 @@ from ..events import (
     KeyVerificationStart,
     MegolmEvent,
     OlmEvent,
+    RoomKeyBundleEvent,
     RoomKeyEvent,
     RoomKeyRequest,
     RoomKeyRequestCancellation,
@@ -53,6 +55,7 @@ from ..events import (
     UnknownToDeviceEvent,
     validate_or_badevent,
 )
+from ..events.to_device import valid_bundle_file
 from ..exceptions import (
     EncryptionError,
     GroupEncryptionError,
@@ -87,7 +90,9 @@ from . import (
 from .key_export import decrypt_and_read, encrypt_and_save
 from .sas import Sas
 
-DecryptedOlmT = RoomKeyEvent | BadEvent | UnknownBadEvent | UnknownToDeviceEvent | None
+DecryptedOlmT = (
+    RoomKeyBundleEvent | RoomKeyEvent | BadEventType | UnknownToDeviceEvent | None
+)
 
 
 def chunks(lst, n):
@@ -142,6 +147,7 @@ class KeyShareError(Exception):
 
 
 class Olm:
+    on_key_bundle: Callable[[str, str, str, dict, dict], None] | None = None
     _olm_algorithm = "m.olm.v1.curve25519-aes-sha2"
     _megolm_algorithm = "m.megolm.v1.aes-sha2"
     _algorithms = [_olm_algorithm, _megolm_algorithm]
@@ -406,7 +412,15 @@ class Olm:
 
         return content
 
-    def _olm_encrypt(self, session, recipient_device, message_type, content):
+    def _olm_encrypt(
+        self,
+        session,
+        recipient_device,
+        message_type,
+        content,
+        *,
+        sender_device_keys=None,
+    ):
         payload = {
             "sender": self.user_id,
             "sender_device": self.device_id,
@@ -419,6 +433,8 @@ class Olm:
             "content": content,
         }
 
+        if sender_device_keys is not None:
+            payload["sender_device_keys"] = sender_device_keys
         olm_message = session.encrypt(Api.to_json(payload))
         self.store.save_session(recipient_device.curve25519, session)
 
@@ -532,6 +548,7 @@ class Olm:
             "sender_claimed_ed25519_key": group_session.ed25519,
             "sender_key": group_session.sender_key,
             "session_id": group_session.id,
+            SHARED_HISTORY: group_session.shared_history,
             "session_key": group_session.export_session(
                 group_session.first_known_index
             ),
@@ -794,6 +811,10 @@ class Olm:
 
                 if not isinstance(display_name, str):
                     display_name = ""
+                try:
+                    display_name.encode()
+                except UnicodeEncodeError:
+                    display_name = ""
 
                 verified = self.verify_json(payload, signing_key, user_id, device_id)
 
@@ -853,7 +874,6 @@ class Olm:
                         device.ed25519 = signing_key
                         device.curve25519 = curve_key
                         device.display_name = display_name
-                        device.deleted = False
                         if device.trust_state == TrustState.blacklisted:
                             # Re-anchor the blacklist to the new identity so
                             # it also survives in file-backed stores, which
@@ -863,11 +883,13 @@ class Olm:
                             device.trust_state = TrustState.unset
 
                     elif (
-                        device.curve25519 == curve_key
+                        not device.deleted
+                        and device.curve25519 == curve_key
                         and device.display_name == display_name
                     ):
                         continue
 
+                    device.deleted = False
                     if device.curve25519 != curve_key:
                         device.curve25519 = curve_key
                         logger.info(
@@ -1024,12 +1046,18 @@ class Olm:
         room_id: str,
         session_id: str,
         session_key: str,
+        *,
+        shared_history: bool = False,
     ) -> None:
         logger.info(f"Creating inbound group session for {room_id} from {sender_key}")
 
         try:
             session = InboundGroupSession(
-                session_key, sender_fp_key, sender_key, room_id
+                session_key,
+                sender_fp_key,
+                sender_key,
+                room_id,
+                shared_history=shared_history,
             )
             if session.id != session_id:
                 raise vodozemac.SessionCreationException(
@@ -1043,19 +1071,25 @@ class Olm:
             logger.warning(e)
             return
 
-        self.inbound_group_store.add(session)
-        self.save_inbound_group_session(session)
+        self.merge_inbound_group_session(session)
 
-    def create_outbound_group_session(self, room_id: str) -> None:
+    def create_outbound_group_session(
+        self, room_id: str, shared_history: bool = False
+    ) -> None:
         logger.info(f"Creating outbound group session for {room_id}")
-        session = OutboundGroupSession()
+        session = OutboundGroupSession(shared_history=shared_history)
         self.outbound_group_sessions[room_id] = session
 
         id_key = self.account.identity_keys["curve25519"]
         fp_key = self.account.identity_keys["ed25519"]
 
         self.create_group_session(
-            id_key, fp_key, room_id, session.id, session.session_key
+            id_key,
+            fp_key,
+            room_id,
+            session.id,
+            session.session_key,
+            shared_history=shared_history,
         )
         logger.info(f"Created outbound group session for {room_id}")
 
@@ -1185,7 +1219,9 @@ class Olm:
 
         return None
 
-    def _verify_olm_payload(self, sender: str, payload: dict[Any, Any]) -> bool:
+    def _verify_olm_payload(
+        self, sender: str, sender_key: str, payload: dict[Any, Any]
+    ) -> bool:
         # Verify that the sender in the payload matches the sender of the event
         if sender != payload["sender"]:
             raise VerificationError("Mismatched sender in Olm payload")
@@ -1199,6 +1235,22 @@ class Olm:
             "ed25519"
         ):
             raise VerificationError("Mismatched recipient key in " "Olm payload")
+
+        if "sender_device_keys" in payload:
+            device = payload["sender_device_keys"]
+            ed25519 = payload["keys"].get("ed25519")
+            if not isinstance(device, dict) or device.get("user_id") != sender:
+                raise VerificationError("Mismatched Olm sender device user")
+            device_id, keys = device.get("device_id"), device.get("keys")
+            if (
+                not isinstance(device_id, str)
+                or not isinstance(keys, dict)
+                or not isinstance(ed25519, str)
+                or keys.get(f"ed25519:{device_id}") != ed25519
+                or keys.get(f"curve25519:{device_id}") != sender_key
+                or not self.verify_json(device, ed25519, sender, device_id)
+            ):
+                raise VerificationError("Invalid Olm sender device keys")
 
         return True
 
@@ -1235,6 +1287,7 @@ class Olm:
             content["room_id"],
             content["session_id"],
             content["session_key"],
+            shared_history=is_shared_history(content),
         )
 
         return event
@@ -1309,13 +1362,13 @@ class Olm:
             session_sender_key,
             event.room_id,
             chain,
+            is_shared_history(content),
         )
 
-        if not session:
+        if not session or session.id != event.session_id:
             return None
 
-        if self.inbound_group_store.add(session):
-            self.save_inbound_group_session(session)
+        self.merge_inbound_group_session(session)
 
         key_request = self.outgoing_key_requests.pop(event.session_id)
         self.store.remove_outgoing_key_request(key_request)
@@ -1341,6 +1394,26 @@ class Olm:
 
         elif payload["type"] == "m.forwarded_room_key":
             return self._handle_forwarded_room_key_event(sender, sender_key, payload)
+
+        elif payload["type"] == "m.room_key_bundle":
+            device = payload.get("sender_device_keys")
+            room = payload["content"].get("room_id")
+            file = payload["content"].get("file")
+            if (
+                device is None
+                or not isinstance(room, str)
+                or not room.startswith("!")
+                or not valid_bundle_file(file)
+            ):
+                return None
+            if self.on_key_bundle:
+                self.on_key_bundle(room, sender, sender_key, device, file)
+            source = {
+                "type": "m.room_key_bundle",
+                "sender": sender,
+                "content": {"room_id": room},
+            }
+            return RoomKeyBundleEvent(source, sender, sender_key, room)
 
         elif payload["type"] == "m.dummy":
             return DummyEvent.from_dict(payload, sender, sender_key)
@@ -1464,7 +1537,7 @@ class Olm:
 
     def _decrypt_megolm_no_error(
         self, event: MegolmEvent, room_id: str | None = None
-    ) -> Event | BadEvent | UnknownBadEvent | None:
+    ) -> Event | BadEventType | None:
         try:
             return self.decrypt_megolm_event(event, room_id)
         except EncryptionError:
@@ -1472,7 +1545,7 @@ class Olm:
 
     def decrypt_megolm_event(
         self, event: MegolmEvent, room_id: str | None = None
-    ) -> Event | BadEvent | UnknownBadEvent:
+    ) -> Event | BadEventType:
         room_id = room_id or event.room_id
 
         if not room_id:
@@ -1511,6 +1584,7 @@ class Olm:
         # If the message is from our own session mark it as verified
         if (
             event.sender == self.user_id
+            and not session.forwarding_chain
             and event.device_id == self.device_id
             and session.ed25519 == self.account.identity_keys["ed25519"]
             and event.sender_key == self.account.identity_keys["curve25519"]
@@ -1585,6 +1659,8 @@ class Olm:
         new_event.verified = verified
         new_event.sender_key = event.sender_key
         new_event.session_id = event.session_id
+        if isinstance(new_event, Event):
+            new_event.key_shared_by = session.shared_by
         setattr(new_event, "room_id", room_id)
 
         return new_event
@@ -1593,7 +1669,7 @@ class Olm:
         self,
         event: EncryptedToDeviceEvent | MegolmEvent,
         room_id: str | None = None,
-    ) -> Event | RoomKeyEvent | UnknownToDeviceEvent | BadEventType | None:
+    ) -> Event | DecryptedOlmT:
         logger.debug(f"Decrypting event of type {type(event).__name__}")
         if isinstance(event, OlmEvent):
             own_key = self.account.identity_keys["curve25519"]
@@ -1709,7 +1785,7 @@ class Olm:
         # sender/recipient/keys/recipient_keys and check if the sender device
         # is already verified by us
         try:
-            self._verify_olm_payload(sender, parsed_payload)
+            self._verify_olm_payload(sender, sender_key, parsed_payload)
 
         except VerificationError as e:
             # We found a mismatched property don't process the event any
@@ -1725,18 +1801,20 @@ class Olm:
         logger.info(f"Rotating outbound group session for room {room_id}")
         self.create_outbound_group_session(room_id)
 
-    def should_share_group_session(self, room_id: str) -> bool:
-        """Should the client share a group session.
-
-        Returns True if no session was shared or the session expired, False
-        otherwise.
-        """
+    def should_share_group_session(
+        self, room_id: str, shared_history: bool = False
+    ) -> bool:
+        """Whether the current session is missing, unshared, expired, or has a different shareable-history mark."""
         try:
             session = self.outbound_group_sessions[room_id]
         except KeyError:
             return True
 
-        return bool(session.expired) or not session.shared
+        return (
+            bool(session.expired)
+            or not session.shared
+            or session.shared_history != shared_history
+        )
 
     def group_encrypt(
         self,
@@ -1770,26 +1848,51 @@ class Olm:
 
         return payload_dict
 
-    def share_group_session_parallel(
-        self, room_id: str, users: list[str], ignore_unverified_devices: bool = False
-    ) -> Iterator[tuple[set[tuple[str, str]], dict[str, Any]]]:
-        logger.info(f"Sharing group session for room {room_id}")
-
-        if room_id not in self.outbound_group_sessions:
-            self.create_outbound_group_session(room_id)
-
-        group_session = self.outbound_group_sessions[room_id]
-
-        if group_session.shared:
-            self.create_outbound_group_session(room_id)
-            group_session = self.outbound_group_sessions[room_id]
-
-        key_content = {
+    def _room_key_content(
+        self, room_id: str, group_session: OutboundGroupSession
+    ) -> dict[str, Any]:
+        return {
             "algorithm": self._megolm_algorithm,
             "room_id": room_id,
             "session_id": group_session.id,
             "session_key": group_session.session_key,
+            SHARED_HISTORY: group_session.shared_history,
         }
+
+    def _encrypt_room_keys(
+        self,
+        user_map: list[tuple[str, OlmDevice, Session]],
+        key_content: dict[str, Any],
+    ) -> tuple[set[tuple[str, str]], dict[str, Any]]:
+        messages: dict[str, dict[str, Any]] = {}
+        sharing_with = set()
+        for user_id, device, session in user_map:
+            messages.setdefault(user_id, {})[device.id] = self._olm_encrypt(
+                session, device, "m.room_key", key_content
+            )
+            sharing_with.add((user_id, device.id))
+        return sharing_with, {"messages": messages}
+
+    def share_group_session_parallel(
+        self,
+        room_id: str,
+        users: list[str],
+        ignore_unverified_devices: bool = False,
+        *,
+        shared_history: bool = False,
+    ) -> Iterator[tuple[set[tuple[str, str]], dict[str, Any]]]:
+        logger.info(f"Sharing group session for room {room_id}")
+
+        group_session = self.outbound_group_sessions.get(room_id)
+        if (
+            group_session is None
+            or group_session.shared
+            or group_session.shared_history != shared_history
+        ):
+            self.create_outbound_group_session(room_id, shared_history)
+            group_session = self.outbound_group_sessions[room_id]
+
+        key_content = self._room_key_content(room_id, group_session)
 
         already_shared_set = group_session.users_shared_with
         ignored_set = group_session.users_ignored
@@ -1841,19 +1944,7 @@ class Olm:
             self.store.ignore_devices(mark_as_ignored)
 
         for user_map_chunk in chunks(user_map, self._maxToDeviceMessagesPerRequest):
-            to_device_dict: dict[str, Any] = {"messages": {}}
-            sharing_with = set()
-
-            for user_id, device, session in user_map_chunk:
-                olm_dict = self._olm_encrypt(session, device, "m.room_key", key_content)
-                sharing_with.add((user_id, device.id))
-
-                if user_id not in to_device_dict["messages"]:
-                    to_device_dict["messages"][user_id] = {}
-
-                to_device_dict["messages"][user_id][device.id] = olm_dict
-
-            yield (sharing_with, to_device_dict)
+            yield self._encrypt_room_keys(user_map_chunk, key_content)
 
     def share_group_session(
         self,
@@ -1871,14 +1962,7 @@ class Olm:
         if group_session.shared:
             raise LocalProtocolError("Group session already shared")
 
-        key_content = {
-            "algorithm": self._megolm_algorithm,
-            "room_id": room_id,
-            "session_id": group_session.id,
-            "session_key": group_session.session_key,
-        }
-
-        to_device_dict: dict[str, Any] = {"messages": {}}
+        key_content = self._room_key_content(room_id, group_session)
 
         already_shared_set = group_session.users_shared_with
         ignored_set = group_session.users_ignored
@@ -1933,21 +2017,10 @@ class Olm:
             if len(user_map) >= self._maxToDeviceMessagesPerRequest:
                 break
 
-        sharing_with = set()
-
         if mark_as_ignored:
             self.store.ignore_devices(mark_as_ignored)
 
-        for user_id, device, session in user_map:
-            olm_dict = self._olm_encrypt(session, device, "m.room_key", key_content)
-            sharing_with.add((user_id, device.id))
-
-            if user_id not in to_device_dict["messages"]:
-                to_device_dict["messages"][user_id] = {}
-
-            to_device_dict["messages"][user_id][device.id] = olm_dict
-
-        return sharing_with, to_device_dict
+        return self._encrypt_room_keys(user_map, key_content)
 
     def load(self) -> None:
         self.session_store = self.store.load_sessions()
@@ -1958,8 +2031,37 @@ class Olm:
     def save_session(self, curve_key: str, session: Session) -> None:
         self.store.save_session(curve_key, session)
 
-    def save_inbound_group_session(self, session: InboundGroupSession) -> None:
+    def merge_inbound_group_session(self, session: InboundGroupSession) -> None:
+        """Store the best available ratchet and origin for this session."""
+        store = self.inbound_group_store
+        if session.shared_by is not None and store.has_other_origin(session):
+            return
+        old = store.get(session.room_id, session.sender_key, session.id)
+        if old is not None:
+            more_trusted = session.origin_trust > old.origin_trust
+            index = max(old.first_known_index, session.first_known_index)
+            if old.export_session(index) != session.export_session(index):
+                if not more_trusted:
+                    return
+            else:
+                origin = session if more_trusted else old
+                mark = origin.shared_history or (
+                    session.origin_trust == old.origin_trust and session.shared_history
+                )
+                ratchet = (
+                    session
+                    if session.first_known_index < old.first_known_index
+                    else old
+                )
+                if ratchet is old and origin is old and mark == old.shared_history:
+                    return
+                session = copy(ratchet)
+                session.ed25519 = origin.ed25519
+                session.forwarding_chain = origin.forwarding_chain
+                session.shared_by = origin.shared_by
+                session.shared_history = mark
         self.store.save_inbound_group_session(session)
+        store.add(session)
 
     def save_account(self, account: OlmAccount | None = None) -> None:
         if account:
@@ -2004,6 +2106,39 @@ class Olm:
             return False
         return True
 
+    @staticmethod
+    def is_cross_signed_device(
+        user: str, device: dict, master_keys: dict, self_signing_keys: dict
+    ) -> bool:
+        """Check the two links against the identity presented by this query."""
+
+        def key(obj: Any, usage: str) -> str | None:
+            if (
+                not isinstance(obj, dict)
+                or obj.get("user_id") != user
+                or obj.get("usage") != [usage]
+            ):
+                return None
+            keys = obj.get("keys")
+            if not isinstance(keys, dict) or len(keys) != 1:
+                return None
+            key_id, public = next(iter(keys.items()))
+            return (
+                public
+                if isinstance(public, str) and key_id == f"ed25519:{public}"
+                else None
+            )
+
+        master_obj, self_obj = master_keys.get(user), self_signing_keys.get(user)
+        master, signing = key(master_obj, "master"), key(self_obj, "self_signing")
+        return bool(
+            master
+            and signing
+            and device.get("user_id") == user
+            and Olm.verify_json(self_obj, master, user, master)
+            and Olm.verify_json(device, signing, user, signing)
+        )
+
     def mark_keys_as_published(self) -> None:
         self.account.mark_keys_as_published()
 
@@ -2017,6 +2152,7 @@ class Olm:
                 "sender_key": session.sender_key,
                 "sender_claimed_keys": {"ed25519": session.ed25519},
                 "forwarding_curve25519_key_chain": session.forwarding_chain,
+                SHARED_HISTORY: session.shared_history,
                 "room_id": session.room_id,
                 "session_id": session.id,
                 "session_key": session.export_session(session.first_known_index),
@@ -2049,7 +2185,12 @@ class Olm:
 
     @staticmethod
     def _import_group_session(
-        session_key, sender_fp_key, sender_key, room_id, forwarding_chain
+        session_key,
+        sender_fp_key,
+        sender_key,
+        room_id,
+        forwarding_chain,
+        shared_history=False,
     ):
         try:
             return InboundGroupSession.import_session(
@@ -2058,6 +2199,7 @@ class Olm:
                 sender_key,
                 room_id,
                 forwarding_chain,
+                shared_history=shared_history,
             )
         except vodozemac.SessionKeyDecodeException as e:
             logger.warning(f"Error importing inbound group session: {e}")
@@ -2103,6 +2245,7 @@ class Olm:
                 session_dict["sender_key"],
                 session_dict["room_id"],
                 session_dict["forwarding_curve25519_key_chain"],
+                is_shared_history(session_dict),
             )
 
             if not session:
@@ -2135,8 +2278,7 @@ class Olm:
         for session in sessions:
             # This could be improved by writing everything to db at once at
             # the end
-            if self.inbound_group_store.add(session):
-                self.save_inbound_group_session(session)
+            self.merge_inbound_group_session(session)
 
         logger.info(f"Successfully imported encryption keys from {infile}")
 

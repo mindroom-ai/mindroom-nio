@@ -348,8 +348,11 @@ class SlidingSyncRoom:
         events: list[Event | BadEventType | SlidingSyncStateStub] = []
 
         for event_dict in parsed_dicts:
-            # MSC4186 uses StateStub responses without content to signal deleted state.
-            if "content" not in event_dict:
+            # A full visibility event missing content is not a deletion stub.
+            if "content" not in event_dict and not (
+                event_dict.get("type") == "m.room.history_visibility"
+                and "event_id" in event_dict
+            ):
                 events.append(SlidingSyncStateStub.from_dict(event_dict))
             else:
                 events.append(Event.parse_event(event_dict))
@@ -1735,6 +1738,8 @@ class KeysQueryResponse(Response):
     device_keys: dict = field()
     failures: dict = field()
     queried_users: set[str] | None = None
+    master_keys: dict = field(default_factory=dict)
+    self_signing_keys: dict = field(default_factory=dict)
     changed: dict[str, dict[str, Any]] = field(
         init=False,
         default_factory=dict,
@@ -1749,7 +1754,15 @@ class KeysQueryResponse(Response):
         # device_keys is optional; servers may omit it when every queried server failed.
         device_keys: dict[str, dict] = {}
         failures = parsed_dict.get("failures", {})
-        response = cls(device_keys, failures, user_set)
+        master = parsed_dict.get("master_keys")
+        signing = parsed_dict.get("self_signing_keys")
+        response = cls(
+            device_keys,
+            failures,
+            user_set,
+            master if isinstance(master, dict) else {},
+            signing if isinstance(signing, dict) else {},
+        )
         for user, devices in parsed_dict.get("device_keys", {}).items():
             if not isinstance(devices, dict) or (
                 user_set is not None

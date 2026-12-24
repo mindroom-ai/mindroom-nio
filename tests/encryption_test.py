@@ -1841,6 +1841,7 @@ class TestClass:
 
         # Bob shares a room session as well but alice never receives the
         # session.
+        bob.create_outbound_group_session(TEST_ROOM, shared_history=True)
         bob.share_group_session(
             TEST_ROOM, [alice.user_id], ignore_unverified_devices=True
         )
@@ -1915,6 +1916,9 @@ class TestClass:
         # key.
         decrypted_event = alice.handle_to_device_event(forwarded_key_event)
         assert isinstance(decrypted_event, ForwardedRoomKeyEvent)
+        assert alice.inbound_group_store.get(
+            TEST_ROOM, event.sender_key, event.session_id
+        ).shared_history
 
         # Alice tries to decrypt the previous event again.
         decrypted_event = alice.decrypt_event(event)

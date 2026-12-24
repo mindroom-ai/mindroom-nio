@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from .._json_copy import copy_json
 from ..schemas import Schemas
@@ -90,6 +91,9 @@ class ToDeviceEvent:
         elif event_dict["type"] == "m.room_key_request":
             return BaseRoomKeyRequest.parse_event(event_dict)
 
+        elif event_dict["type"] == "m.room_key_bundle":
+            # A bundle is only safe to accept from an authenticated Olm envelope.
+            return None
         return UnknownToDeviceEvent.from_dict(event_dict)
 
     @classmethod
@@ -435,6 +439,35 @@ class DummyEvent(ToDeviceEvent):
     @verify(Schemas.dummy_event)
     def from_dict(cls, event_dict, sender, sender_key):
         return cls(event_dict, sender, sender_key, event_dict["sender_device"])
+
+
+def valid_bundle_file(file: Any) -> bool:
+    try:
+        url = file["url"]
+        if not all(
+            isinstance(value, str)
+            for value in (url, file["key"]["k"], file["iv"], file["hashes"]["sha256"])
+        ):
+            return False
+        uri = urlsplit(url)
+        return (
+            uri.scheme == "mxc"
+            and bool(uri.hostname)
+            and uri.username is None
+            and bool(uri.path[1:])
+            and "/" not in uri.path[1:]
+            and not (uri.query or uri.fragment)
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+@dataclass
+class RoomKeyBundleEvent(ToDeviceEvent):
+    """A received history bundle notice. Attachment decryption keys are private."""
+
+    sender_key: str
+    room_id: str
 
 
 @dataclass

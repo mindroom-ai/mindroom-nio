@@ -119,8 +119,11 @@ async def test_transport_switch_rejects_instead_of_reinterpreting_cursor(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_expanded_window_keeps_older_membership_context_historical(tmp_path):
-    """A wider subscription must not replay an old invite over a joined baseline."""
+@pytest.mark.parametrize("initial", [True, False])
+async def test_expanded_window_keeps_older_membership_context_historical(
+    tmp_path, initial
+):
+    """A wider subscription must not replay old membership over a joined baseline."""
 
     async def sync(request):
         raise AssertionError("captured input must drain without polling")
@@ -138,11 +141,20 @@ async def test_expanded_window_keeps_older_membership_context_historical(tmp_pat
         first["rooms"][ROOM]["timeline"].insert(0, member("$join", "join"))
         await session._accept_response(json.dumps(first).encode())
         await settle(session)
-        wider = json.loads(window("$warm", pos="p2", prev_batch="w1"))
-        wider["rooms"][ROOM].pop("num_live")
+        nio_client.olm.create_outbound_group_session(ROOM)
+        outbound = nio_client.olm.outbound_group_sessions[ROOM]
+        session._outbound.member_cache[ROOM] = [USER]
+        wider = json.loads(
+            window("$warm", pos="p2", initial=initial, prev_batch="w1", num_live=1)
+        )
+        if initial:
+            wider["rooms"][ROOM].pop("num_live")
+        else:
+            wider["rooms"][ROOM]["required_state"] = []
         wider["rooms"][ROOM]["limited"] = False
         wider["rooms"][ROOM]["timeline"] = [
             message("$ancient"),
+            member("$leave", "leave"),
             member("$invite", "invite"),
             member("$join", "join"),
             message("$old"),
@@ -159,10 +171,18 @@ async def test_expanded_window_keeps_older_membership_context_historical(tmp_pat
                 for record in records
                 if record.kind is RecordKind.TIMELINE
             }
-            assert timeline["$warm"].provenance is TimelineEventProvenance.RECOVERED
+            assert timeline["$warm"].provenance is (
+                TimelineEventProvenance.RECOVERED
+                if initial
+                else TimelineEventProvenance.LIVE
+            )
             assert timeline["$warm"].membership_epoch == 0
             assert timeline["$ancient"].provenance is TimelineEventProvenance.HISTORY
+            assert timeline["$leave"].provenance is TimelineEventProvenance.HISTORY
             assert timeline["$invite"].membership is None
+            if not initial:
+                assert nio_client.olm.outbound_group_sessions.get(ROOM) is outbound
+                assert session._outbound.member_cache[ROOM] == [USER]
             assert session._metadata[ROOM]["membership"] == "join"
             assert not any(record.kind is RecordKind.LOSS for record in records)
         finally:
@@ -292,6 +312,7 @@ async def test_sliding_polls_cover_pending_local_membership(tmp_path, scenario):
                 ["m.room.create", ""],
                 ["m.room.power_levels", ""],
                 ["m.room.encryption", ""],
+                ["m.room.history_visibility", ""],
             ]
             assert await drain_sync(session) == []
             assert session._sliding.config.room_subscriptions == {}

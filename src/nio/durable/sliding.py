@@ -52,6 +52,7 @@ class SlidingSource:
         self.generation = 0
         self.accepted_generation: int | None = None
         self.unknown_positions = 0
+        self.initial_rooms: set[str] = set()
         self.baselines: dict[str, dict[str, Any]] = {
             key: json.loads(body)
             for key, body in session._store.database.execute_sql(
@@ -86,6 +87,7 @@ class SlidingSource:
                 ["m.room.create", ""],
                 ["m.room.power_levels", ""],
                 ["m.room.encryption", ""],
+                ["m.room.history_visibility", ""],
             ):
                 if selector not in state:
                     state.append(selector)
@@ -108,6 +110,7 @@ class SlidingSource:
 
     def clear_room(self, room_id: str) -> None:
         self.baselines.pop(room_id, None)
+        self.initial_rooms.discard(room_id)
         self.session._store.database.execute_sql(
             "DELETE FROM NioDurableCrypto WHERE kind='sliding_room' AND key=?",
             (room_id,),
@@ -260,6 +263,8 @@ class SlidingSource:
             proof, _ = self.membership(room_id, room)
             prior = self.baselines.get(room_id, {})
             if proof is not None and self.session._metadata[room_id].get("baseline"):
+                if room.initial:
+                    self.initial_rooms.add(room_id)
                 prefix = state["sliding_history_prefixes"][room_id]
                 token = room.prev_batch
                 if (

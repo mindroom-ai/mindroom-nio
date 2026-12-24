@@ -27,6 +27,16 @@ This is sufficient for MindRoom's use case: agent bot devices present a
 cross-signed identity, so clients that adopt MSC4153 keep sharing room keys with
 them.
 
+## History bundle eligibility
+
+Durable encrypted history sharing also checks the device → self-signing → master
+signature chain in a fresh `/keys/query` response. It checks the returned
+identity objects and device keys without persisting the cross-signing keys,
+changing `TrustState`, or marking messages verified. A valid chain proves only
+that the device belongs to the identity the homeserver presents; nio does not
+pin the master key or establish cross-user trust. This is not the persistent
+consumer/verifier support described below.
+
 ## Deliberately out of scope (bot simplifications)
 
 Both are permitted by the spec ("MAY"):
@@ -44,9 +54,9 @@ A general soft fork aiming at parity with the reference client
 These are not required for the bot use case and are large enough that upstream
 contribution may be preferable to carrying them as a permanent fork delta.
 
-1. Consumer/verifier side (largest gap): parse `master_keys`,
-   `self_signing_keys`, and `user_signing_keys` from `/keys/query`, persist
-   them, and compute device/user trust by verifying the
+1. Persistent consumer/verifier side (largest gap): obtain and pin the
+   cross-signing keys from `/keys/query`, including `user_signing_keys`,
+   and compute device/user trust by verifying the
    device → self-signing → master signature chain, wiring the result into
    `TrustState`/`is_device_verified` so the client can enforce MSC4153 on
    messages it receives. Rough estimate: about one week including a store schema

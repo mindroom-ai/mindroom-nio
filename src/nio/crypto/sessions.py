@@ -260,6 +260,21 @@ class OutboundSession(Session):
         super().__init__(session=_session)
 
 
+# Older Matrix clients only recognize this spelling; some reject duplicate aliases.
+SHARED_HISTORY = "m.shared_history"
+
+
+def is_shared_history(content: dict) -> bool:
+    return any(
+        content.get(name) is True
+        for name in (
+            SHARED_HISTORY,
+            "shared_history",
+            "org.matrix.msc3061.shared_history",
+        )
+    )
+
+
 class InboundGroupSession:
     def __init__(
         self,
@@ -269,6 +284,9 @@ class InboundGroupSession:
         room_id: str,
         forwarding_chain: list[str] | None = None,
         session: vodozemac.InboundGroupSession | None = None,
+        *,
+        shared_history: bool = False,
+        shared_by: str | None = None,
     ) -> None:
         self._session = session or vodozemac.InboundGroupSession(
             vodozemac.SessionKey(session_key)
@@ -277,7 +295,13 @@ class InboundGroupSession:
         self.sender_key = sender_key
         self.room_id = room_id
         self.forwarding_chain: list[str] = forwarding_chain or []
+        self.shared_history = shared_history
+        self.shared_by = shared_by
         self.upgrade_pickle = False
+
+    @property
+    def origin_trust(self) -> int:
+        return 0 if self.shared_by is not None else 1 if self.forwarding_chain else 2
 
     @property
     def id(self) -> str:
@@ -295,6 +319,9 @@ class InboundGroupSession:
         sender_key: str,
         room_id: str,
         forwarding_chain: list[str] | None = None,
+        *,
+        shared_history: bool = False,
+        shared_by: str | None = None,
     ) -> InboundGroupSession:
         _session = vodozemac.InboundGroupSession.import_session(
             vodozemac.ExportedSessionKey(session_key)
@@ -306,6 +333,8 @@ class InboundGroupSession:
             room_id=room_id,
             forwarding_chain=forwarding_chain,
             session=_session,
+            shared_history=shared_history,
+            shared_by=shared_by,
         )
         return session
 
@@ -323,6 +352,9 @@ class InboundGroupSession:
         room_id: str,
         passphrase: str = "",
         forwarding_chain: list[str] | None = None,
+        *,
+        shared_history: bool = False,
+        shared_by: str | None = None,
     ) -> InboundGroupSession:
         upgrade_pickle = False
         try:
@@ -345,6 +377,8 @@ class InboundGroupSession:
             room_id=room_id,
             forwarding_chain=forwarding_chain,
             session=_session,
+            shared_history=shared_history,
+            shared_by=shared_by,
         )
         session.upgrade_pickle = upgrade_pickle
         return session
@@ -372,7 +406,13 @@ class OutboundGroupSession:
 
     """
 
-    def __init__(self, session: vodozemac.GroupSession | None = None) -> None:
+    def __init__(
+        self,
+        session: vodozemac.GroupSession | None = None,
+        *,
+        shared_history: bool = False,
+    ) -> None:
+        self.shared_history = shared_history
         self._session = session or vodozemac.GroupSession()
         self.max_age = timedelta(days=7)
         self.max_messages = 100

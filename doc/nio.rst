@@ -212,3 +212,43 @@ Encryption
 
 .. autoclass:: nio.crypto.Sas
     :members:
+
+Encrypted room history for invitees
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With durable sync, ``AsyncClient.room_invite(room_id, user_id, *, reason=None)``
+tries to share past encrypted messages before sending the invite. The room must
+be joined, encrypted, and known to have ``shared`` or ``world_readable`` history
+visibility. The inviter and recipient devices must be cross-signed. Only keys
+marked shareable by their original senders can be included; existing keys without
+a mark are not shared. If sharing fails or reaches its 60-second limit, nio still
+sends the invite. Ordinary (non-durable) clients can store received shareable
+marks and use the common key merge rule, but do not mark their own keys or send
+or import history bundles.
+
+The history bundle covers messages sent before the invite. For live messages
+between the invite and join, durable sync includes pending invitees as room-key
+recipients under ``shared``, ``world_readable``, and ``invited`` visibility, but
+not under ``joined``. The normal device verification policy applies: by default,
+an unverified invitee device can cause ``OlmUnverifiedDeviceError`` when sending
+or encrypting a message.
+
+If you use a custom Classic ``sync_filter``, it must keep
+``m.room.history_visibility`` events: nio relies on them to decide whether it
+can share encrypted history.
+
+The receiving durable client imports a bundle only from the inviter for a
+recent invite it accepted with ``DurableSync.change_membership()``, not
+``AsyncClient.join()``. Imported keys let it read old messages; they do not verify
+those messages. ``Event.key_shared_by`` and
+``CryptoEvidence.key_shared_by`` identify the inviter when such a key was used.
+A successful import queues a ``RecordKind.ROOM_HISTORY`` record with the room
+ID and ``source={"sender": inviter}``. Use that record to refresh cached history,
+not as a new timeline message.
+
+Call ``await durable.wait_for_room_history(room_id)`` before reading history
+if you want to wait for a due bundle and its record's acknowledgement. It
+returns immediately if nothing is due or pending, and a transient import error
+lets the caller continue while the runner retries. Keep the durable runner and
+batch consumer active while waiting; do not wait from a callback that is
+holding an unacknowledged batch.

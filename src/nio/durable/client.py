@@ -36,6 +36,7 @@ from .observations import TransientSections, deliver_transients
 from .outbound import OutboundCrypto
 from .projection import encode_member, encode_room, restore_room
 from .recovery import Recovery
+from .room_history import History
 from .sliding import SlidingSource, SlidingSyncConfig
 from .store import DurableStore
 from .transport import HttpError, Transport
@@ -111,6 +112,7 @@ class DurableSync:
         self._outbound = OutboundCrypto(self)
         self._metadata: dict[str, dict[str, Any]] = {}
         self._restore_rooms()
+        self._history = History(self)
         mode = (
             "to_device"
             if config.to_device_only
@@ -498,6 +500,8 @@ class DurableSync:
         run_done = running.get_loop().create_future()
         self._running = running
         self._run_done = run_done
+        self._history.retry.clear()
+        importer = asyncio.create_task(self._history.run())
         # Polls use timeout 0 until this run accepts a response, so a started
         # or restarted client is ready without waiting out a quiet long poll.
         accepted = False
@@ -505,6 +509,7 @@ class DurableSync:
             while not self._closing:
                 # Wait here rather than in the poll, which _poison() cancels.
                 await self._make_durable()
+                self._history.wake.set()
                 if self._store.has_batches():
                     self._changed.clear()
                     await self._changed.wait()
@@ -633,11 +638,17 @@ class DurableSync:
                 )
                 accepted = True
         finally:
-            self._running = None
-            self._run_done = None
-            if not run_done.done():
-                run_done.set_result(None)
-            self._changed.set()
+            try:
+                importer.cancel()
+                (result,) = await asyncio.gather(importer, return_exceptions=True)
+                if isinstance(result, Exception):
+                    logger.error("Room history task failed", exc_info=result)
+            finally:
+                self._running = None
+                self._run_done = None
+                if not run_done.done():
+                    run_done.set_result(None)
+                self._changed.set()
 
     async def update_sliding_subscriptions(
         self, room_subscriptions: dict[str, Any]
@@ -748,6 +759,18 @@ class DurableSync:
             self._changed.clear()
             await self._changed.wait()
 
+    async def wait_for_room_history(self, room_id: str) -> None:
+        """Wait for due history and its acknowledgement, or a transient failure."""
+        while True:
+            await self._make_durable()
+            due = self._history.due(room_id)
+            if self._history.pending.get(room_id, 0) <= self._store.acked_sequence and (
+                not due or due[0] in self._history.retry
+            ):
+                return
+            self._changed.clear()
+            await self._changed.wait()
+
     async def change_membership(
         self,
         *,
@@ -823,7 +846,10 @@ class DurableSync:
                     self._store.delete_local_intent()
                     return False
                 # Only a nonjoined observation at this exact boundary proves
-                # a join. Save it before HTTP; a retry must not refresh it.
+                # a join. Save it and the inviter before HTTP so retries use
+                # the same view of the room.
+                invited = self.client.invited_rooms.get(room_id)
+                intent["inviter"] = invited.inviter if invited else None
                 metadata = self._metadata.get(room_id, {})
                 intent["join_baseline_cursor"] = (
                     self.cursor
@@ -871,10 +897,13 @@ class DurableSync:
             )
             self._outbound.member_cache.pop(room_id, None)
             if target == "join":
+                if inviter := intent.get("inviter"):
+                    self._history.accept(room_id, inviter)
                 room = self._reset_joined_room(room_id)
                 if self._sliding is not None:
                     self._sliding.forget_room(room_id)
             else:
+                self._history.leave(room_id)
                 self.client.rooms.pop(room_id, None)
                 if self.client.olm:
                     self.client.olm.outbound_group_sessions.pop(room_id, None)
@@ -893,6 +922,7 @@ class DurableSync:
             )
             intent["sequence"] = batch.sequence
             self._store.save_local_intent(intent)
+        self._history.wake.set()
         self._changed.set()
         return True
 

@@ -1189,7 +1189,7 @@ async def test_room_encryption_revalidates_after_recipient_lookup(
         room = MatrixRoom(ROOM, USER, encrypted=True)
         nio_client.rooms[ROOM] = room
         session._metadata[ROOM] = {"membership": "join", "baseline": True}
-        nio_client.olm.create_outbound_group_session(ROOM)
+        nio_client.olm.create_outbound_group_session(ROOM, shared_history=True)
         original_group = nio_client.olm.outbound_group_sessions[ROOM]
         original_group.shared = True
         session._outbound.member_cache[ROOM] = []
@@ -1213,7 +1213,7 @@ async def test_room_encryption_revalidates_after_recipient_lookup(
             if change == "room":
                 replacement_room = MatrixRoom(ROOM, USER, encrypted=True)
                 nio_client.rooms[ROOM] = replacement_room
-                nio_client.olm.create_outbound_group_session(ROOM)
+                nio_client.olm.create_outbound_group_session(ROOM, shared_history=True)
                 replacement_group = nio_client.olm.outbound_group_sessions[ROOM]
                 replacement_group.shared = True
             elif change == "cache":

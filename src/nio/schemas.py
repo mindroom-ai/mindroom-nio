@@ -1013,7 +1013,6 @@ class Schemas:
                             "shared",
                             "world_readable",
                         ],
-                        "default": "shared",
                     },
                 },
                 "required": ["history_visibility"],

@@ -114,6 +114,7 @@ def test_to_device_source_rejects_custom_filter():
     [
         ("m.room.encrypted", {"algorithm": "org.example.algorithm", "sender_key": "k"}),
         ("org.example.notice", {}),
+        ("m.room_key_bundle", {"room_id": ROOM}),
     ],
 )
 async def test_sync_skips_to_device_events_that_parse_to_nothing(

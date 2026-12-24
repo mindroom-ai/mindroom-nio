@@ -1082,7 +1082,7 @@ class Api:
 
     @staticmethod
     def room_invite(
-        access_token: str, room_id: str, user_id: str
+        access_token: str, room_id: str, user_id: str, *, reason: str | None = None
     ) -> tuple[str, str, str]:
         """Invite a user to a room.
 
@@ -1093,10 +1093,13 @@ class Api:
             room_id (str): The room id of the room that the user will be
                 invited to.
             user_id (str): The user id of the user that should be invited.
+            reason (str, optional): Why the user is being invited.
         """
         path = ["rooms", room_id, "invite"]
         query_parameters = {"access_token": access_token}
         body = {"user_id": user_id}
+        if reason is not None:
+            body["reason"] = reason
 
         return "POST", Api._build_path(path, query_parameters), Api.to_json(body)
 
