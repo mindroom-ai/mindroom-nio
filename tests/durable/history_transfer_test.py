@@ -26,7 +26,7 @@ from nio.crypto.cross_signing import CrossSigningIdentity, cross_signing_sidecar
 from nio.durable import RecordKind
 from nio.durable.codec import restore_event
 from nio.durable.room_history import BUNDLE_AGE, make_bundle
-from nio.exceptions import EncryptionError
+from nio.exceptions import EncryptionError, OlmUnverifiedDeviceError
 
 from .client_test import ROOM, USER, held_commit, open_session, response
 from .history_test import visibility
@@ -436,17 +436,23 @@ async def test_invite_falls_back_and_only_refusal_rotates(rig, condition):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("visibility_value", ["shared", "invited", "joined"])
+@pytest.mark.parametrize(
+    "visibility_value", ["shared", "world_readable", "invited", "joined"]
+)
 async def test_messages_while_invited_and_rotation_on_decline(rig, visibility_value):
     server, alice, bob, _ = rig
     state = [ENCRYPTION, visibility(visibility_value), member("$invite", "invite", BOB)]
     await joined_state(alice, "invited", state)
-    encrypted = await alice.client.room_encrypt(
-        ROOM,
-        "m.room.message",
-        {"msgtype": "m.text", "body": "before join"},
-        ignore_unverified_devices=True,
-    )
+    content = {"msgtype": "m.text", "body": "before join"}
+    if visibility_value != "joined":
+        with pytest.raises(OlmUnverifiedDeviceError):
+            await alice.client.room_encrypt(ROOM, "m.room.message", content)
+        assert not server.inbox[BOB]
+        encrypted = await alice.client.room_encrypt(
+            ROOM, "m.room.message", content, ignore_unverified_devices=True
+        )
+    else:
+        encrypted = await alice.client.room_encrypt(ROOM, "m.room.message", content)
     assert bool(server.inbox[BOB]) == (visibility_value != "joined")
     await receive(bob, "invite", server.inbox[BOB], invite=True)
     if visibility_value != "joined":
@@ -1444,7 +1450,7 @@ async def test_history_wait_uses_durable_ack_after_caller_cancellation(
 @pytest.mark.parametrize(
     "rig", [settings(room_subscriptions={ROOM: {}})], indirect=True
 )
-@pytest.mark.parametrize("value", ["shared", "invited", "joined"])
+@pytest.mark.parametrize("value", ["shared", "world_readable", "invited", "joined"])
 async def test_sliding_shares_with_invitees_absent_from_lazy_state(rig, value):
     server, alice, bob, _ = rig
     server.invites = [member("$unseen", "invite", BOB)]
@@ -1453,12 +1459,16 @@ async def test_sliding_shares_with_invitees_absent_from_lazy_state(rig, value):
     )
     await settle(alice)
     assert BOB not in alice.client.rooms[ROOM].invited_users
-    encrypted = await alice.client.room_encrypt(
-        ROOM,
-        "m.room.message",
-        {"msgtype": "m.text", "body": "sliding"},
-        ignore_unverified_devices=True,
-    )
+    content = {"msgtype": "m.text", "body": "sliding"}
+    if value != "joined":
+        with pytest.raises(OlmUnverifiedDeviceError):
+            await alice.client.room_encrypt(ROOM, "m.room.message", content)
+        assert not server.inbox[BOB]
+        encrypted = await alice.client.room_encrypt(
+            ROOM, "m.room.message", content, ignore_unverified_devices=True
+        )
+    else:
+        encrypted = await alice.client.room_encrypt(ROOM, "m.room.message", content)
     if value == "joined":
         assert "invited members" not in server.events and not server.inbox[BOB]
     else:

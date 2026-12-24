@@ -219,14 +219,19 @@ Encrypted room history for invitees
 With durable sync, ``AsyncClient.room_invite(room_id, user_id, *, reason=None)``
 tries to share past encrypted messages before sending the invite. The room must
 be joined, encrypted, and known to have ``shared`` or ``world_readable`` history
-visibility. The inviter and recipient devices must
-be cross-signed. Only keys marked shareable by their original senders can be
-included; existing keys without a mark are not shared. In such rooms, messages
-you send may be readable by users invited later. This does not change live room
-key distribution. If sharing fails or reaches its 60-second limit, nio still
+visibility. The inviter and recipient devices must be cross-signed. Only keys
+marked shareable by their original senders can be included; existing keys without
+a mark are not shared. If sharing fails or reaches its 60-second limit, nio still
 sends the invite. Ordinary (non-durable) clients can store received shareable
 marks and use the common key merge rule, but do not mark their own keys or send
 or import history bundles.
+
+The history bundle covers messages sent before the invite. For live messages
+between the invite and join, durable sync includes pending invitees as room-key
+recipients under ``shared``, ``world_readable``, and ``invited`` visibility, but
+not under ``joined``. The normal device verification policy applies: by default,
+an unverified invitee device can cause ``OlmUnverifiedDeviceError`` when sending
+or encrypting a message.
 
 If you use a custom Classic ``sync_filter``, it must keep
 ``m.room.history_visibility`` events: nio relies on them to decide whether it
