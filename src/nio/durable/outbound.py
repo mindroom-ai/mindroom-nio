@@ -409,11 +409,17 @@ class OutboundCrypto:
             assert users is not None
             claimed: set[str] = set()
 
-            def newly_missing() -> dict[str, list[str]]:
+            def newly_missing() -> dict[str, dict[str, str]]:
+                """Return devices with no session and no claim tried in this share."""
                 missing = {}
                 for user, ids in self.crypto.olm.get_missing_sessions(users).items():
                     store = self.crypto.olm.device_store[user]
-                    if needed := [d for d in ids if store[d].curve25519 not in claimed]:
+                    needed = {
+                        device: key
+                        for device in ids
+                        if (key := store[device].curve25519) not in claimed
+                    }
+                    if needed:
                         missing[user] = needed
                 return missing
 
@@ -421,15 +427,15 @@ class OutboundCrypto:
                 if missing := newly_missing():
                     http_binding.check(self.client)
                     claimed.update(
-                        self.crypto.olm.device_store[user][device].curve25519
-                        for user, devices in missing.items()
-                        for device in devices
+                        key for devices in missing.values() for key in devices.values()
                     )
                     await self.keys_claim(missing)
                 async with self.session._crypto_lock:
                     http_binding.check(self.client)
                     await self._finish_pending(http_binding)
                     if newly_missing():
+                        # Replay or maintenance may have found a device. Claim in
+                        # its own lock turn so maintenance can run before sharing.
                         continue
                     olm = self.crypto.olm
                     shared_with: set[tuple[str, str]] = set()
