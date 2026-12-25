@@ -76,7 +76,8 @@ def decrypt_and_read(infile: str, passphrase: str) -> bytes:
 def _derive_key(passphrase: bytes, salt: bytes, count: int) -> bytes:
     if not 0 < count <= _MAX_ROUNDS:
         raise ValueError("Invalid key export round count.")
-    return PBKDF2(passphrase, salt, 64, count, hmac_hash_module=SHA512)
+    # PyCryptodome accepts bytes; its stub only declares str.
+    return PBKDF2(passphrase, salt, 64, count, hmac_hash_module=SHA512)  # type: ignore[arg-type]
 
 
 def encrypt(data: bytes, passphrase: str, count: int = 100000):

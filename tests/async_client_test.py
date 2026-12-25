@@ -157,6 +157,7 @@ from nio.api import (
 )
 from nio.client.async_client import connect_wrapper, on_request_chunk_sent
 from nio.crypto import OlmDevice, Session, decrypt_attachment
+from nio.crypto.key_export import encrypt_and_save
 from nio.responses import (
     PublicRoom,
     _ErrorWithRoomId,
@@ -2281,6 +2282,30 @@ class TestClass:
         assert await target.import_keys(file, "pass") == 17
         assert seen_at_yield == [8]
         assert len(list(target.store.load_inbound_group_sessions())) == 17
+
+    async def test_key_import_preserves_the_original_session_scope(
+        self, async_client, tempdir
+    ):
+        await async_client.receive_response(
+            LoginResponse.from_dict(self.login_response)
+        )
+        async_client.olm.create_outbound_group_session(TEST_ROOM_ID)
+        (original,) = async_client.olm.inbound_group_store
+        export = {
+            "algorithm": "m.megolm.v1.aes-sha2",
+            "session_key": original.export_session(0),
+            "room_id": "!another:example.org",
+            "sender_key": original.sender_key,
+            "sender_claimed_keys": {"ed25519": original.ed25519},
+            "forwarding_curve25519_key_chain": [],
+        }
+        file = path.join(tempdir, "keys_file")
+        encrypt_and_save(json.dumps([export]).encode(), file, "pass", count=10)
+
+        assert await async_client.import_keys(file, "pass") == 1
+        assert list(async_client.olm.inbound_group_store) == [original]
+        (stored,) = async_client.store.load_inbound_group_sessions()
+        assert stored.room_id == TEST_ROOM_ID
 
     async def test_room_create(self, async_client, aioresponse):
         aioresponse.post(

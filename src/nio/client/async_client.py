@@ -3192,7 +3192,9 @@ class AsyncClient(Client):
             for batch in batched(sessions, 8):
                 with self.store.database.atomic():
                     for session in batch:
-                        self.olm.merge_inbound_group_session(session)
+                        # SQLite has only one persistent slot for each session ID.
+                        if not self.olm.inbound_group_store.has_other_origin(session):
+                            self.olm.merge_inbound_group_session(session)
                 await asyncio.sleep(0)
         else:
             await durable._make_durable()
