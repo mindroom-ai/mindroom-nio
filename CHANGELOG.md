@@ -2,9 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## 1.5.1
 
-- Speed up room-key exports and imports with native PBKDF2, support UTF-8 passphrases, and reject malformed exports without logging their contents. Async imports return the number of keys read and yield between small SQLite batches outside durable sync.
+- Import and export room keys much faster: derive the key with PyCryptodome's native PBKDF2. Outside durable sync, `AsyncClient.import_keys()` saves in small batches and lets other tasks run in between. It returns the number of keys read from the file (#136).
+- Read export passphrases as UTF-8, as the Matrix specification requires. Exports that an older version wrote with a non-ASCII passphrase can no longer be opened (#136).
+- Skip exported keys without a signing key instead of refusing the whole file, refuse exports that ask for more than 10,000,000 rounds, and keep the contents of a malformed export out of logs and errors (#136).
 
 ## 1.5.0
 
