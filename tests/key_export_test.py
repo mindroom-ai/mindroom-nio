@@ -121,9 +121,10 @@ class TestClass:
         olm.export_keys(file, "pass", count=10)
         (good,) = json.loads(decrypt_and_read(file, "pass"))
         skipped = {**good, "sender_claimed_keys": claimed_keys}
-        encrypt_and_save(json.dumps([skipped, good]).encode(), file, "pass", count=10)
+        mixed = str(tmp_path / "mixed")
+        encrypt_and_save(json.dumps([skipped, good]).encode(), mixed, "pass", count=10)
 
-        (session,) = Olm.import_keys_static(file, "pass")
+        (session,) = Olm.import_keys_static(mixed, "pass")
         assert session.id == olm.outbound_group_sessions[TEST_ROOM].id
 
     def test_unencrypted_import(self, tempdir):
