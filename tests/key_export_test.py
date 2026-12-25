@@ -112,6 +112,20 @@ class TestClass:
             TEST_ROOM, olm.account.identity_keys["curve25519"], out_session.id
         )
 
+    @pytest.mark.parametrize("claimed_keys", [{}, None, [], {"ed25519": 1}])
+    def test_skips_entries_without_a_claimed_signing_key(self, tmp_path, claimed_keys):
+        store = DefaultStore("alice", "DEVICEID", str(tmp_path), "")
+        olm = Olm("alice", "DEVICEID", store)
+        olm.create_outbound_group_session(TEST_ROOM)
+        file = str(tmp_path / "keys")
+        olm.export_keys(file, "pass", count=10)
+        (good,) = json.loads(decrypt_and_read(file, "pass"))
+        skipped = {**good, "sender_claimed_keys": claimed_keys}
+        encrypt_and_save(json.dumps([skipped, good]).encode(), file, "pass", count=10)
+
+        (session,) = Olm.import_keys_static(file, "pass")
+        assert session.id == olm.outbound_group_sessions[TEST_ROOM].id
+
     def test_unencrypted_import(self, tempdir):
         device_id = "DEVICEID"
         file = Path(tempdir, "keys_file")
@@ -140,7 +154,12 @@ class TestClass:
             {"sessions": [{"session_key": "private-test-value"}]},
             "private-test-value",
             ["private-test-value"],
-            [{"session_key": "private-test-value", "sender_claimed_keys": {}}],
+            [
+                {
+                    "session_key": "private-test-value",
+                    "sender_claimed_keys": {"ed25519": "example"},
+                }
+            ],
         ],
     )
     def test_invalid_json_schema(self, tmp_path, caplog, payload):

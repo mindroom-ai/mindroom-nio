@@ -17,7 +17,7 @@ import sqlite3
 import threading
 import weakref
 from collections.abc import Iterable
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -102,12 +102,11 @@ def use_database_atomic(fn):
 
     @wraps(fn)
     def inner(self, *args, **kwargs):
-        with self.database.bind_ctx(self.models, bind_refs=False, bind_backrefs=False):
-            if isinstance(self.database, SqliteQueueDatabase):
-                return fn(self, *args, **kwargs)
-            # Reserve the writer before reads can conflict with the sync worker.
-            with self.database.atomic("IMMEDIATE"):
-                return fn(self, *args, **kwargs)
+        with (
+            self.database.bind_ctx(self.models, bind_refs=False, bind_backrefs=False),
+            self._write_transaction(),
+        ):
+            return fn(self, *args, **kwargs)
 
     return inner
 
@@ -148,6 +147,12 @@ class MatrixStore:
     database_name: str = ""
     database_path: str = field(init=False)
     database: SqliteDatabase = field(init=False)
+
+    def _write_transaction(self) -> AbstractContextManager[object]:
+        if isinstance(self.database, SqliteQueueDatabase):
+            return nullcontext()
+        # Reserve the writer before reads can conflict with another connection.
+        return self.database.atomic("IMMEDIATE")
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -600,11 +605,8 @@ class MatrixStore:
                     fields=[EncryptedRooms.room_id, EncryptedRooms.account],
                 ).on_conflict_ignore().execute(self.database)
 
-        if isinstance(self.database, SqliteQueueDatabase):
+        with self._write_transaction():
             save()
-        else:
-            with self.database.atomic("IMMEDIATE"):
-                save()
 
     @use_database_atomic
     def save_sync_token(self, token: str) -> None:

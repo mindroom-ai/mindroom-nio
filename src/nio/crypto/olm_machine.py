@@ -2214,7 +2214,12 @@ class Olm:
                 not isinstance(session, dict) for session in session_list_all
             ):
                 raise ValueError
-            session_list = [s for s in session_list_all if "sender_claimed_keys" in s]
+            session_list = [
+                session
+                for session in session_list_all
+                if isinstance(claimed := session.get("sender_claimed_keys"), dict)
+                and isinstance(claimed.get("ed25519"), str)
+            ]
             validate_json(session_list, Schemas.megolm_key_import)
         except (ValueError, RecursionError, ValidationError, SchemaError):
             message = "Could not read the Matrix key export."

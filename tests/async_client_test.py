@@ -3,7 +3,9 @@ import inspect
 import json
 import math
 import re
+import sqlite3
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from os import path
 from pathlib import Path
@@ -21,6 +23,7 @@ from aiohttp import (
 )
 from aioresponses import CallbackResult, aioresponses
 from helpers import faker
+from playhouse.sqliteq import SqliteQueueDatabase
 
 from nio import (
     AsyncClient,
@@ -2275,6 +2278,12 @@ class TestClass:
             assert database.in_transaction()
             saved += 1
             if saved == 1:
+                # The batch must reserve the writer before the store reads it.
+                with closing(sqlite3.connect(database.database, timeout=0)) as peer:
+                    with pytest.raises(
+                        sqlite3.OperationalError, match="database is locked"
+                    ):
+                        peer.execute("BEGIN IMMEDIATE")
                 asyncio.get_running_loop().call_soon(observe_batch)
             save(session)
 
@@ -2282,6 +2291,42 @@ class TestClass:
         assert await target.import_keys(file, "pass") == 17
         assert seen_at_yield == [8]
         assert len(list(target.store.load_inbound_group_sessions())) == 17
+
+    async def test_key_import_with_a_queue_store(self, async_client, tempdir):
+        class QueueStore(SqliteStore):
+            def _create_database(self):
+                return SqliteQueueDatabase(
+                    self.database_path, pragmas={"foreign_keys": 1}
+                )
+
+        await async_client.receive_response(
+            LoginResponse.from_dict(self.login_response)
+        )
+        async_client.olm.create_outbound_group_session(TEST_ROOM_ID)
+        file = path.join(tempdir, "keys_file")
+        await async_client.export_keys(file, "pass", count=10)
+
+        seed = AsyncClient(
+            "https://example.org",
+            ALICE_ID,
+            store_path=tempdir,
+            config=AsyncClientConfig(store=SqliteStore),
+        )
+        seed.restore_login(ALICE_ID, "QUEUED", "token")
+        seed.store.database.close()
+        target = AsyncClient(
+            "https://example.org",
+            ALICE_ID,
+            store_path=tempdir,
+            config=AsyncClientConfig(store=QueueStore),
+        )
+        try:
+            target.restore_login(ALICE_ID, "QUEUED", "token")
+            assert await target.import_keys(file, "pass") == 1
+            assert len(list(target.store.load_inbound_group_sessions())) == 1
+        finally:
+            target.store.database.stop()
+            target.store.database.close()
 
     async def test_key_import_preserves_the_original_session_scope(
         self, async_client, tempdir

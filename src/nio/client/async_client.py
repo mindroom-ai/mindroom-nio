@@ -3190,7 +3190,7 @@ class AsyncClient(Client):
         durable = self._durable_session
         if durable is None:
             for batch in batched(sessions, 8):
-                with self.store.database.atomic():
+                with self.store._write_transaction():
                     for session in batch:
                         # SQLite has only one persistent slot for each session ID.
                         if not self.olm.inbound_group_store.has_other_origin(session):
