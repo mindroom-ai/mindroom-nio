@@ -9,7 +9,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from base64 import b64decode
-from contextlib import suppress
 from hmac import compare_digest
 from pathlib import Path
 
@@ -128,17 +127,9 @@ def decrypt(encrypted_payload: str, passphrase: str):
     encrypted_data = decoded_payload[37:-32]
     expected_hmac = decoded_payload[-32:]
 
-    passwords = [passphrase.encode()]
-    if not passphrase.isascii():
-        # Older nio exports used PyCryptodome's default Latin-1 encoding.
-        with suppress(UnicodeEncodeError):
-            passwords.append(passphrase.encode("latin-1"))
-    for password in passwords:
-        derived_key = _derive_key(password, salt, count)
-        hmac = HMAC.new(derived_key[32:], decoded_payload[:-32], SHA256).digest()
-        if compare_digest(hmac, expected_hmac):
-            break
-    else:
+    derived_key = _derive_key(passphrase.encode(), salt, count)
+    hmac = HMAC.new(derived_key[32:], decoded_payload[:-32], SHA256).digest()
+    if not compare_digest(hmac, expected_hmac):
         raise ValueError("HMAC check failed for encrypted payload.")
 
     aes_key = derived_key[:32]

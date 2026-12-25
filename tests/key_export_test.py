@@ -50,12 +50,6 @@ class TestClass:
         assert (
             decrypt(encrypt(b"example", "test 🔑", count=10), "test 🔑") == b"example"
         )
-        # An export written by nio before it encoded passphrases as UTF-8.
-        legacy = (
-            "AR5PkI2lCt9InaPsVomSW/eOlleJcN1gNWmLmRRTeGKWAAAACiyMR04e5x8pfknbt4"
-            "ikkYr8j/gfMoMRqSh0iMSv60ZtQ/pOe0NMjA"
-        )
-        assert decrypt(legacy, "Tést") == b"example"
 
     @pytest.mark.parametrize("count", [0, 10_000_001])
     def test_refuses_unsafe_round_counts_before_derivation(self, monkeypatch, count):
