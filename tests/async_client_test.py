@@ -2235,7 +2235,8 @@ class TestClass:
         alice_client.user_id = ALICE_ID
         alice_client.load_store()
 
-        await alice_client.import_keys(file, "pass")
+        assert await alice_client.import_keys(file, "pass") == 1
+        assert await alice_client.import_keys(file, "pass") == 1
 
         imported_session = alice_client.olm.inbound_group_store.get(
             TEST_ROOM_ID,
@@ -2244,6 +2245,42 @@ class TestClass:
         )
 
         assert imported_session.id == out_session.id
+
+    async def test_key_import_commits_batches_and_yields(
+        self, async_client, tempdir, monkeypatch
+    ):
+        await async_client.receive_response(
+            LoginResponse.from_dict(self.login_response)
+        )
+        for i in range(17):
+            async_client.olm.create_outbound_group_session(f"!room{i}:example.org")
+        file = path.join(tempdir, "keys_file")
+        await async_client.export_keys(file, "pass", count=10)
+
+        target = AsyncClient("https://example.org", "alice", ALICE_DEVICE_ID, tempdir)
+        target.user_id = ALICE_ID
+        target.load_store()
+        database = target.store.database
+        save = target.store.save_inbound_group_session
+        saved = 0
+        seen_at_yield = []
+
+        def observe_batch():
+            assert not database.in_transaction()
+            seen_at_yield.append(saved)
+
+        def record_save(session):
+            nonlocal saved
+            assert database.in_transaction()
+            saved += 1
+            if saved == 1:
+                asyncio.get_running_loop().call_soon(observe_batch)
+            save(session)
+
+        monkeypatch.setattr(target.store, "save_inbound_group_session", record_save)
+        assert await target.import_keys(file, "pass") == 17
+        assert seen_at_yield == [8]
+        assert len(list(target.store.load_inbound_group_sessions())) == 17
 
     async def test_room_create(self, async_client, aioresponse):
         aioresponse.post(
