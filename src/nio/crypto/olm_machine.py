@@ -19,7 +19,6 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from copy import copy
 from datetime import datetime, timedelta
-from json.decoder import JSONDecodeError
 from typing import Any
 
 import vodozemac
@@ -2201,8 +2200,8 @@ class Olm:
                 forwarding_chain,
                 shared_history=shared_history,
             )
-        except vodozemac.SessionKeyDecodeException as e:
-            logger.warning(f"Error importing inbound group session: {e}")
+        except vodozemac.SessionKeyDecodeException:
+            logger.warning("Error importing inbound group session.")
             return None
 
     @staticmethod
@@ -2210,29 +2209,22 @@ class Olm:
         sessions = []
 
         try:
-            data = decrypt_and_read(infile, passphrase)
-        except ValueError as e:
-            raise EncryptionError(e)
-
-        try:
-            session_list_all = json.loads(data)
-        except JSONDecodeError as e:
-            raise EncryptionError(f"Error parsing key file: {str(e)}")
-
-        session_list = []
-        missing = False
-
-        for session in session_list_all:
-            if "sender_claimed_keys" in session:
-                session_list.append(session)
-            else:
-                missing = True
-
-        try:
+            session_list_all = json.loads(decrypt_and_read(infile, passphrase))
+            if not isinstance(session_list_all, list) or any(
+                not isinstance(session, dict) for session in session_list_all
+            ):
+                raise ValueError
+            session_list = [
+                session
+                for session in session_list_all
+                if isinstance(claimed := session.get("sender_claimed_keys"), dict)
+                and isinstance(claimed.get("ed25519"), str)
+            ]
             validate_json(session_list, Schemas.megolm_key_import)
-        except (ValidationError, SchemaError) as e:
-            logger.warning(e)
-            raise EncryptionError(f"Error parsing key file: {str(e)}")
+        except (ValueError, RecursionError, ValidationError, SchemaError):
+            message = "Could not read the Matrix key export."
+            logger.warning(message)
+            raise EncryptionError(message) from None
 
         for session_dict in session_list:
             if session_dict["algorithm"] != Olm._megolm_algorithm:
@@ -2248,17 +2240,11 @@ class Olm:
                 is_shared_history(session_dict),
             )
 
-            if not session:
-                missing = False
-                continue
+            if session:
+                sessions.append(session)
 
-            sessions.append(session)
-
-        if missing:
-            total = len(session_list_all)
-            imported = len(session_list_all) - len(sessions)
-
-            logger.warning(f"Warning! Could only import {imported} out of {total} keys")
+        if len(sessions) != len(session_list_all):
+            logger.warning("Could not import every room key in the export.")
 
         return sessions
 

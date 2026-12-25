@@ -32,10 +32,10 @@ from collections.abc import (
     Iterator,
     Sequence,
 )
-from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial, wraps
+from itertools import batched
 from json.decoder import JSONDecodeError
 from pathlib import Path
 from ssl import SSLContext
@@ -3162,7 +3162,7 @@ class AsyncClient(Client):
         await loop.run_in_executor(None, export_keys)
 
     @store_loaded
-    async def import_keys(self, infile: str, passphrase: str):
+    async def import_keys(self, infile: str, passphrase: str) -> int:
         """Import Megolm decryption keys.
 
         The keys will be added to the current instance as well as written to
@@ -3171,6 +3171,8 @@ class AsyncClient(Client):
         Args:
             infile (str): The file containing the keys.
             passphrase (str): The decryption passphrase.
+
+        Returns the number of keys read from the file, including keys already held.
 
         Raises `EncryptionError` if the file is invalid or couldn't be
             decrypted.
@@ -3186,17 +3188,23 @@ class AsyncClient(Client):
         sessions = await loop.run_in_executor(None, import_keys)
 
         durable = self._durable_session
-        if durable is not None:
+        if durable is None:
+            for batch in batched(sessions, 8):
+                with self.store._write_transaction():
+                    for session in batch:
+                        # SQLite has only one persistent slot for each session ID.
+                        if not self.olm.inbound_group_store.has_other_origin(session):
+                            self.olm.merge_inbound_group_session(session)
+                await asyncio.sleep(0)
+        else:
             await durable._make_durable()
-        async with (
-            nullcontext()
-            if durable is None
-            else durable._store.async_transaction(
+            async with durable._store.async_transaction(
                 phase="import_keys", on_body_error=durable._poison
-            )
-        ):
-            for session in sessions:
-                self.olm.merge_inbound_group_session(session)
+            ):
+                for session in sessions:
+                    self.olm.merge_inbound_group_session(session)
+
+        return len(sessions)
 
     @logged_in_async
     async def room_create(

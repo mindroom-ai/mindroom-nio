@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Speed up room-key exports and imports with native PBKDF2, support UTF-8 passphrases, and reject malformed exports without logging their contents. Async imports return the number of keys read and yield between small SQLite batches outside durable sync.
+
 ## 1.5.0
 
 - Durable sync can send and import Matrix encrypted room history at invitation time. `AsyncClient.room_invite()` accepts an optional `reason`; a failed history share does not stop the invite. To import history, accept the invite with `DurableSync.change_membership()`, not `AsyncClient.join()`. Use `RecordKind.ROOM_HISTORY` and `DurableSync.wait_for_room_history()` to refresh history after import. Messages decrypted with imported bundle keys are not verified and expose `key_shared_by` (#130).
