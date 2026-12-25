@@ -8,6 +8,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from base64 import b64decode
+from contextlib import suppress
+from hmac import compare_digest
 from pathlib import Path
 
 from Crypto import Random
@@ -15,12 +18,13 @@ from Crypto.Cipher import AES
 from Crypto.Hash import HMAC, SHA256, SHA512
 from Crypto.Protocol.KDF import PBKDF2
 from Crypto.Util import Counter
-from unpaddedbase64 import decode_base64, encode_base64
+from unpaddedbase64 import encode_base64
 
 from .._atomic_write import atomic_write
 
 HEADER = "-----BEGIN MEGOLM SESSION DATA-----"
 FOOTER = "-----END MEGOLM SESSION DATA-----"
+_MAX_ROUNDS = 10_000_000
 
 
 def encrypt_and_save(data: bytes, outfile: str, passphrase: str, count: int = 100000):
@@ -59,7 +63,9 @@ def decrypt_and_read(infile: str, passphrase: str) -> bytes:
         FileNotFoundError if the file was not found.
 
     """
-    encrypted_data = Path(infile).read_text().replace("\n", "")
+    encrypted_data = "".join(
+        Path(infile).read_text(encoding="utf-8").strip().splitlines()
+    )
 
     if not encrypted_data.startswith(HEADER) or not encrypted_data.endswith(FOOTER):
         raise ValueError("Wrong file format.")
@@ -67,16 +73,17 @@ def decrypt_and_read(infile: str, passphrase: str) -> bytes:
     return decrypt(encrypted_data.removeprefix(HEADER).removesuffix(FOOTER), passphrase)
 
 
-def prf(passphrase, salt):
-    """HMAC-SHA-512 pseudorandom function."""
-    return HMAC.new(passphrase, salt, SHA512).digest()
+def _derive_key(passphrase: bytes, salt: bytes, count: int) -> bytes:
+    if not 0 < count <= _MAX_ROUNDS:
+        raise ValueError("Invalid key export round count.")
+    return PBKDF2(passphrase, salt, 64, count, hmac_hash_module=SHA512)
 
 
 def encrypt(data: bytes, passphrase: str, count: int = 100000):
     # 128 bits salt
     salt = Random.new().read(16)
     # 512 bits derived key
-    derived_key = PBKDF2(passphrase, salt, 64, count, prf)  # type: ignore
+    derived_key = _derive_key(passphrase.encode(), salt, count)
     aes_key = derived_key[:32]
     hmac_key = derived_key[32:64]
 
@@ -104,13 +111,13 @@ def encrypt(data: bytes, passphrase: str, count: int = 100000):
 
 
 def decrypt(encrypted_payload: str, passphrase: str):
-    decoded_payload = decode_base64(encrypted_payload)
+    decoded_payload = b64decode(
+        encrypted_payload + "=" * (-len(encrypted_payload) % 4), validate=True
+    )
+    if len(decoded_payload) < 69:
+        raise ValueError("Truncated key export.")
 
     version = decoded_payload[0]
-
-    if isinstance(version, str):
-        version = ord(version)
-
     if version != 1:
         raise ValueError("Unsupported export format version.")
 
@@ -120,15 +127,20 @@ def decrypt(encrypted_payload: str, passphrase: str):
     encrypted_data = decoded_payload[37:-32]
     expected_hmac = decoded_payload[-32:]
 
-    derived_key = PBKDF2(passphrase, salt, 64, count, prf)  # type: ignore
-    aes_key = derived_key[:32]
-    hmac_key = derived_key[32:64]
-
-    hmac = HMAC.new(hmac_key, decoded_payload[:-32], SHA256).digest()
-
-    if hmac != expected_hmac:
+    passwords = [passphrase.encode()]
+    if not passphrase.isascii():
+        # Older nio exports used PyCryptodome's default Latin-1 encoding.
+        with suppress(UnicodeEncodeError):
+            passwords.append(passphrase.encode("latin-1"))
+    for password in passwords:
+        derived_key = _derive_key(password, salt, count)
+        hmac = HMAC.new(derived_key[32:], decoded_payload[:-32], SHA256).digest()
+        if compare_digest(hmac, expected_hmac):
+            break
+    else:
         raise ValueError("HMAC check failed for encrypted payload.")
 
+    aes_key = derived_key[:32]
     ctr = Counter.new(128, initial_value=iv)
     cipher = AES.new(aes_key, AES.MODE_CTR, counter=ctr)
     return cipher.decrypt(encrypted_data)
