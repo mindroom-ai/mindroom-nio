@@ -275,6 +275,7 @@ async def test_volatile_rechecks_after_intervening_commit(replies, monkeypatch, 
             @asynccontextmanager
             async def intervening_commit():
                 nonlocal release
+                monkeypatch.setattr(owner._outbound, "async_transaction", transaction)
                 if change == "delete":
                     async with transaction():
                         yield
