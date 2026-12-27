@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from .._json_copy import decode_event_json
 from ..api import Api
@@ -51,24 +52,9 @@ class OutboundCrypto:
         self.member_cache: dict[str, list[str] | None] = {}
         self.maintenance_due = self.client.should_claim_keys
         self._unsent_check: tuple[CryptoRequest, Callable[[], None]] | None = None
-        self._volatile_semaphores: dict[str, tuple[asyncio.Semaphore, int]] = {}
-
-    @asynccontextmanager
-    async def _volatile_slot(self, curve25519: str) -> AsyncIterator[None]:
-        slots = self._volatile_semaphores
-        if curve25519 not in slots:
-            slots[curve25519] = asyncio.Semaphore(_VOLATILE_MAX_PER_DEVICE), 0
-        semaphore, count = slots[curve25519]
-        slots[curve25519] = semaphore, count + 1
-        try:
-            async with semaphore:
-                yield
-        finally:
-            _, count = slots[curve25519]
-            if count == 1:
-                del slots[curve25519]
-            else:
-                slots[curve25519] = semaphore, count - 1
+        self._volatile_semaphores: WeakValueDictionary[str, asyncio.Semaphore] = (
+            WeakValueDictionary()
+        )
 
     def invalidate_users(self, users: Iterable[str]) -> None:
         changed = set(users)
@@ -345,9 +331,10 @@ class OutboundCrypto:
                     "encrypted to-device recipient changed before sending"
                 )
 
-        async with self._volatile_slot(curve25519):
-            http_binding.check(self.client)
-            await self.session._make_durable()
+        semaphore = self._volatile_semaphores.setdefault(
+            curve25519, asyncio.Semaphore(_VOLATILE_MAX_PER_DEVICE)
+        )
+        async with semaphore:
             http_binding.check(self.client)
             encrypted = None
             async with self.async_transaction():

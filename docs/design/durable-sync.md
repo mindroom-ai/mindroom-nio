@@ -265,7 +265,7 @@ For short-lived replies to a just-authenticated device, `encrypted_to_device(vol
 The fast path FULL-commits the Olm ratchet before HTTP but does not retain the request, so a crash does not roll back the ratchet or cause the reply to be replayed.
 Each transport attempt checks the client and recipient before sending, and retries reuse the same ciphertext and generated transaction ID.
 An explicit `tx_id` is not allowed, and ordinary clients keep their existing queried path.
-An unknown device, missing or wedged Olm session, dirty or retained key query for the user, or retained to-device send targeting the device causes fallback to the regular durable path.
+An unknown device, missing or wedged Olm session, dirty or retained key query for the user, or queued or retained to-device message targeting the device causes fallback to the regular durable path.
 A locally deleted, blacklisted, or mismatched device is refused instead.
 The local device store can be stale, especially for peers that share no encrypted room with the client, so use the regular path if fresh server-side identity is required.
 The fast path caps concurrent sends at 24 per Curve25519 key, but the cap does not limit how far a delayed reply can fall behind newer sends.

@@ -101,57 +101,52 @@ async def test_volatile_bypasses_pending_http_and_survives_restart(
         )
         return peer_olm.decrypt_event(event).source["content"]["value"]
 
-    async with replies() as (client, owner, reply):
+    async with replies() as (_, owner, reply):
         monkeypatch.setattr(owner._transport, "request", http)
         with owner._store.transaction():
             retained = owner._crypto.enqueue_query({USER})
-        curve25519 = client.olm.device_store[PEER]["OTHER"].curve25519
         async with owner._crypto_lock, asyncio.timeout(5), asyncio.TaskGroup() as tasks:
-            batch = [tasks.create_task(reply(notice(i))) for i in range(24)]
+            for i in range(24):
+                tasks.create_task(reply(notice(i)))
             await ready.wait()
+            ratchet = saved_session(owner)
             waiter = tasks.create_task(reply(notice(24)))
+            tasks.create_task(reply(notice(25)))
             await asyncio.sleep(0)
-            semaphore, count = owner._outbound._volatile_semaphores[curve25519]
-            assert semaphore.locked() and count == 25 and len(seen) == 24
+            await owner._make_durable()
+            assert len(seen) == 24 and saved_session(owner) == ratchet
             waiter.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await waiter
             release.set()
-        assert all(isinstance(task.result(), ToDeviceResponse) for task in batch)
-        assert {decrypt(content) for _, content in reversed(seen)} == set(range(24))
+        assert {decrypt(content) for _, content in reversed(seen)} == {*range(24), 25}
         ratchet = saved_session(owner)
-        assert not owner._outbound._volatile_semaphores
         assert owner._crypto._pending()[0] == retained
     async with replies(seed=False) as (_, owner, reply):
         assert saved_session(owner) == ratchet
         assert owner._crypto._pending()[0] == retained
         monkeypatch.setattr(owner._transport, "request", http)
-        await reply(notice(25))
-        assert decrypt(seen[-1][1]) == 25
-        assert len({path for path, _ in seen}) == len(seen) == 25
+        await reply(notice(26))
+        assert decrypt(seen[-1][1]) == 26
+        assert len({path for path, _ in seen}) == len(seen) == 26
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "reason",
-    [
-        "unknown",
-        "no_session",
-        "dirty",
-        "query",
-        "late_query",
-        "wedged",
-        "to_device",
-        "wildcard",
-    ],
+    "unknown no_session dirty query late_query wedged to_device wildcard queued".split(),
 )
 async def test_volatile_fallback(replies, peer, monkeypatch, reason):
     sent = []
     _, keys = peer
+    blocked, resume = asyncio.Event(), asyncio.Event()
 
     async def http(method, path, body, **kwargs):
         assert not kwargs
         sent.append(path)
+        if reason == "queued" and "/org.example.notice/" in path:
+            blocked.set()
+            await resume.wait()
         if "/keys/query" in path:
             return json.dumps(query_body(keys)).encode()
         if "/keys/claim" in path:
@@ -159,11 +154,8 @@ async def test_volatile_fallback(replies, peer, monkeypatch, reason):
             return json.dumps({"one_time_keys": {PEER: {"OTHER": key}}}).encode()
         return b"{}"
 
-    async with replies(seed=reason not in {"unknown", "no_session"}) as (
-        client,
-        owner,
-        reply,
-    ):
+    seed = reason not in {"unknown", "no_session"}
+    async with replies(seed=seed) as (client, owner, reply), asyncio.timeout(5):
         olm, crypto = client.olm, owner._crypto
         with owner._store.transaction():
             if reason == "no_session":
@@ -177,14 +169,12 @@ async def test_volatile_fallback(replies, peer, monkeypatch, reason):
                     assert PEER not in olm.users_for_key_query
             elif reason == "wedged":
                 olm.wedged_devices.append(olm.device_store[PEER]["OTHER"])
-            elif reason in {"to_device", "wildcard"}:
+            elif reason in {"to_device", "wildcard", "queued"}:
+                user = USER if reason == "queued" else PEER
+                device_id = "*" if reason == "wildcard" else "OTHER"
+                olm.account.shared = True  # No unrelated key upload in maintenance.
                 crypto.enqueue_to_device(
-                    "org.example.notice",
-                    {
-                        "messages": {
-                            PEER: {"*" if reason == "wildcard" else "OTHER": {}}
-                        }
-                    },
+                    "org.example.notice", {"messages": {user: {device_id: {}}}}
                 )
         if reason == "late_query":
             original = owner._outbound.async_transaction
@@ -197,11 +187,23 @@ async def test_volatile_fallback(replies, peer, monkeypatch, reason):
 
             monkeypatch.setattr(owner._outbound, "async_transaction", transaction)
         monkeypatch.setattr(owner._transport, "request", http)
-        assert isinstance(await reply(notice()), ToDeviceResponse)
+        async with asyncio.TaskGroup() as tasks:
+            if reason == "queued":
+                tasks.create_task(owner._maintain_crypto())
+                await blocked.wait()
+                device = olm.device_store[PEER]["OTHER"]
+                with owner._store.transaction():
+                    olm._queue_dummy_message(
+                        olm.session_store.get(device.curve25519), device
+                    )
+                asyncio.get_running_loop().call_soon(resume.set)
+            assert isinstance(await reply(notice()), ToDeviceResponse)
         assert any("/keys/query" in path for path in sent)
-        assert "/sendToDevice/m.room.encrypted/" in sent[-1]
+        assert sum("/m.room.encrypted/" in path for path in sent) == (
+            2 if reason == "queued" else 1
+        )
+        assert "/m.room.encrypted/" in sent[-1]
         assert owner._crypto._pending() is None
-        assert not owner._outbound._volatile_semaphores
 
 
 @pytest.mark.asyncio
@@ -243,59 +245,68 @@ async def test_volatile_refusals_and_crypto_failures(replies, monkeypatch, reaso
         with pytest.raises(expected):
             await reply(notice(), **kwargs)
         assert owner.poisoned == (expected is RuntimeError)
-        assert not owner._outbound._volatile_semaphores
         assert client.client_session is None
 
 
 @pytest.mark.asyncio
-async def test_volatile_rechecks_recipient_after_intervening_commit(
-    replies, monkeypatch
-):
+@pytest.mark.parametrize("change", ["delete", "close"])
+async def test_volatile_rechecks_after_intervening_commit(replies, monkeypatch, change):
     async def send(request):
         return web.json_response({})
 
     async with homeserver(None, membership=send) as (url, requests):
-        async with replies(url) as (client, owner, reply), asyncio.timeout(5):
+        async with (
+            replies(url) as (client, owner, reply),
+            asyncio.timeout(5),
+            asyncio.TaskGroup() as tasks,
+        ):
             transaction = owner._outbound.async_transaction
-            writing = None
             release = None
+            device = client.olm.device_store[PEER]["OTHER"]
+
+            async def invalidate():
+                if change == "delete":
+                    device.deleted = True
+                else:
+                    client.olm.users_for_key_query.add(PEER)
+                    await client.close()
+                release.set()
 
             @asynccontextmanager
             async def intervening_commit():
-                nonlocal writing, release
-                async with transaction():
-                    yield
-                # The ratchet is durable, but a newer commit is still pending.
+                nonlocal release
+                if change == "delete":
+                    async with transaction():
+                        yield
                 started, release, _ = held_commit(monkeypatch, owner._store)
-                writing = asyncio.create_task(publish(owner._store))
+                tasks.create_task(publish(owner._store))
                 assert await asyncio.to_thread(started.wait, 5)
-
-                def invalidate_recipient():
-                    client.olm.device_store[PEER]["OTHER"].deleted = True
-                    release.set()
-
-                asyncio.get_running_loop().call_soon(invalidate_recipient)
+                tasks.create_task(invalidate())
+                if change == "close":
+                    async with transaction():
+                        yield
 
             monkeypatch.setattr(
                 owner._outbound, "async_transaction", intervening_commit
             )
             try:
-                with pytest.raises(LocalProtocolError, match="unavailable or blocked"):
+                match = (
+                    "unavailable or blocked" if change == "delete" else "closed before"
+                )
+                with pytest.raises(LocalProtocolError, match=match):
                     await reply(notice())
                 assert not requests
                 assert not owner.poisoned
-                assert not owner._outbound._volatile_semaphores
+                assert client.client_session is None
             finally:
                 if release is not None:
                     release.set()
-                if writing is not None:
-                    await writing
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "action",
-    ["retry", "cancel", "close", "close_owner", "delete", "http_error", "invalid"],
+    "retry cancel close close_owner delete rotate http_error invalid".split(),
 )
 async def test_volatile_http_lifecycle(replies, monkeypatch, action):
     baseline = asyncio.all_tasks()
@@ -334,6 +345,8 @@ async def test_volatile_http_lifecycle(replies, monkeypatch, action):
                         await owner.close()
                     elif action == "delete":
                         client.olm.device_store[PEER]["OTHER"].deleted = True
+                    elif action == "rotate":
+                        client.olm.device_store[PEER]["OTHER"].curve25519 = "new key"
                     resume.set()
                     if action == "retry":
                         await task
@@ -354,7 +367,6 @@ async def test_volatile_http_lifecycle(replies, monkeypatch, action):
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
             assert not owner.poisoned
-            assert not owner._outbound._volatile_semaphores
         async with replies(url, seed=False) as (_, owner, _):
             assert owner._crypto._pending() is None
     assert asyncio.all_tasks() <= baseline

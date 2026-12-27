@@ -48,7 +48,7 @@ Each transport attempt checks the client and recipient before sending, and retri
 Do not pass `tx_id` with `volatile=True`.
 On ordinary clients, `volatile=True` does not change delivery behavior.
 
-Unknown devices, missing or wedged Olm sessions, dirty or retained key queries for the user, and retained to-device requests targeting the device fall back to the regular durable send.
+Unknown devices, missing or wedged Olm sessions, dirty or retained key queries for the user, and queued or retained to-device messages targeting the device fall back to the regular durable send.
 Locally deleted, blacklisted, or mismatched devices are rejected instead.
 The device store can be stale, particularly for peers with no shared encrypted room, so omit `volatile=True` when you need a fresh server-side check.
 Nio caps concurrent volatile sends at 24 per Curve25519 key, but the cap does not limit how far a delayed reply can fall behind newer sends.
