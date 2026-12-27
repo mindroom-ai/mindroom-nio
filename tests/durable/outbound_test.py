@@ -483,7 +483,8 @@ async def test_public_members_http_does_not_block_other_room_or_encrypted_send(
 
 
 @pytest.mark.asyncio
-async def test_durable_close_does_not_wait_on_public_member_read(tmp_path):
+@pytest.mark.parametrize("close_durable", [True, False], ids=["durable", "client"])
+async def test_close_does_not_wait_on_public_member_read(tmp_path, close_durable):
     started, release = asyncio.Event(), asyncio.Event()
 
     async def members(_):
@@ -499,12 +500,15 @@ async def test_durable_close_does_not_wait_on_public_member_read(tmp_path):
         try:
             async with asyncio.timeout(3):
                 await started.wait()
-                await session.close()
+                if close_durable:
+                    await session.close()
+                    message = "durable sync session is poisoned"
+                else:
+                    await nio_client.close()
+                    message = "client was closed before the request was sent"
                 assert not reading.done()
                 release.set()
-                with pytest.raises(
-                    LocalProtocolError, match="durable sync session is poisoned"
-                ):
+                with pytest.raises(LocalProtocolError, match=message):
                     await reading
         finally:
             release.set()

@@ -158,8 +158,7 @@ class Processor:
                             evict = True
                     if invalidate:
                         session.client.invalidate_outbound_session(room_id)
-                    if evict:
-                        session._outbound.invalidate_members(room_id)
+                    session._outbound.invalidate_members(room_id, evict=evict)
                 event_id = getattr(item.event, "source", {}).get("event_id")
                 if isinstance(event_id, str) and event_id in self.suppress_ids.get(
                     room_id, set()

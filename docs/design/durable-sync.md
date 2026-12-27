@@ -262,8 +262,9 @@ For a pinned `encrypted_to_device()` send, discard a retained request known to
 be unsent if its recipient becomes invalid. Once HTTP has started (or the
 attempt status is unknown after restart), retry the exact retained ciphertext.
 
-An attached client's `joined_members()` fetches the current server response without taking the crypto lock or replacing the historical room projection used for recovery.
-An observed membership invalidation during the lookup rejects that lookup; the application may retry.
+An attached client's `joined_members()` fetches the current server response without replacing the historical room projection used for recovery.
+It only takes the crypto lock after HTTP and only if a locked lookup for the same room is still in flight.
+A live member event or other observed recipient invalidation during the lookup rejects a successful response, even if the cache was not evicted; the application may retry.
 The public read does not populate the encryption recipient cache, but discards a cached list if the server refuses the lookup or returns a different recipient set.
 A send overlapping a public read may use the recipient list that was valid before the read completed.
 After eviction, the next send needing the cache performs its own lookup under the crypto lock and rotates the outbound Megolm session before exposing the new cache.

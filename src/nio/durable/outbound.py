@@ -322,31 +322,32 @@ class OutboundCrypto:
             http_binding=http_binding,
         )
 
-    def invalidate_members(self, room_id: str) -> None:
-        self.member_cache.pop(room_id, None)
+    def invalidate_members(self, room_id: str, *, evict: bool = True) -> None:
+        if evict:
+            self.member_cache.pop(room_id, None)
         if room_id in self._member_changes:
             self._member_changes[room_id] += 1
 
     async def joined_members(self, room_id: str) -> JoinedMembersResponse:
-        binding = self.client._http_binding()
         self.session._assert_active()
+        binding = self.client._http_binding()
         change = self._member_changes.setdefault(room_id, 0)
+        error = None
         try:
-            binding.session = await self.client._http_session()
-            response, users = await self._fetch_members(
-                room_id, lambda: binding.check(self.client)
-            )
-        except HttpError:
-            self.session._assert_active()
-            binding.check(self.client)
-            if (
-                self._member_changes[room_id] == change
-                and self.member_cache.get(room_id) is not None
-            ):
-                self.member_cache.pop(room_id)
-            raise
-        await self.session._make_durable()
-        binding.check(self.client)
+            response, users = await self._fetch_members(room_id)
+        except HttpError as exc:
+            error = exc
+        else:
+            await self.session._make_durable()
+        # Only an in-flight lookup could still publish a roster after we return.
+        if room_id in self.member_cache and self.member_cache[room_id] is None:
+            async with self.session._crypto_lock:
+                pass
+        self.session._assert_active()
+        binding.check(self.client)  # A transport retry can reopen the HTTP session.
+        if error is not None:
+            self.member_cache.pop(room_id, None)
+            raise error
         if self._member_changes[room_id] != change:
             raise RoomRecipientsChangedError("room membership changed during lookup")
         cached = self.member_cache.get(room_id)
@@ -355,7 +356,7 @@ class OutboundCrypto:
         return response
 
     async def _fetch_members(
-        self, room_id: str, check: Callable[[], None] | None = None
+        self, room_id: str
     ) -> tuple[JoinedMembersResponse, list[str]]:
         method, path = Api.joined_members("", room_id)
         body = await self.session._transport.request(method, path)
@@ -373,8 +374,6 @@ class OutboundCrypto:
             path = Api._build_path(
                 ["rooms", room_id, "members"], {"membership": "invite"}
             )
-            if check is not None:
-                check()
             reply = json.loads(await self.session._transport.request("GET", path))
             invites = reply.get("chunk") if isinstance(reply, dict) else None
             if not isinstance(invites, list):

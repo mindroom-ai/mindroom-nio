@@ -337,25 +337,117 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
 
 
 @pytest.mark.asyncio
-async def test_public_membership_race_leaves_newer_recipient_cache(tmp_path):
-    started, release = asyncio.Event(), asyncio.Event()
-    newcomer = "@new:example.org"
+@pytest.mark.parametrize("refused", [False, True], ids=["changed", "refused"])
+async def test_public_read_discards_roster_from_inflight_lookup(
+    tmp_path, monkeypatch, refused
+):
+    locked_lookup, release, public_fetched = (asyncio.Event() for _ in range(3))
+    first, departed = "@first:example.org", "@departed:example.org"
+    lookups = 0
+    shares = []
 
     async def http(request):
-        assert request.path.endswith("/joined_members")
-        if not started.is_set():
-            started.set()
-            await release.wait()
-            return web.json_response({"joined": {USER: {}}})
-        return web.json_response({"joined": {USER: {}, newcomer: {}}})
+        nonlocal lookups
+        if request.path.endswith("/joined_members"):
+            lookups += 1
+            if lookups == 1:
+                locked_lookup.set()
+                await release.wait()
+                return web.json_response({"joined": {first: {}, departed: {}}})
+            if lookups == 2 and refused:
+                return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+            return web.json_response({"joined": {first: {}}})
+        if "/sendToDevice/m.room.encrypted/" in request.path:
+            shares.append(set((await request.json())["messages"]))
+            return web.json_response({})
+        assert "/send/m.room.encrypted/" in request.path
+        return web.json_response({"event_id": "$sent"})
 
     async with homeserver(None, membership=http) as (url, _):
         nio_client = client()
         nio_client.homeserver = url
-        session = open_session(tmp_path, nio_client, config=settings())
+        session = open_session(tmp_path, nio_client)
+        nio_client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
+        with session._outbound.transaction():
+            publish_account(nio_client.olm)
+            for user in (first, departed):
+                _, device = queue_dummy(nio_client.olm, user_id=user)
+                nio_client.verify_device(device)
+                nio_client.olm.tracked_users.add(user)
+            nio_client.olm.outgoing_to_device_messages.clear()
+            session._crypto.capture()
+        fetch = session._outbound._fetch_members
+        reading = None
+
+        async def observe_fetch(*args, **kwargs):
+            try:
+                return await fetch(*args, **kwargs)
+            finally:
+                if asyncio.current_task() is reading:
+                    public_fetched.set()
+
+        monkeypatch.setattr(session._outbound, "_fetch_members", observe_fetch)
         try:
-            await session._accept_response(window())
+            async with asyncio.timeout(3):
+                async with asyncio.TaskGroup() as tasks:
+                    tasks.create_task(session._outbound.ensure_members(ROOM))
+                    try:
+                        await locked_lookup.wait()
+                        reading = tasks.create_task(nio_client.joined_members(ROOM))
+                        await public_fetched.wait()
+                    finally:
+                        release.set()
+                result = reading.result()
+                if refused:
+                    assert isinstance(result, JoinedMembersError)
+                    assert result.http_status == 403
+                else:
+                    assert {member.user_id for member in result.members} == {first}
+                await emit_room_event(
+                    nio_client, "room_send", [], {"body": "after read"}, "after-read"
+                )
+                assert shares == [{first}]
+                assert lookups == 3
+        finally:
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("already_invited", [False, True], ids=["new", "invited"])
+async def test_public_membership_race_keeps_recipient_cache(tmp_path, already_invited):
+    started, release = asyncio.Event(), asyncio.Event()
+    newcomer = "@new:example.org"
+    joined = {USER: {}}
+    invites = [member("$invite", "invite", newcomer)] if already_invited else []
+    hold = False
+
+    async def http(request):
+        assert request.path.endswith("/joined_members")
+        reply = web.json_response({"joined": joined})
+        if hold:
+            started.set()
+            await release.wait()
+        return reply
+
+    async def invited(_):
+        return web.json_response({"chunk": invites})
+
+    async with homeserver(None, membership=http, invites=invited) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client, config=settings())
+        cache = session._outbound.member_cache
+        try:
+            await session._accept_response(
+                window(state=[member("$join", "join"), *invites])
+            )
             await settle(session)
+            if already_invited:
+                assert newcomer in nio_client.rooms[ROOM].invited_users
+                await session._outbound.ensure_members(ROOM)
+                cached = cache[ROOM]
+                assert set(cached) == {USER, newcomer}
             async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
 
                 async def read():
@@ -365,6 +457,7 @@ async def test_public_membership_race_leaves_newer_recipient_cache(tmp_path):
                     ):
                         await nio_client.joined_members(ROOM)
 
+                hold = True
                 tasks.create_task(read())
                 try:
                     await started.wait()
@@ -376,12 +469,17 @@ async def test_public_membership_race_leaves_newer_recipient_cache(tmp_path):
                         )
                     )
                     await settle(session)
-                    await session._outbound.ensure_members(ROOM)
-                    cached = session._outbound.member_cache[ROOM]
-                    assert set(cached) == {USER, newcomer}
+                    assert newcomer not in nio_client.rooms[ROOM].invited_users
+                    joined[newcomer] = {}
+                    invites.clear()
+                    if not already_invited:
+                        hold = False
+                        await session._outbound.ensure_members(ROOM)
+                        cached = cache[ROOM]
+                        assert set(cached) == {USER, newcomer}
                 finally:
                     release.set()
-            assert session._outbound.member_cache[ROOM] is cached
+            assert cache[ROOM] is cached
         finally:
             await session.close()
             await nio_client.close()
