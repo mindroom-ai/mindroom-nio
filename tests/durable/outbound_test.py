@@ -21,7 +21,12 @@ from nio.exceptions import (
     OlmUnverifiedDeviceError,
     RoomRecipientsChangedError,
 )
-from nio.responses import JoinedMembersError, KeysQueryResponse, ToDeviceResponse
+from nio.responses import (
+    JoinedMembersError,
+    KeysQueryResponse,
+    RoomSendResponse,
+    ToDeviceResponse,
+)
 from nio.rooms import MatrixRoom
 
 from .client_test import ROOM, USER, client, open_session
@@ -464,12 +469,46 @@ async def test_public_members_http_does_not_block_other_room_or_encrypted_send(
                 )
                 assert isinstance(sent, ToDeviceResponse)
                 assert not reading.done()
-                release.set()
-                assert {member.user_id for member in (await reading).members} == {USER}
+                async with session._crypto_lock:
+                    release.set()
+                    assert {member.user_id for member in (await reading).members} == {
+                        USER
+                    }
         finally:
             release.set()
             if reading is not None:
                 await asyncio.gather(reading, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_durable_close_does_not_wait_on_public_member_read(tmp_path):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def members(_):
+        started.set()
+        await release.wait()
+        return web.json_response({"joined": {USER: {}}})
+
+    async with homeserver(None, membership=members) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        reading = asyncio.create_task(nio_client.joined_members(ROOM))
+        try:
+            async with asyncio.timeout(3):
+                await started.wait()
+                await session.close()
+                assert not reading.done()
+                release.set()
+                with pytest.raises(
+                    LocalProtocolError, match="durable sync session is poisoned"
+                ):
+                    await reading
+        finally:
+            release.set()
+            await asyncio.gather(reading, return_exceptions=True)
             await session.close()
             await nio_client.close()
 
@@ -1116,6 +1155,8 @@ async def test_sync_device_change_queries_cached_recipient_after_successful_quer
                     "failures": {},
                 }
             )
+        if "/send/" in request.path:
+            return web.json_response({"event_id": "$sent"})
         return web.json_response({})
 
     async with homeserver(sync, query=query, membership=http) as (url, _):
@@ -1141,12 +1182,16 @@ async def test_sync_device_change_queries_cached_recipient_after_successful_quer
             session._save_rooms({ROOM: room}, {(ROOM, "@old:example.org")})
             session._crypto.capture()
         await nio_client.joined_members(ROOM)
-        await nio_client.keys_query()
+        assert ROOM not in session._outbound.member_cache
+        assert not queried and not nio_client.olm.users_for_key_query
+        nio_client.verify_device(device)
+        assert isinstance(
+            await nio_client.room_send(ROOM, "m.room.message", {"body": "first"}),
+            RoomSendResponse,
+        )
         assert queried == [{recipient}]
         assert not nio_client.olm.users_for_key_query
         assert recipient in nio_client.olm.tracked_users
-        nio_client.verify_device(device)
-        await nio_client.share_group_session(ROOM)
         assert nio_client.olm.outbound_group_sessions[ROOM].shared
         assert recipient not in room.users
         if restart:

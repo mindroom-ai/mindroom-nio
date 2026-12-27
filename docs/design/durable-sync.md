@@ -262,17 +262,13 @@ For a pinned `encrypted_to_device()` send, discard a retained request known to
 be unsent if its recipient becomes invalid. Once HTTP has started (or the
 attempt status is unknown after restart), retry the exact retained ciphertext.
 
-An attached client's `joined_members()` returns the current server response
-without replacing the historical room projection used for recovery. Outgoing
-encryption keeps only a disposable recipient list, invalidated by observed
-membership changes. It never grants incoming-event authorization. A member
-change during the lookup rejects that lookup; the application may retry.
-Completing a lookup compares the previous recipient set with the fresh set and
-invalidates the outbound Megolm session if they differ or the previous set is
-unknown. The existing crypto owner performs this before exposing the new cache.
-Order and profile changes alone do not rotate keys. A removed recipient's old
-session must not decrypt newly encrypted messages; ciphertext retained before
-the refresh keeps its original retry semantics.
+An attached client's `joined_members()` fetches the current server response without taking the crypto lock or replacing the historical room projection used for recovery.
+An observed membership invalidation during the lookup rejects that lookup; the application may retry.
+The public read does not populate the encryption recipient cache, but discards a cached list if the server refuses the lookup or returns a different recipient set.
+A send overlapping a public read may use the recipient list that was valid before the read completed.
+After eviction, the next send needing the cache performs its own lookup under the crypto lock and rotates the outbound Megolm session before exposing the new cache.
+Order and profile changes alone do not rotate keys.
+Ciphertext retained before the refresh keeps its original retry semantics.
 
 Persist waiting and untrusted interactive key-share requests needed by
 `continue_key_share`, including state required after restart. Test the actual
@@ -566,13 +562,11 @@ leave and ban. Reconciliation uses the final explicit own membership in state
 and timeline when available, falling back to the section only without that
 evidence. It reads the full captured tail before duplicate filtering.
 
-Recipient lookup has a separate, existing authority: a completed durable
-recipient cache permits ordinary encryption and group sharing without pretending
-the historical room projection has a complete member list. An absent or in-flight
-cache does not. Truncated HTTP bodies use the existing bounded connection retry
-policy; cancellation, authorization failures and response-size bounds retain
-their existing behavior. These corrections add no new persisted state, queue,
-public interface or guarantee about exact membership echoes.
+A recipient cache populated by the locked encryption path permits ordinary encryption and group sharing without pretending the historical room projection has a complete member list.
+An absent or in-flight cache does not, and neither it nor a public member lookup grants incoming-event authorization.
+Truncated HTTP bodies use the existing bounded connection retry policy.
+Public lookup cancellation and transport errors do not evict a cached recipient list.
+These corrections add no new persisted state, queue, public interface or guarantee about exact membership echoes.
 
 Exact attribution of the local membership event and counting every intermediate
 cycle within that uncertain interval are not guaranteed. Current state and

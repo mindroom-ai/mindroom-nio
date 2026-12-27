@@ -17,13 +17,12 @@ from nio.exceptions import (
     MembersSyncError,
     RoomRecipientsChangedError,
 )
-from nio.responses import RoomSendResponse
+from nio.responses import JoinedMembersError, KeysQueryResponse, RoomSendResponse
 from nio.rooms import MatrixRoom
 from nio.store import SqliteMemoryStore
 
 from .client_test import ROOM, USER, client, open_session, response
 from .crypto_test import publish_account, queue_dummy
-from .pinned_transport_test import PEER
 from .recovery_test import limited, member
 from .runner_test import homeserver
 from .sliding_test import settings, settle, window
@@ -77,218 +76,6 @@ def inbound_room_key(account, share_message):
 
 
 @pytest.mark.asyncio
-async def test_public_member_reads_in_same_room_reject_only_pre_change_result(tmp_path):
-    old_lookup, release = asyncio.Event(), asyncio.Event()
-    new_user = "@new:example.org"
-    joined = {USER}
-
-    async def http(request):
-        assert request.path.endswith("/joined_members")
-        snapshot = {user: {} for user in joined}
-        if not old_lookup.is_set():
-            old_lookup.set()
-            await release.wait()
-        return web.json_response({"joined": snapshot})
-
-    async with homeserver(None, membership=http) as (url, _):
-        nio_client = client()
-        nio_client.homeserver = url
-        session = open_session(tmp_path, nio_client, config=settings())
-        tasks = []
-        try:
-            async with asyncio.timeout(3):
-                await session._accept_response(window(state=[member("$join", "join")]))
-                await settle(session)
-                reading = asyncio.create_task(nio_client.joined_members(ROOM))
-                tasks.append(reading)
-                await old_lookup.wait()
-                joined.add(new_user)
-                await session._accept_response(
-                    window(
-                        pos="p2",
-                        initial=False,
-                        state=[member("$new", "join", new_user)],
-                    )
-                )
-                await settle(session)
-                fresh = asyncio.create_task(nio_client.joined_members(ROOM))
-                tasks.append(fresh)
-                release.set()
-                with pytest.raises(
-                    RoomRecipientsChangedError,
-                    match="^room membership changed during lookup$",
-                ):
-                    await reading
-                assert {member.user_id for member in (await fresh).members} == joined
-                assert set(session._outbound.member_cache[ROOM]) == joined
-        finally:
-            release.set()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await session.close()
-            await nio_client.close()
-
-
-@pytest.mark.asyncio
-async def test_second_public_member_refresh_publishes_changed_roster(tmp_path):
-    first_http, second_started = asyncio.Event(), asyncio.Event()
-    release_first, release_second = asyncio.Event(), asyncio.Event()
-    joined = {USER, PEER}
-    lookups = 0
-
-    async def http(request):
-        nonlocal lookups
-        assert request.path.endswith("/joined_members")
-        lookups += 1
-        snapshot = {user: {} for user in joined}
-        if lookups == 2:
-            first_http.set()
-            await release_first.wait()
-        elif lookups == 3:
-            await release_second.wait()
-        return web.json_response({"joined": snapshot})
-
-    async with homeserver(None, membership=http) as (url, _):
-        nio_client = client()
-        nio_client.homeserver = url
-        session = open_session(tmp_path, nio_client)
-        tasks = []
-
-        async def read_again():
-            second_started.set()
-            return await nio_client.joined_members(ROOM)
-
-        try:
-            async with asyncio.timeout(3):
-                await nio_client.joined_members(ROOM)
-                first = asyncio.create_task(nio_client.joined_members(ROOM))
-                tasks.append(first)
-                await first_http.wait()
-                joined.remove(PEER)
-                second = asyncio.create_task(read_again())
-                tasks.append(second)
-                await second_started.wait()
-                release_first.set()
-                assert {member.user_id for member in (await first).members} == {
-                    USER,
-                    PEER,
-                }
-                release_second.set()
-                assert {member.user_id for member in (await second).members} == {USER}
-                assert session._outbound.member_cache[ROOM] == [USER]
-        finally:
-            release_first.set()
-            release_second.set()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await session.close()
-            await nio_client.close()
-
-
-@pytest.mark.asyncio
-async def test_lazy_join_echo_does_not_reject_a_fetched_member_list(tmp_path):
-    async def http(request):
-        assert request.path.endswith("/joined_members")
-        return web.json_response({"joined": {USER: {}}})
-
-    async with homeserver(None, membership=http) as (url, _):
-        nio_client = client()
-        nio_client.homeserver = url
-        session = open_session(tmp_path, nio_client, config=settings())
-        reading = None
-        try:
-            async with asyncio.timeout(3):
-                own_join = member("$join", "join")
-                await session._accept_response(window(state=[own_join]))
-                await settle(session)
-                await nio_client.joined_members(ROOM)
-                async with session._crypto_lock:
-                    reading = asyncio.create_task(nio_client.joined_members(ROOM))
-                    while session._outbound._member_lookups.get(ROOM) is None:
-                        await asyncio.sleep(0)
-                    await session._accept_response(
-                        window(pos="echo", initial=False, state=[own_join])
-                    )
-                    await settle(session)
-                assert {member.user_id for member in (await reading).members} == {USER}
-        finally:
-            if reading is not None:
-                await asyncio.gather(reading, return_exceptions=True)
-            await session.close()
-            await nio_client.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("cached", [False, True], ids=["initial", "refresh"])
-async def test_room_send_waits_for_same_room_recipient_lookup(tmp_path, cached):
-    reading_http, release = asyncio.Event(), asyncio.Event()
-    shared, sent = [], []
-    historical = "@historical:example.org"
-    content = {"msgtype": "m.text", "body": "only for current recipients"}
-    lookups = 0
-
-    async def http(request):
-        nonlocal lookups
-        if request.path.endswith("/joined_members"):
-            lookups += 1
-            if not reading_http.is_set():
-                reading_http.set()
-                await release.wait()
-            return web.json_response({"joined": {PEER: {}}})
-        if "/sendToDevice/m.room.encrypted/" in request.path:
-            shared.append((await request.json())["messages"])
-            return web.json_response({})
-        assert "/send/m.room.encrypted/" in request.path
-        sent.append(await request.json())
-        return web.json_response({"event_id": "$sent"})
-
-    async with homeserver(None, membership=http) as (url, _):
-        nio_client = client()
-        nio_client.homeserver = url
-        session = open_session(tmp_path, nio_client)
-        room = MatrixRoom(ROOM, USER, encrypted=True)
-        room.add_member(historical, "Historical", None)
-        nio_client.rooms[ROOM] = room
-        with session._outbound.transaction():
-            publish_account(nio_client.olm)
-            peer, device = queue_dummy(nio_client.olm, user_id=PEER)
-            _, former_device = queue_dummy(nio_client.olm, user_id=historical)
-            nio_client.verify_device(device)
-            nio_client.verify_device(former_device)
-            nio_client.olm.tracked_users.update({PEER, historical})
-            nio_client.olm.outgoing_to_device_messages.clear()
-            session._crypto.capture()
-        if cached:
-            session._outbound.member_cache[ROOM] = [PEER, historical]
-        reading = asyncio.create_task(nio_client.joined_members(ROOM))
-        tasks = [reading]
-        try:
-            async with asyncio.timeout(3):
-                await reading_http.wait()
-                sending = asyncio.create_task(
-                    emit_room_event(nio_client, "room_send", sent, content, "overlap")
-                )
-                tasks.append(sending)
-                # Give a send that bypassed the read time to reach the server.
-                await asyncio.wait({sending}, timeout=0.1)
-                release.set()
-                assert {member.user_id for member in (await reading).members} == {PEER}
-                await sending
-                assert session._outbound.member_cache[ROOM] == [PEER]
-                assert len(shared) == 1 and set(shared[0]) == {PEER}
-                assert lookups == 1
-                inbound = inbound_room_key(peer, shared[0][PEER]["OTHER"])
-                [event] = sent
-                plaintext = inbound.decrypt(
-                    vodozemac.MegolmMessage.from_base64(event["ciphertext"])
-                ).plaintext
-                assert json.loads(plaintext)["content"] == content
-        finally:
-            release.set()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            await session.close()
-            await nio_client.close()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
 @pytest.mark.parametrize(
     "query_case",
@@ -312,13 +99,14 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
     keys = peer.share_keys()
     device_keys = {recipient: {"OTHER": keys["device_keys"]}, unrelated: {}}
     expected_queries = {
-        "maintenance-fails": [{recipient}, {recipient}, {recipient}],
+        "maintenance-fails": [{recipient}, {recipient}],
         "retained-other-user": [{unrelated}, {unrelated}, {recipient}],
         "shared-with-retained": [{recipient}, {unrelated}],
     }.get(query_case, [recipients])
     queries = []
     sent = []
     shared = []
+    maintenance = None
     content = {"msgtype": "m.text", "body": "fresh recipient secret"}
 
     async def query(request):
@@ -341,13 +129,21 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
         )
 
     async def http(request):
+        nonlocal maintenance
         if request.path.endswith("/joined_members"):
             if query_case in ("maintenance-first", "maintenance-fails"):
-                # Maintenance can now run during the membership HTTP request.
-                if query_case == "maintenance-fails":
-                    await expect_denied(session._outbound.maintain())
-                else:
-                    await session._outbound.maintain()
+                # Queue maintenance while preparation holds the crypto lock.
+                started = asyncio.Event()
+
+                async def maintain():
+                    started.set()
+                    if query_case == "maintenance-fails":
+                        await expect_denied(session._outbound.maintain())
+                    else:
+                        await session._outbound.maintain()
+
+                maintenance = asyncio.create_task(maintain())
+                await started.wait()
             return web.json_response(
                 {"joined": {user: {"display_name": None} for user in recipients}}
             )
@@ -386,9 +182,7 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
             await emit_room_event(nio_client, operation, sent, content, tx_id)
 
         try:
-            if query_case in ("maintenance-first", "maintenance-fails"):
-                nio_client.olm.users_for_key_query.update(recipients)
-            elif query_case == "retained-other-user":
+            if query_case == "retained-other-user":
                 # The joined-members lookup will put the peer due separately.
                 await expect_denied(nio_client.keys_query({unrelated}))
             elif query_case == "shared-with-retained":
@@ -397,6 +191,8 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
                 await expect_denied(nio_client.keys_query({unrelated}))
                 assert not nio_client.should_query_keys
             await emit()
+            if maintenance is not None:
+                await maintenance
             assert len(shared) == 1
             inbound = inbound_room_key(peer.account, shared[0])
             assert len(sent) == (2 if query_case == "shared-with-retained" else 1)
@@ -416,14 +212,17 @@ async def test_room_send_uses_fresh_recipients_without_replacing_room_members(
             assert not room.members_synced
             assert set(room.users) == {"@old:example.org"}
         finally:
+            if maintenance is not None:
+                await asyncio.gather(maintenance, return_exceptions=True)
             await session.close()
             await nio_client.close()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["room_send", "room_encrypt"])
+@pytest.mark.parametrize("query_fails", [True, False], ids=["replay", "in-flight"])
 async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
-    tmp_path, operation
+    tmp_path, operation, query_fails
 ):
     recipient = "@peer:example.org"
     devices = {
@@ -434,13 +233,17 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
     queries = 0
     sent = []
     shares = []
+    query_started, release_query = asyncio.Event(), asyncio.Event()
 
     async def query(request):
         nonlocal queries
         assert set((await request.json())["device_keys"]) == {recipient}
         queries += 1
-        if queries == 2:
+        if queries == 2 and query_fails:
             return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+        if queries == 2:
+            query_started.set()
+            await release_query.wait()
         device = "OLD" if queries == 1 else "NEW"
         return web.json_response(
             {"device_keys": {recipient: {device: keys[device]["device_keys"]}}}
@@ -490,18 +293,27 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
             assert nio_client.should_query_keys
             assert not nio_client.olm.should_share_group_session(ROOM)
 
-            async with asyncio.TaskGroup() as tasks:
-                async with session._crypto_lock:
-                    # A cached roster no longer queues on the crypto lock.
-                    # Put maintenance ahead of the send's key query directly.
-                    tasks.create_task(expect_denied(session._outbound.maintain()))
-                    await asyncio.sleep(0)
-                    tasks.create_task(emit("after"))
-                    await asyncio.sleep(0)
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+                if query_fails:
+                    async with session._crypto_lock:
+                        # Preparation queues for the cached roster first.
+                        tasks.create_task(emit("after"))
+                        await asyncio.sleep(0)
+                        tasks.create_task(expect_denied(session._outbound.maintain()))
+                        await asyncio.sleep(0)
+                else:
+                    tasks.create_task(session._outbound.maintain())
+                    try:
+                        await query_started.wait()
+                        sending = tasks.create_task(emit("after"))
+                        done, _ = await asyncio.wait({sending}, timeout=0.1)
+                        assert not done and len(sent) == 1
+                    finally:
+                        release_query.set()
 
             before, after = sent
             assert before["session_id"] != after["session_id"]
-            assert queries == 3
+            assert queries == (3 if query_fails else 2)
             assert [set(share) for share in shares] == [{"OLD"}, {"NEW"}]
             old = inbound_room_key(devices["OLD"].account, shares[0]["OLD"])
             new = inbound_room_key(devices["NEW"].account, shares[1]["NEW"])
@@ -522,6 +334,115 @@ async def test_failed_maintenance_query_rotates_shared_room_for_new_device(
             await nio_client.close()
             for peer in devices.values():
                 peer.store.database.close()
+
+
+@pytest.mark.asyncio
+async def test_public_membership_race_leaves_newer_recipient_cache(tmp_path):
+    started, release = asyncio.Event(), asyncio.Event()
+    newcomer = "@new:example.org"
+
+    async def http(request):
+        assert request.path.endswith("/joined_members")
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return web.json_response({"joined": {USER: {}}})
+        return web.json_response({"joined": {USER: {}, newcomer: {}}})
+
+    async with homeserver(None, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client, config=settings())
+        try:
+            await session._accept_response(window())
+            await settle(session)
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+
+                async def read():
+                    with pytest.raises(
+                        RoomRecipientsChangedError,
+                        match="^room membership changed during lookup$",
+                    ):
+                        await nio_client.joined_members(ROOM)
+
+                tasks.create_task(read())
+                try:
+                    await started.wait()
+                    await session._accept_response(
+                        window(
+                            pos="p2",
+                            initial=False,
+                            state=[member("$new", "join", newcomer)],
+                        )
+                    )
+                    await settle(session)
+                    await session._outbound.ensure_members(ROOM)
+                    cached = session._outbound.member_cache[ROOM]
+                    assert set(cached) == {USER, newcomer}
+                finally:
+                    release.set()
+            assert session._outbound.member_cache[ROOM] is cached
+        finally:
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_refused_public_lookup_invalidates_queued_group_share(tmp_path):
+    claim_started, release_claim = asyncio.Event(), asyncio.Event()
+    recipient = "@peer:example.org"
+    peer = Olm(recipient, "OTHER", SqliteMemoryStore(recipient, "OTHER"))
+    keys = peer.share_keys()
+
+    async def claim(_):
+        claim_started.set()
+        await release_claim.wait()
+        return web.json_response(
+            {"one_time_keys": {recipient: {"OTHER": keys["one_time_keys"]}}}
+        )
+
+    async def http(request):
+        assert request.path.endswith("/joined_members")
+        return web.json_response({"errcode": "M_FORBIDDEN"}, status=403)
+
+    async with homeserver(None, claim=claim, membership=http) as (url, requests):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        nio_client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
+        session._outbound.member_cache[ROOM] = [recipient]
+        with session._outbound.transaction():
+            keys_response = KeysQueryResponse.from_dict(
+                {"device_keys": {recipient: {"OTHER": keys["device_keys"]}}}
+            )
+            nio_client._handle_olm_response(keys_response)
+            nio_client.verify_device(nio_client.device_store[recipient]["OTHER"])
+        try:
+            async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
+
+                async def share():
+                    with pytest.raises(
+                        RoomRecipientsChangedError, match="while sharing"
+                    ):
+                        await nio_client.share_group_session(ROOM)
+
+                tasks.create_task(share())
+                try:
+                    await claim_started.wait()
+                    result = await nio_client.joined_members(ROOM)
+                    assert (
+                        isinstance(result, JoinedMembersError)
+                        and result.http_status == 403
+                    )
+                finally:
+                    release_claim.set()
+            assert not any("/sendToDevice/" in path for path, _ in requests)
+            with pytest.raises(HttpError, match="status=403"):
+                await nio_client.share_group_session(ROOM)
+        finally:
+            await session.close()
+            await nio_client.close()
+            peer.store.database.close()
 
 
 @pytest.mark.asyncio
@@ -695,7 +616,7 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 await nio_client.keys_query()
             if two_joins:
                 if not complete:
-                    await nio_client.joined_members(ROOM)
+                    await session._outbound.ensure_members(ROOM)
                 third = "@third:example.org"
                 first, second = asyncio.Event(), asyncio.Event()
                 nio_client.sharing_session[ROOM] = first
@@ -749,10 +670,7 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 )
 
             if join_at_lookup:
-                with pytest.raises(
-                    RoomRecipientsChangedError,
-                    match="^room membership changed during lookup$",
-                ):
+                with pytest.raises(RoomRecipientsChangedError, match="during lookup"):
                     await nio_client.joined_members(ROOM)
                 assert lookups == 1
                 return
@@ -916,9 +834,12 @@ async def test_recipient_refresh_rotates_only_for_changed_or_unknown_members(
     members = [first] if refresh == "add" else [first, second]
     sent = []
     shares = []
+    lookups = 0
 
     async def http(request):
+        nonlocal lookups
         if request.path.endswith("/joined_members"):
+            lookups += 1
             return web.json_response(
                 {
                     "joined": {
@@ -983,9 +904,13 @@ async def test_recipient_refresh_rotates_only_for_changed_or_unknown_members(
                 # Same members, reversed and renamed, must keep their session.
                 members = [second, first]
             await nio_client.joined_members(ROOM)
+            assert lookups == 2
+            if refresh != "profile":
+                assert ROOM not in session._outbound.member_cache
             await nio_client.room_send(
                 ROOM, "m.room.message", {"msgtype": "m.text", "body": "after"}
             )
+            assert lookups == (2 if refresh == "profile" else 3)
             assert set(room.users) == {"@historical:example.org"}
             assert not room.members_synced
             if refresh == "profile":
