@@ -48,11 +48,9 @@ def replies(tmp_path, peer):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("count", [1, 4])
-async def test_volatile_overlaps_http_without_a_query(
-    replies, peer, monkeypatch, count
-):
+async def test_volatile_overlaps_http_without_a_query(replies, peer, monkeypatch):
     max_in_flight = in_flight = calls = 0
+    arrived = asyncio.Queue()
 
     async def http(method, path, body, *, before_attempt=None):
         nonlocal max_in_flight, in_flight, calls
@@ -61,22 +59,23 @@ async def test_volatile_overlaps_http_without_a_query(
         calls += 1
         in_flight += 1
         max_in_flight = max(max_in_flight, in_flight)
-        await asyncio.sleep(0.16)
+        release = asyncio.Event()
+        arrived.put_nowait(release)
+        await release.wait()
         in_flight -= 1
         return json.dumps(query_body(peer[1]) if "/keys/query" in path else {}).encode()
 
-    async with replies() as (_, owner, reply):
+    async with replies() as (_, owner, reply), asyncio.timeout(5):
         monkeypatch.setattr(owner._transport, "request", http)
-        clock = asyncio.get_running_loop().time
-        start = clock()
-        await asyncio.gather(*(reply(notice(i), volatile=False) for i in range(count)))
-        durable_elapsed = clock() - start
-        assert (calls, max_in_flight) == (2 * count, 1)
-        calls = max_in_flight = 0
-        start = clock()
-        await asyncio.gather(*(reply(notice(i)) for i in range(count)))
-        assert clock() - start < durable_elapsed
-        assert (calls, max_in_flight) == (count, count)
+        for volatile, expected, overlap in [(False, 8, 1), (True, 4, 4)]:
+            calls = max_in_flight = 0
+            async with asyncio.TaskGroup() as tasks:
+                for i in range(4):
+                    tasks.create_task(reply(notice(i), volatile=volatile))
+                for _ in range(expected // overlap):
+                    for release in [await arrived.get() for _ in range(overlap)]:
+                        release.set()
+            assert (calls, max_in_flight) == (expected, overlap)
 
 
 @pytest.mark.asyncio
