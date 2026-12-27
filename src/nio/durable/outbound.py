@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
@@ -39,10 +39,6 @@ if TYPE_CHECKING:
     from .client import DurableSync
 
 
-class _MemberLookup:
-    """A token shared by in-flight lookups until sync invalidates it."""
-
-
 class OutboundCrypto:
     def __init__(self, session: DurableSync):
         self.session = session
@@ -50,7 +46,8 @@ class OutboundCrypto:
         self.store = session._store
         self.crypto = session._crypto
         self.member_cache: dict[str, list[str] | None] = {}
-        self._member_lookups = WeakValueDictionary[str, _MemberLookup]()
+        self._member_locks = WeakValueDictionary[str, asyncio.Lock]()
+        self._member_lookups: dict[str, set[str] | None] = {}
         self.maintenance_due = self.client.should_claim_keys
         self._unsent_check: tuple[CryptoRequest, Callable[[], None]] | None = None
 
@@ -326,30 +323,46 @@ class OutboundCrypto:
             http_binding=http_binding,
         )
 
-    def invalidate_members(self, room_id: str, *, evict: bool = True) -> None:
-        self._member_lookups.pop(room_id, None)
+    def invalidate_members(
+        self, room_id: str, *, evict: bool = True, echo: str | None = None
+    ) -> None:
+        if evict or echo not in (self._member_lookups.get(room_id) or ()):
+            self._member_lookups.pop(room_id, None)
         if evict:
             self.member_cache.pop(room_id, None)
 
-    async def joined_members(
-        self, room_id: str, *, locked: bool = False
-    ) -> JoinedMembersResponse:
-        method, path = Api.joined_members("", room_id)
-        previous = self.member_cache.get(room_id)
-        lookup = self._member_lookups.setdefault(room_id, _MemberLookup())
+    @asynccontextmanager
+    async def _member_lock(
+        self, room_id: str
+    ) -> AsyncIterator[Callable[[], _HttpBinding]]:
+        """Bind the lookup before waiting; always take this lock before crypto."""
         client = self.client
         binding = client._http_binding()
         account = (client.user_id, client.device_id, client.access_token)
 
-        def check_binding() -> None:
+        def check_binding() -> _HttpBinding:
+            self.session._assert_active()
             binding.check(client)
             if account != (client.user_id, client.device_id, client.access_token):
                 raise LocalProtocolError("client account changed during lookup")
+            return binding
 
-        if locked:
-            self.member_cache[room_id] = None
+        async with self._member_locks.setdefault(room_id, asyncio.Lock()):
+            yield check_binding
+
+    async def joined_members(self, room_id: str) -> JoinedMembersResponse:
+        async with self._member_lock(room_id) as check_binding:
+            return await self._joined_members(room_id, check_binding)
+
+    async def _joined_members(
+        self, room_id: str, check_binding: Callable[[], _HttpBinding]
+    ) -> JoinedMembersResponse:
+        binding = check_binding()
+        client = self.client
+        method, path = Api.joined_members("", room_id)
+        previous = self.member_cache.get(room_id)
+        self._member_lookups[room_id] = None
         try:
-            self.session._assert_active()
             binding.session = await client._http_session()
             check_binding()
             body = await self.session._transport.request(method, path)
@@ -357,6 +370,7 @@ class OutboundCrypto:
             if not isinstance(response, JoinedMembersResponse):
                 raise LocalProtocolError("invalid joined members response")
             users = [member.user_id for member in response.members]
+            joined = set(users)
             room = self.client.rooms.get(room_id)
             if (
                 self.session._sliding is not None
@@ -381,19 +395,17 @@ class OutboundCrypto:
                     and isinstance(event.get("content"), dict)
                     and event["content"].get("membership") == "invite"
                 )
-            async with nullcontext() if locked else self.session._crypto_lock:
+            if room_id in self._member_lookups:
+                self._member_lookups[room_id] = joined
+            async with self.session._crypto_lock:
                 await self.session._make_durable()
                 check_binding()
-                current = previous if locked else self.member_cache.get(room_id)
-                changed = current is not None and set(current) != set(users)
-                if lookup is not self._member_lookups.get(room_id) or (
-                    current is not previous and changed
-                ):
+                if room_id not in self._member_lookups:
                     raise RoomRecipientsChangedError(
                         "room membership changed during lookup"
                     )
                 async with self.async_transaction():
-                    if current is None or changed:
+                    if previous is None or set(previous) != set(users):
                         self.client.invalidate_outbound_session(room_id)
                     if room_id in client.encrypted_rooms or (
                         (room := client.rooms.get(room_id)) is not None
@@ -404,30 +416,24 @@ class OutboundCrypto:
                         )
                         self.crypto.capture()
                     self.member_cache[room_id] = users
-                if lookup is not self._member_lookups.get(room_id):
+                    previous = None  # A cancelled commit must not clear this snapshot.
+                if room_id not in self._member_lookups:
                     raise RoomRecipientsChangedError(
                         "room membership changed during lookup"
                     )
             return response
         except (Exception, asyncio.CancelledError):
             # A failed refresh cannot evict a competing lookup or active share.
-            if (
-                lookup is self._member_lookups.get(room_id)
-                and room_id not in client.sharing_session
-            ):
-                if previous is not None and self.member_cache.get(room_id) is previous:
-                    self.member_cache.pop(room_id)
+            if previous is not None and room_id not in client.sharing_session:
+                self.member_cache.pop(room_id, None)
             raise
         finally:
-            if locked and self.member_cache.get(room_id) is None:
-                self.member_cache.pop(room_id, None)
+            self._member_lookups.pop(room_id, None)
 
     async def ensure_members(self, room_id: str) -> None:
-        http_binding = self.client._http_binding()
-        async with self.session._crypto_lock:
-            if room_id not in self.member_cache:
-                http_binding.check(self.client)
-                await self.joined_members(room_id, locked=True)
+        async with self._member_lock(room_id) as check_binding:
+            if self.member_cache.get(room_id) is None:
+                await self._joined_members(room_id, check_binding)
 
     async def ensure_keys(self) -> None:
         """Refresh keys the caller found due, unless maintenance already did."""

@@ -135,7 +135,8 @@ class Processor:
                 if not (historical or decrypted) and (
                     visibility_changed or member_deleted or change is not None or member
                 ):
-                    cache = session._outbound.member_cache
+                    outbound = session._outbound
+                    echo = None
                     invalidate = evict = (
                         visibility_changed
                         or member_deleted
@@ -149,17 +150,18 @@ class Processor:
                         assert isinstance(
                             item.event, (RoomMemberEvent, InviteMemberEvent)
                         )
-                        cached = cache.get(room_id)
+                        cached = outbound.member_cache.get(room_id)
                         joined = item.event.membership == "join"
                         # Lazy-loaded member echoes can repeat unchanged state.
                         if cached is None or joined != (item.event.state_key in cached):
                             # Base nio invalidates when its complete roster changes.
                             invalidate = not room.members_synced
                             evict = True
+                        elif joined:
+                            echo = item.event.state_key
                     if invalidate:
                         session.client.invalidate_outbound_session(room_id)
-                    # In-flight lookups cannot use the cache to recognize echoes.
-                    session._outbound.invalidate_members(room_id, evict=evict)
+                    outbound.invalidate_members(room_id, evict=evict, echo=echo)
                 event_id = getattr(item.event, "source", {}).get("event_id")
                 if isinstance(event_id, str) and event_id in self.suppress_ids.get(
                     room_id, set()
