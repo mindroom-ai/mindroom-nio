@@ -327,9 +327,9 @@ class OutboundCrypto:
                 return None, None
             return device, None
 
-        check_active()
+        http_binding.check(self.client)
         await self.session._make_durable()
-        check_active()
+        http_binding.check(self.client)
         device, refusal = check_target()
         if refusal is not None:
             raise refusal
@@ -346,9 +346,9 @@ class OutboundCrypto:
                 )
 
         async with self._volatile_slot(curve25519):
-            check_active()
+            http_binding.check(self.client)
             await self.session._make_durable()
-            check_active()
+            http_binding.check(self.client)
             encrypted = None
             async with self.async_transaction():
                 # Refusals have not mutated the ratchet and must not poison Olm.
@@ -357,11 +357,12 @@ class OutboundCrypto:
                     encrypted = operation.encrypt(olm, current)
             if refusal is not None:
                 raise refusal
-            check_active()
             if encrypted is not None:
                 method, path, body = Api.to_device(
                     "", encrypted.type, encrypted.as_dict(), str(uuid4())
                 )
+                # Drain newer commits so transport need not suspend again before HTTP.
+                await self.session._make_durable()
                 raw = await self.session._transport.request(
                     method, path, body, before_attempt=before_attempt
                 )
@@ -376,6 +377,7 @@ class OutboundCrypto:
                 if not isinstance(response, ToDeviceResponse):
                     raise LocalProtocolError("invalid durable crypto response")
                 return response
+            check_active()
         return await self.encrypted_to_device(operation, None)
 
     async def keys_upload(self) -> KeysUploadResponse:

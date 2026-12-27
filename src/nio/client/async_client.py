@@ -39,7 +39,6 @@ from itertools import batched
 from json.decoder import JSONDecodeError
 from pathlib import Path
 from ssl import SSLContext
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from uuid import UUID, uuid4
@@ -258,8 +257,6 @@ from .base_client import (
 )
 
 if TYPE_CHECKING:
-    from aiohttp.tracing import TraceRequestHeadersSentParams
-
     from ..store import MatrixStore
 
 
@@ -396,23 +393,6 @@ async def on_request_chunk_sent(session, context, params):
         context_obj.transferred += len(params.chunk)
 
 
-@dataclass(frozen=True, slots=True)
-class _HttpRequestGuard:
-    check: Callable[[], None]
-
-
-async def _on_request_headers_sent(
-    session: ClientSession,
-    context: SimpleNamespace,
-    params: TraceRequestHeadersSentParams,
-) -> None:
-    # aiohttp fires this before writing headers, after durability and connection
-    # waits, including on its own retries of idempotent requests.
-    guard = context.trace_request_ctx
-    if isinstance(guard, _HttpRequestGuard):
-        guard.check()
-
-
 async def connect_wrapper(self, *args, **kwargs) -> Connection:
     connection = await type(self).connect(self, *args, **kwargs)
     connection.transport.set_write_buffer_limits(16 * 1024)
@@ -428,7 +408,6 @@ def client_session(func):
         if not self.client_session:
             trace = TraceConfig()
             trace.on_request_chunk_sent.append(on_request_chunk_sent)
-            trace.on_request_headers_sent.append(_on_request_headers_sent)
 
             connector = (
                 ProxyConnector.from_url(
@@ -1038,12 +1017,6 @@ class AsyncClient(Client):
                 Overrides `AsyncClient.config.request_timeout` if not `None`.
         """
         session = await self._http_session()
-        guarded = isinstance(trace_context, _HttpRequestGuard)
-        if guarded and not any(
-            _on_request_headers_sent in trace.on_request_headers_sent
-            for trace in session.trace_configs
-        ):
-            raise LocalProtocolError("HTTP session does not support guarded requests")
 
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
@@ -1054,24 +1027,15 @@ class AsyncClient(Client):
         )
         request_ssl = self.ssl if self.ssl is not None else True
 
-        try:
-            return await session.request(
-                method,
-                self.homeserver + path,
-                data=data,
-                ssl=request_ssl,
-                headers=request_headers,
-                trace_request_ctx=trace_context,
-                timeout=request_timeout,
-            )
-        except AssertionError as error:
-            # Concurrent close() can clear aiohttp's connector before its retry
-            # reaches the request-headers guard.
-            if guarded and session.connector is None:
-                raise LocalProtocolError(
-                    "HTTP session closed during request"
-                ) from error
-            raise
+        return await session.request(
+            method,
+            self.homeserver + path,
+            data=data,
+            ssl=request_ssl,
+            headers=request_headers,
+            trace_request_ctx=trace_context,
+            timeout=request_timeout,
+        )
 
     async def mxc_to_http(
         self,
@@ -1867,7 +1831,7 @@ class AsyncClient(Client):
         operation = EncryptedToDevice.prepare(
             message, recipient_ed25519, self.user_id, self.device_id
         )
-        if durable := self._durable_session:
+        if (durable := self._durable_session) is not None:
             if volatile:
                 return await durable._outbound.volatile_encrypted_to_device(operation)
             return await durable._outbound.encrypted_to_device(operation, tx_id)

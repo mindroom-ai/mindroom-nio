@@ -44,14 +44,15 @@ Durable HTTP errors raise typed exceptions from `nio.durable.transport`; ordinar
 With `DurableSync`, pass `volatile=True` for a reply to a device you just authenticated and checked against the live store.
 When eligible, the reply uses the existing Olm session and local pin without a fresh key query or waiting behind unrelated crypto HTTP requests.
 The ratchet is still committed before HTTP, but a crash can lose the reply because its ciphertext and transaction ID are not stored for replay.
-Retries within the same call reuse the ciphertext and a generated transaction ID, so do not pass `tx_id` with `volatile=True`.
+Each transport attempt checks the client and recipient before sending, and retries reuse the same ciphertext and generated transaction ID.
+Do not pass `tx_id` with `volatile=True`.
 On ordinary clients, `volatile=True` does not change delivery behavior.
 
 Unknown devices, missing or wedged Olm sessions, dirty or retained key queries for the user, and retained to-device requests targeting the device fall back to the regular durable send.
 Locally deleted, blacklisted, or mismatched devices are rejected instead.
 The device store can be stale, particularly for peers with no shared encrypted room, so omit `volatile=True` when you need a fresh server-side check.
-Nio caps volatile sends in flight at 24 per Curve25519 key to leave headroom in vodozemac's 40-skipped-key window for cancellations and lost messages.
-Delivery is not guaranteed across repeated losses or delays beyond vodozemac's five retained receiving chains (DH turns).
+Nio caps concurrent volatile sends at 24 per Curve25519 key, but the cap does not limit how far a delayed reply can fall behind newer sends.
+Delivery is not guaranteed if losses or delays exceed vodozemac's 40-skipped-key window or five retained receiving chains (DH turns).
 
 ## Authenticated receive evidence
 

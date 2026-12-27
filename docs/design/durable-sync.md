@@ -263,13 +263,13 @@ Once HTTP has started (or the attempt status is unknown after restart), retry th
 
 For short-lived replies to a just-authenticated device, `encrypted_to_device(volatile=True)` checks the live local pin and can send without a fresh query or waiting for the shared crypto HTTP lock.
 The fast path FULL-commits the Olm ratchet before HTTP but does not retain the request, so a crash does not roll back the ratchet or cause the reply to be replayed.
-Each in-call retry rechecks the client and recipient and reuses the same ciphertext and generated transaction ID.
+Each transport attempt checks the client and recipient before sending, and retries reuse the same ciphertext and generated transaction ID.
 An explicit `tx_id` is not allowed, and ordinary clients keep their existing queried path.
 An unknown device, missing or wedged Olm session, dirty or retained key query for the user, or retained to-device send targeting the device causes fallback to the regular durable path.
 A locally deleted, blacklisted, or mismatched device is refused instead.
 The local device store can be stale, especially for peers that share no encrypted room with the client, so use the regular path if fresh server-side identity is required.
-The fast path limits in-flight sends to 24 per Curve25519 key to leave headroom in vodozemac's 40-skipped-key window for losses and cancellations.
-The cap does not guarantee delivery after repeated losses or delays across vodozemac's five retained receiving chains (DH turns).
+The fast path caps concurrent sends at 24 per Curve25519 key, but the cap does not limit how far a delayed reply can fall behind newer sends.
+Delivery is not guaranteed if losses or delays exceed vodozemac's 40-skipped-key window or five retained receiving chains (DH turns).
 
 An attached client's `joined_members()` returns the current server response
 without replacing the historical room projection used for recovery. Outgoing

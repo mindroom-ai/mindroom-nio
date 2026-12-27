@@ -15,7 +15,6 @@ from aiohttp import (
     ServerDisconnectedError,
 )
 
-from ..client.async_client import _HttpRequestGuard
 from ..exceptions import LocalProtocolError
 
 if TYPE_CHECKING:
@@ -64,13 +63,9 @@ class Transport:
             if key != "access_token"
         ]
         path = urlunsplit(parts._replace(query=urlencode(query)))
-        guard = (
-            _HttpRequestGuard(before_attempt) if before_attempt is not None else None
-        )
         for attempt in range(5):
-            # Fail before send() can open a session; the trace checks again on the wire.
-            if guard is not None:
-                guard.check()
+            if before_attempt is not None:
+                before_attempt()
             delay = min(0.5 * 2**attempt, 30.0)
             try:
                 response = await self.client.send(
@@ -81,7 +76,6 @@ class Transport:
                         "Authorization": f"Bearer {self.client.access_token}",
                         "Content-Type": "application/json",
                     },
-                    trace_context=guard,
                     timeout=request_timeout,
                 )
                 try:

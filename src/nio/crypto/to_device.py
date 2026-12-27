@@ -101,7 +101,8 @@ class EncryptedToDevice:
                 "encrypted to-device key query failed for recipient"
             )
         payload = response.device_keys.get(user, {}).get(device_id)
-        if not payload or (device := self.resolve_local(olm)) is None:
+        device = olm.device_store[user].get(device_id)
+        if not payload or device is None or device.deleted or device.blacklisted:
             raise LocalProtocolError(
                 "encrypted to-device recipient is unavailable or blocked"
             )
@@ -110,6 +111,7 @@ class EncryptedToDevice:
             payload.get("user_id") != user
             or payload.get("device_id") != device_id
             or keys.get(f"ed25519:{device_id}") != self.recipient_ed25519
+            or device.ed25519 != self.recipient_ed25519
             or keys.get(f"curve25519:{device_id}") != device.curve25519
             or not olm.verify_json(payload, self.recipient_ed25519, user, device_id)
         ):
