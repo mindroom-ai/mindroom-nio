@@ -249,30 +249,55 @@ async def test_volatile_refusals_and_crypto_failures(replies, monkeypatch, reaso
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("close_owner", [False, True])
-async def test_volatile_socket_retry_rechecks_durable_owner(replies, close_owner):
+@pytest.mark.parametrize("close", [None, "owner", "client"])
+async def test_volatile_socket_retry_respects_close(replies, close):
     sent = []
 
     async def send(request):
         sent.append((request.path, await request.text()))
         if len(sent) == 1:
-            if close_owner:
-                await owner.close()
-                assert not client.client_session.closed
-            request.transport.close()
+            if close == "client":
+                await client.close()
+            else:
+                if close == "owner":
+                    await owner.close()
+                    assert not client.client_session.closed
+                request.transport.close()
         return web.json_response({})
 
     async with homeserver(None, membership=send) as (url, _):
         async with replies(url) as (client, owner, reply), asyncio.timeout(5):
-            if close_owner:
-                with pytest.raises(LocalProtocolError, match="durable sync session"):
+            if close is not None:
+                reason = "durable sync session" if close == "owner" else "closed"
+                with pytest.raises(LocalProtocolError, match=reason):
                     await reply(notice())
                 assert len(sent) == 1
+                if close == "client":
+                    assert client.client_session is None
             else:
                 assert isinstance(await reply(notice()), ToDeviceResponse)
                 assert len(sent) == 2 and sent[0] == sent[1]
             assert not owner.poisoned
             assert not owner._outbound._volatile_semaphores
+
+
+@pytest.mark.asyncio
+async def test_volatile_does_not_mask_http_assertion_with_open_session(
+    replies, monkeypatch
+):
+    failure = AssertionError("unrelated HTTP failure")
+
+    async def request(session, *args, **kwargs):
+        assert not session.closed
+        raise failure
+
+    monkeypatch.setattr(ClientSession, "request", request)
+    async with replies() as (_, owner, reply):
+        with pytest.raises(AssertionError) as caught:
+            await reply(notice())
+        assert caught.value is failure
+        assert not owner.poisoned
+        assert not owner._outbound._volatile_semaphores
 
 
 @pytest.mark.asyncio

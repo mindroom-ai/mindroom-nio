@@ -1038,7 +1038,8 @@ class AsyncClient(Client):
                 Overrides `AsyncClient.config.request_timeout` if not `None`.
         """
         session = await self._http_session()
-        if isinstance(trace_context, _HttpRequestGuard) and not any(
+        guarded = isinstance(trace_context, _HttpRequestGuard)
+        if guarded and not any(
             _on_request_headers_sent in trace.on_request_headers_sent
             for trace in session.trace_configs
         ):
@@ -1053,15 +1054,24 @@ class AsyncClient(Client):
         )
         request_ssl = self.ssl if self.ssl is not None else True
 
-        return await session.request(
-            method,
-            self.homeserver + path,
-            data=data,
-            ssl=request_ssl,
-            headers=request_headers,
-            trace_request_ctx=trace_context,
-            timeout=request_timeout,
-        )
+        try:
+            return await session.request(
+                method,
+                self.homeserver + path,
+                data=data,
+                ssl=request_ssl,
+                headers=request_headers,
+                trace_request_ctx=trace_context,
+                timeout=request_timeout,
+            )
+        except AssertionError as error:
+            # Concurrent close() can clear aiohttp's connector before its retry
+            # reaches the request-headers guard.
+            if guarded and session.connector is None:
+                raise LocalProtocolError(
+                    "HTTP session closed during request"
+                ) from error
+            raise
 
     async def mxc_to_http(
         self,
