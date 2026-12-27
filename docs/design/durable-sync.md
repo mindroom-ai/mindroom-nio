@@ -258,9 +258,18 @@ a new outbound group session; retained ciphertext is retried unchanged. Public
 interactive approval or cancellation commits its decision and generated sends
 before returning.
 
-For a pinned `encrypted_to_device()` send, discard a retained request known to
-be unsent if its recipient becomes invalid. Once HTTP has started (or the
-attempt status is unknown after restart), retry the exact retained ciphertext.
+For a pinned `encrypted_to_device()` send, discard a retained request known to be unsent if its recipient becomes invalid.
+Once HTTP has started (or the attempt status is unknown after restart), retry the exact retained ciphertext.
+
+For short-lived replies to a just-authenticated device, `encrypted_to_device(volatile=True)` checks the live local pin and can send without a fresh query or waiting for the shared crypto HTTP lock.
+The fast path FULL-commits the Olm ratchet before HTTP but does not retain the request, so a crash does not roll back the ratchet or cause the reply to be replayed.
+Each in-call retry rechecks the client and recipient and reuses the same ciphertext and generated transaction ID.
+An explicit `tx_id` is not allowed, and ordinary clients keep their existing queried path.
+An unknown device, missing or wedged Olm session, dirty or retained key query for the user, or retained to-device send targeting the device causes fallback to the regular durable path.
+A locally deleted, blacklisted, or mismatched device is refused instead.
+The local device store can be stale, especially for peers that share no encrypted room with the client, so use the regular path if fresh server-side identity is required.
+The fast path limits in-flight sends to 24 per Curve25519 key to leave headroom in vodozemac's 40-skipped-key window for losses and cancellations.
+The cap does not guarantee delivery after repeated losses or delays across vodozemac's five retained receiving chains (DH turns).
 
 An attached client's `joined_members()` returns the current server response
 without replacing the historical room projection used for recovery. Outgoing
@@ -412,10 +421,10 @@ until teardown finishes, even if loop shutdown cancels the teardown task itself.
 If the submitting loop has stopped or closed, a later close waits for the writer
 directly and settles the commit without waiting for the old loop to resume.
 
-HTTP retries keep the same operation and body for connection failures, timeouts,
-408, 429, and server errors. Each request has at most five attempts with a
-cancellable exponential delay capped at thirty seconds; bounded server retry
-hints take precedence. Other HTTP errors return immediately.
+HTTP retries keep the same operation and body for connection failures, timeouts, 408, 429, and server errors.
+Each request has at most five attempts with a cancellable exponential delay capped at thirty seconds; bounded server retry hints take precedence.
+A socket disconnect or OS connection error on the first attempt is retried immediately.
+Other HTTP errors return immediately.
 
 ## Consumer and acceptance
 

@@ -74,6 +74,23 @@ class EncryptedToDevice:
         )
         return cls(clear, pin, hashlib.sha256(body.encode()).hexdigest())
 
+    def resolve_local(self, olm: Olm) -> OlmDevice | None:
+        """Resolve the pin against the live store, without querying the server."""
+        device = olm.device_store[self.message.recipient].get(
+            self.message.recipient_device
+        )
+        if device is None:
+            return None
+        if device.deleted or device.blacklisted:
+            raise LocalProtocolError(
+                "encrypted to-device recipient is unavailable or blocked"
+            )
+        if device.ed25519 != self.recipient_ed25519:
+            raise LocalProtocolError(
+                "encrypted to-device recipient identity does not match pin"
+            )
+        return device
+
     def resolve(self, olm: Olm, response: object) -> OlmDevice:
         """Require fresh signed identity as well as the current accepted cache."""
         user, device_id = self.message.recipient, self.message.recipient_device
@@ -84,8 +101,7 @@ class EncryptedToDevice:
                 "encrypted to-device key query failed for recipient"
             )
         payload = response.device_keys.get(user, {}).get(device_id)
-        device = olm.device_store[user].get(device_id)
-        if not payload or device is None or device.deleted or device.blacklisted:
+        if not payload or (device := self.resolve_local(olm)) is None:
             raise LocalProtocolError(
                 "encrypted to-device recipient is unavailable or blocked"
             )
@@ -94,7 +110,6 @@ class EncryptedToDevice:
             payload.get("user_id") != user
             or payload.get("device_id") != device_id
             or keys.get(f"ed25519:{device_id}") != self.recipient_ed25519
-            or device.ed25519 != self.recipient_ed25519
             or keys.get(f"curve25519:{device_id}") != device.curve25519
             or not olm.verify_json(payload, self.recipient_ed25519, user, device_id)
         ):

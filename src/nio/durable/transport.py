@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from aiohttp import ClientConnectionError, ClientPayloadError
+from aiohttp import (
+    ClientConnectionError,
+    ClientOSError,
+    ClientPayloadError,
+    ServerDisconnectedError,
+)
 
 from ..exceptions import LocalProtocolError
 
@@ -48,6 +54,7 @@ class Transport:
         *,
         request_timeout: float | None = None,
         max_bytes: int | None = None,
+        before_attempt: Callable[[], None] | None = None,
     ) -> bytes:
         parts = urlsplit(path)
         query = [
@@ -57,6 +64,8 @@ class Transport:
         ]
         path = urlunsplit(parts._replace(query=urlencode(query)))
         for attempt in range(5):
+            if before_attempt is not None:
+                before_attempt()
             delay = min(0.5 * 2**attempt, 30.0)
             try:
                 response = await self.client.send(
@@ -105,5 +114,9 @@ class Transport:
             except (ClientConnectionError, ClientPayloadError, TimeoutError) as exc:
                 if attempt == 4:
                     raise ConnectionRetriesExhausted from exc
+                if attempt == 0 and isinstance(
+                    exc, (ServerDisconnectedError, ClientOSError)
+                ):
+                    continue
             await asyncio.sleep(max(0, min(delay, 30)))
         raise AssertionError("unreachable retry state")
