@@ -7,7 +7,7 @@ from functools import partial
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import web
+from aiohttp import ClientSession, web
 
 from nio import KeysQueryResponse, LocalProtocolError, ToDeviceEvent, ToDeviceResponse
 from nio.durable import transport
@@ -23,7 +23,7 @@ from .pinned_transport_test import (
     transport_client,
 )
 from .runner_test import homeserver
-from .store_test import fail_commit
+from .store_test import fail_commit, held_commit, publish
 
 
 @pytest.fixture
@@ -246,6 +246,83 @@ async def test_volatile_refusals_and_crypto_failures(replies, monkeypatch, reaso
         assert owner.poisoned == (expected is RuntimeError)
         assert not owner._outbound._volatile_semaphores
         assert client.client_session is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close_owner", [False, True])
+async def test_volatile_socket_retry_rechecks_durable_owner(replies, close_owner):
+    sent = []
+
+    async def send(request):
+        sent.append((request.path, await request.text()))
+        if len(sent) == 1:
+            if close_owner:
+                await owner.close()
+                assert not client.client_session.closed
+            request.transport.close()
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, _):
+        async with replies(url) as (client, owner, reply), asyncio.timeout(5):
+            if close_owner:
+                with pytest.raises(LocalProtocolError, match="durable sync session"):
+                    await reply(notice())
+                assert len(sent) == 1
+            else:
+                assert isinstance(await reply(notice()), ToDeviceResponse)
+                assert len(sent) == 2 and sent[0] == sent[1]
+            assert not owner.poisoned
+            assert not owner._outbound._volatile_semaphores
+
+
+@pytest.mark.asyncio
+async def test_volatile_rechecks_recipient_after_intervening_commit(
+    replies, monkeypatch
+):
+    async def send(request):
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, requests):
+        async with replies(url) as (client, owner, reply), asyncio.timeout(5):
+            make_durable = client._make_durable
+
+            async def wait_for_commit():
+                # Start an unrelated commit between Transport's check and HTTP.
+                started, release, _ = held_commit(monkeypatch, owner._store)
+                writing = asyncio.create_task(publish(owner._store))
+
+                def invalidate_recipient():
+                    client.olm.device_store[PEER]["OTHER"].deleted = True
+                    release.set()
+
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    asyncio.get_running_loop().call_soon(invalidate_recipient)
+                    await make_durable()
+                finally:
+                    release.set()
+                    await writing
+
+            monkeypatch.setattr(client, "_make_durable", wait_for_commit)
+            with pytest.raises(LocalProtocolError, match="unavailable or blocked"):
+                await reply(notice())
+            assert not requests
+            assert not owner.poisoned
+            assert not owner._outbound._volatile_semaphores
+
+
+@pytest.mark.asyncio
+async def test_volatile_refuses_http_session_without_attempt_guard(replies):
+    async def send(request):
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, requests):
+        async with replies(url) as (client, owner, reply):
+            client.client_session = ClientSession()
+            with pytest.raises(LocalProtocolError, match="guarded requests"):
+                await reply(notice())
+            assert not requests
+            assert not owner.poisoned
 
 
 @pytest.mark.asyncio

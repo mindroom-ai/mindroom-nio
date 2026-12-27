@@ -39,6 +39,7 @@ from itertools import batched
 from json.decoder import JSONDecodeError
 from pathlib import Path
 from ssl import SSLContext
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from uuid import UUID, uuid4
@@ -54,6 +55,7 @@ from aiohttp import (
     ContentTypeError,
     TCPConnector,
     TraceConfig,
+    TraceRequestHeadersSentParams,
 )
 from aiohttp.client_exceptions import ClientConnectionError
 from aiohttp.connector import Connection
@@ -393,6 +395,23 @@ async def on_request_chunk_sent(session, context, params):
         context_obj.transferred += len(params.chunk)
 
 
+@dataclass(frozen=True, slots=True)
+class _HttpRequestGuard:
+    check: Callable[[], None]
+
+
+async def _on_request_headers_sent(
+    session: ClientSession,
+    context: SimpleNamespace,
+    params: TraceRequestHeadersSentParams,
+) -> None:
+    # aiohttp fires this before writing headers, after durability and connection
+    # waits, including on its own retries of idempotent requests.
+    guard = context.trace_request_ctx
+    if isinstance(guard, _HttpRequestGuard):
+        guard.check()
+
+
 async def connect_wrapper(self, *args, **kwargs) -> Connection:
     connection = await type(self).connect(self, *args, **kwargs)
     connection.transport.set_write_buffer_limits(16 * 1024)
@@ -408,6 +427,7 @@ def client_session(func):
         if not self.client_session:
             trace = TraceConfig()
             trace.on_request_chunk_sent.append(on_request_chunk_sent)
+            trace.on_request_headers_sent.append(_on_request_headers_sent)
 
             connector = (
                 ProxyConnector.from_url(
@@ -1017,6 +1037,11 @@ class AsyncClient(Client):
                 Overrides `AsyncClient.config.request_timeout` if not `None`.
         """
         session = await self._http_session()
+        if isinstance(trace_context, _HttpRequestGuard) and not any(
+            _on_request_headers_sent in trace.on_request_headers_sent
+            for trace in session.trace_configs
+        ):
+            raise LocalProtocolError("HTTP session does not support guarded requests")
 
         request_headers = dict(headers) if headers is not None else {}
         if self.config.custom_headers is not None:
