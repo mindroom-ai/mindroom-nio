@@ -371,7 +371,7 @@ class DurableSync:
         self.client.rooms[room_id] = room
         self.client.invited_rooms.pop(room_id, None)
         self._metadata.setdefault(room_id, {})["baseline"] = False
-        self._outbound.member_cache.pop(room_id, None)
+        self._outbound.invalidate_members(room_id)
         self.client.invalidate_outbound_session(room_id)
         self._store.database.execute_sql(
             "DELETE FROM NioDurableMember WHERE room_id=?", (room_id,)
@@ -895,7 +895,7 @@ class DurableSync:
                 membership_epoch=change.current_epoch,
                 baseline=False,
             )
-            self._outbound.member_cache.pop(room_id, None)
+            self._outbound.invalidate_members(room_id)
             if target == "join":
                 if inviter := intent.get("inviter"):
                     self._history.accept(room_id, inviter)

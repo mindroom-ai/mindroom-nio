@@ -128,7 +128,7 @@ class Recovery:
         session = self.session
         session._metadata.setdefault(room_id, {})["baseline"] = False
         # A recipient may have left in the missing interval.
-        session._outbound.member_cache.pop(room_id, None)
+        session._outbound.invalidate_members(room_id)
         session.client.invalidate_outbound_session(room_id)
         if room_id not in state["history_rooms"]:
             state["history_rooms"].append(room_id)
@@ -158,7 +158,7 @@ class Recovery:
             if membership == intent["current_membership"]
             else session._change_membership(room_id, membership)
         )
-        session._outbound.member_cache.pop(room_id, None)
+        session._outbound.invalidate_members(room_id)
         if (
             change is not None
             and change.previous == "join"
@@ -421,7 +421,7 @@ class Recovery:
                 session._store.database.execute_sql(
                     "DELETE FROM NioDurableMember WHERE room_id=?", (room_id,)
                 )
-                session._outbound.member_cache.pop(room_id, None)
+                session._outbound.invalidate_members(room_id)
         explicit = set(state["explicit_rooms"]) | {
             room_id
             for room_id, room in response.rooms.items()

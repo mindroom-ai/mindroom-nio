@@ -21,7 +21,7 @@ from nio.exceptions import (
     OlmUnverifiedDeviceError,
     RoomRecipientsChangedError,
 )
-from nio.responses import JoinedMembersError, KeysQueryResponse
+from nio.responses import JoinedMembersError, KeysQueryResponse, ToDeviceResponse
 from nio.rooms import MatrixRoom
 
 from .client_test import ROOM, USER, client, open_session
@@ -36,6 +36,7 @@ from .pinned_transport_test import (
 )
 from .pinned_transport_test import peer as peer
 from .runner_test import drain_sync, empty_json_response, homeserver
+from .sliding_test import settings
 from .store_test import fail_commit, held_commit, trace
 
 
@@ -413,6 +414,64 @@ async def test_failed_public_trust_commit_discards_client_and_restores_from_sqli
         assert restored.trust_state is persisted_state
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_public_members_http_does_not_block_other_room_or_encrypted_send(
+    tmp_path, peer
+):
+    peer_olm, keys = peer
+    invite_lookup, release = asyncio.Event(), asyncio.Event()
+    other_room = "!other:example.org"
+
+    async def invites(_):
+        invite_lookup.set()
+        await release.wait()
+        return web.json_response({"chunk": []})
+
+    async def query(_):
+        return web.json_response(query_body(keys))
+
+    async def http(request):
+        if request.path.endswith("/joined_members"):
+            user = PEER if other_room in request.path else USER
+            return web.json_response({"joined": {user: {}}})
+        assert "/sendToDevice/m.room.encrypted/" in request.path
+        assert set((await request.json())["messages"]) == {PEER}
+        return web.json_response({})
+
+    async with homeserver(None, query=query, membership=http, invites=invites) as (
+        url,
+        _,
+    ):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client, config=settings())
+        await seed_session(nio_client, session, keys)
+        nio_client.rooms[ROOM] = MatrixRoom(ROOM, USER, encrypted=True)
+        reading = None
+        try:
+            async with asyncio.timeout(3):
+                async with session._crypto_lock:
+                    reading = asyncio.create_task(nio_client.joined_members(ROOM))
+                    await invite_lookup.wait()
+                other = await nio_client.joined_members(other_room)
+                assert {member.user_id for member in other.members} == {PEER}
+                sent = await nio_client.encrypted_to_device(
+                    notice(),
+                    recipient_ed25519=peer_olm.account.identity_keys["ed25519"],
+                    tx_id="reply",
+                )
+                assert isinstance(sent, ToDeviceResponse)
+                assert not reading.done()
+                release.set()
+                assert {member.user_id for member in (await reading).members} == {USER}
+        finally:
+            release.set()
+            if reading is not None:
+                await asyncio.gather(reading, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
 
 
 @pytest.mark.asyncio

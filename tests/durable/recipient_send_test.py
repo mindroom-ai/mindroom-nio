@@ -24,6 +24,7 @@ from nio.store import SqliteMemoryStore
 from .client_test import ROOM, USER, client, open_session, response
 from .crypto_test import publish_account, queue_dummy
 from .recovery_test import limited, member
+from .pinned_transport_test import PEER
 from .runner_test import homeserver
 from .sliding_test import settings, settle, window
 
@@ -73,6 +74,126 @@ def inbound_room_key(account, share_message):
     return vodozemac.InboundGroupSession(
         vodozemac.SessionKey(share["content"]["session_key"])
     )
+
+
+@pytest.mark.asyncio
+async def test_public_member_reads_in_same_room_reject_only_pre_change_result(tmp_path):
+    old_lookup, release = asyncio.Event(), asyncio.Event()
+    new_user = "@new:example.org"
+    joined = {USER}
+
+    async def http(request):
+        assert request.path.endswith("/joined_members")
+        snapshot = {user: {} for user in joined}
+        if not old_lookup.is_set():
+            old_lookup.set()
+            await release.wait()
+        return web.json_response({"joined": snapshot})
+
+    async with homeserver(None, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client, config=settings())
+        reading = None
+        try:
+            async with asyncio.timeout(3):
+                await session._accept_response(window(state=[member("$join", "join")]))
+                await settle(session)
+                reading = asyncio.create_task(nio_client.joined_members(ROOM))
+                await old_lookup.wait()
+                joined.add(new_user)
+                await session._accept_response(
+                    window(
+                        pos="p2",
+                        initial=False,
+                        state=[member("$new", "join", new_user)],
+                    )
+                )
+                await settle(session)
+                fresh = await nio_client.joined_members(ROOM)
+                assert {member.user_id for member in fresh.members} == joined
+                cached = session._outbound.member_cache[ROOM]
+                assert set(cached) == joined
+                assert not reading.done()
+                release.set()
+                with pytest.raises(
+                    RoomRecipientsChangedError,
+                    match="^room membership changed during lookup$",
+                ):
+                    await reading
+                assert session._outbound.member_cache[ROOM] is cached
+        finally:
+            release.set()
+            if reading is not None:
+                await asyncio.gather(reading, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
+
+
+@pytest.mark.asyncio
+async def test_public_member_lookup_does_not_interrupt_room_send_group_share(tmp_path):
+    reading_http, release = asyncio.Event(), asyncio.Event()
+    shared, sent = [], []
+    historical = "@historical:example.org"
+    content = {"msgtype": "m.text", "body": "only for current recipients"}
+
+    async def http(request):
+        if request.path.endswith("/joined_members"):
+            if not reading_http.is_set():
+                reading_http.set()
+                await release.wait()
+                return web.json_response({"joined": {historical: {}}})
+            return web.json_response({"joined": {PEER: {}}})
+        if "/sendToDevice/m.room.encrypted/" in request.path:
+            shared.append((await request.json())["messages"])
+            return web.json_response({})
+        assert "/send/m.room.encrypted/" in request.path
+        sent.append(await request.json())
+        return web.json_response({"event_id": "$sent"})
+
+    async with homeserver(None, membership=http) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        session = open_session(tmp_path, nio_client)
+        room = MatrixRoom(ROOM, USER, encrypted=True)
+        room.add_member(historical, "Historical", None)
+        nio_client.rooms[ROOM] = room
+        with session._outbound.transaction():
+            publish_account(nio_client.olm)
+            peer, device = queue_dummy(nio_client.olm, user_id=PEER)
+            _, former_device = queue_dummy(nio_client.olm, user_id=historical)
+            nio_client.verify_device(device)
+            nio_client.verify_device(former_device)
+            nio_client.olm.tracked_users.add(PEER)
+            nio_client.olm.outgoing_to_device_messages.clear()
+            session._crypto.capture()
+        reading = asyncio.create_task(nio_client.joined_members(ROOM))
+        try:
+            async with asyncio.timeout(3):
+                await reading_http.wait()
+                await emit_room_event(nio_client, "room_send", sent, content, "overlap")
+                assert not reading.done()
+                cached = session._outbound.member_cache[ROOM]
+                release.set()
+                with pytest.raises(
+                    RoomRecipientsChangedError,
+                    match="^room membership changed during lookup$",
+                ):
+                    await reading
+                assert session._outbound.member_cache[ROOM] is cached
+                assert cached == [PEER]
+                assert len(shared) == 1 and set(shared[0]) == {PEER}
+                inbound = inbound_room_key(peer, shared[0][PEER]["OTHER"])
+                [event] = sent
+                plaintext = inbound.decrypt(
+                    vodozemac.MegolmMessage.from_base64(event["ciphertext"])
+                ).plaintext
+                assert json.loads(plaintext)["content"] == content
+        finally:
+            release.set()
+            await asyncio.gather(reading, return_exceptions=True)
+            await session.close()
+            await nio_client.close()
 
 
 @pytest.mark.asyncio
@@ -547,7 +668,10 @@ async def test_room_send_with_sliding_membership_updates(tmp_path, monkeypatch, 
                 )
 
             if join_at_lookup:
-                with pytest.raises(RoomRecipientsChangedError, match="during lookup"):
+                with pytest.raises(
+                    RoomRecipientsChangedError,
+                    match="^room membership changed during lookup$",
+                ):
                     await nio_client.joined_members(ROOM)
                 assert lookups == 1
                 return
