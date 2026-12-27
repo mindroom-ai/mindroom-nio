@@ -55,7 +55,6 @@ from aiohttp import (
     ContentTypeError,
     TCPConnector,
     TraceConfig,
-    TraceRequestHeadersSentParams,
 )
 from aiohttp.client_exceptions import ClientConnectionError
 from aiohttp.connector import Connection
@@ -259,6 +258,8 @@ from .base_client import (
 )
 
 if TYPE_CHECKING:
+    from aiohttp.tracing import TraceRequestHeadersSentParams
+
     from ..store import MatrixStore
 
 
