@@ -4,7 +4,7 @@ import errno
 import os
 import sys
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -42,28 +42,51 @@ def test_windows_default_filename_escaping(monkeypatch):
     assert default_store_filename(user, "%2f", "db") == "@alice%3Aexample.org_%252f.db"
 
 
+@pytest.mark.filterwarnings(
+    r"ignore:pathlib.PurePath.as_uri\(\) is deprecated:DeprecationWarning"
+)
 @pytest.mark.parametrize(
-    ("uri", "expected"),
+    ("path", "expected"),
     [
-        ("file:///tmp/store%252F%20%23.db", "file:///tmp/store%252F%20%23.db"),
-        ("file:///C:/store%252F%20%23.db", "file:///C:/store%252F%20%23.db"),
         (
-            "file://server/share/store%252F%20%23.db",
+            PurePosixPath("/tmp/store%2F #.db"),
+            "file:///tmp/store%252F%20%23.db",
+        ),
+        (
+            PureWindowsPath(r"C:\store%2F #.db"),
+            "file:///C:/store%252F%20%23.db",
+        ),
+        (
+            PureWindowsPath(r"\\server\share\store%2F #.db"),
             "file:////server/share/store%252F%20%23.db",
         ),
         (
-            "file://%3F/UNC/server/share/store%252F%20%23.db",
-            "file:%5C%5C%3F%5CUNC%5Cserver%5Cshare%5Cstore%252F%20%23.db",
+            PureWindowsPath(r"\\?\UNC\server\share\store%2F # café.db"),
+            "file:%5C%5C%3F%5CUNC%5Cserver%5Cshare%5Cstore%252F%20%23%20caf%C3%A9.db",
         ),
         (
-            "file://%3F/C%3A/store%252F%20%23.db",
-            "file:%5C%5C%3F%5CC%3A%5Cstore%252F%20%23.db",
+            PureWindowsPath(r"\\?\C:\store%2F # café.db"),
+            "file:%5C%5C%3F%5CC:%5Cstore%252F%20%23%20caf%C3%A9.db",
         ),
     ],
     ids=["posix", "windows-drive", "windows-unc", "verbatim-unc", "verbatim-drive"],
 )
-def test_sqlite_read_only_uri(uri, expected):
-    assert _sqlite_read_only_uri(uri) == expected + "?mode=ro"
+def test_sqlite_read_only_uri(path, expected):
+    assert _sqlite_read_only_uri(path) == expected + "?mode=ro"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires a native Windows path")
+def test_closed_windows_store_accepts_verbatim_path(tmp_path):
+    store = DefaultStore(
+        "@alice:example.org",
+        "DEVICE",
+        f"\\\\?\\{tmp_path.resolve()}",
+        database_name="store%2F # café.db",
+    )
+    peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
+    with closing(store.database):
+        assert store.verify_device(peer)
+    assert store.is_device_verified(peer)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses POSIX // paths to emulate a share")

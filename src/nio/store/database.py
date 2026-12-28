@@ -20,8 +20,9 @@ from collections.abc import Iterable
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import wraps
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import ClassVar
+from urllib.parse import quote
 
 from peewee import DoesNotExist, Model, SqliteDatabase
 from playhouse.sqliteq import SqliteQueueDatabase
@@ -58,12 +59,14 @@ from ._filename import checked_store_filename, default_store_filename
 from ._sqlite_lease import FileLease, LeasedSqliteDatabase, check_ordinary_database
 
 
-def _sqlite_read_only_uri(uri: str) -> str:
-    """Convert a Path.as_uri() result to a read-only SQLite URI."""
-    if uri.startswith("file://%3F/"):
-        # Windows verbatim paths (\\?\...) require backslash separators.
-        uri = "file:%5C%5C" + uri.removeprefix("file://").replace("/", "%5C")
-    elif uri.startswith("file://") and not uri.startswith("file:///"):
+def _sqlite_read_only_uri(path: PurePath) -> str:
+    """Encode an absolute path for SQLite without losing a verbatim prefix."""
+    path_text = str(path)
+    if path_text.startswith("\\\\?\\"):
+        # WindowsPath.as_uri() can drop the prefix required for long paths.
+        return "file:" + quote(path_text, safe=":") + "?mode=ro"
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
         # SQLite rejects remote authorities. Put //server/share in the path.
         uri = "file:////" + uri.removeprefix("file://")
     return uri + "?mode=ro"
@@ -824,9 +827,7 @@ class DefaultStore(MatrixStore):
             lease = FileLease(Path(self.database_path), exclusive=False)
             try:
                 if self.database.is_closed():
-                    uri = _sqlite_read_only_uri(
-                        Path(self.database_path).resolve().as_uri()
-                    )
+                    uri = _sqlite_read_only_uri(Path(self.database_path).resolve())
                     with closing(sqlite3.connect(uri, uri=True)) as probe:
                         try:
                             check_ordinary_database(probe)
