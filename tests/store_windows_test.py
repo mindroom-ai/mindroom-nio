@@ -10,10 +10,11 @@ from uuid import UUID
 
 import pytest
 
+from nio._atomic_write import atomic_write
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.store import DefaultStore, SqliteStore, _filename, _sqlite_lease
+from nio.store import DefaultStore, SqliteStore, _filename, _sqlite_lease, file_trustdb
 from nio.store._filename import checked_store_filename, default_store_filename
 from nio.store._sqlite_lease import FileLease
 from nio.store.database import _sqlite_read_only_uri
@@ -140,7 +141,10 @@ def test_windows_store_names_and_trust_adoption(
             assert loaded.trust_state is TrustState.ignored
 
 
-def test_default_store_round_trips_utf8_trust_sidecar(tmp_path):
+def test_windows_default_store_round_trips_utf8_trust_sidecar(tmp_path, monkeypatch):
+    if os.name != "nt":
+        monkeypatch.setattr(file_trustdb, "os", SimpleNamespace(name="nt"))
+
     user_id, device_id = "@alice:example.org", "DEVICE"
     peer = OlmDevice("@bob:example.org", "PHONE📱", OlmAccount().identity_keys)
     devices = DeviceStore()
@@ -172,6 +176,30 @@ def test_default_store_round_trips_utf8_trust_sidecar(tmp_path):
     ) as durable:
         loaded = durable.matrix.load_device_keys()[peer.user_id][peer.id]
         assert loaded.trust_state is TrustState.verified
+
+
+@pytest.mark.skipif(os.name == "nt", reason="tests legacy POSIX text encoding")
+def test_posix_trust_sidecar_preserves_locale_encoding(tmp_path, monkeypatch):
+    # Emulate a Latin-1 locale without relying on installed system locales.
+    def locale_open(path, *, encoding=None):
+        return open(path, encoding="latin-1" if encoding is None else encoding)
+
+    def locale_atomic_write(path, overwrite=False, *, encoding=None):
+        return atomic_write(
+            path, overwrite, encoding="latin-1" if encoding is None else encoding
+        )
+
+    monkeypatch.setattr(file_trustdb, "open", locale_open, raising=False)
+    monkeypatch.setattr(file_trustdb, "atomic_write", locale_atomic_write)
+
+    sidecar = tmp_path / "trusted_devices"
+    legacy = "@bob:example.org CAFÉ matrix-ed25519 key1\n"
+    sidecar.write_bytes(legacy.encode("latin-1"))
+    store = file_trustdb.KeyStore(str(sidecar))
+    assert store.check(file_trustdb.Ed25519Key("@bob:example.org", "CAFÉ", "key1"))
+    assert store.add(file_trustdb.Ed25519Key("@bob:example.org", "ÉCRAN", "key2"))
+    expected = legacy + "@bob:example.org ÉCRAN matrix-ed25519 key2\n"
+    assert sidecar.read_bytes() == expected.encode("latin-1")
 
 
 @pytest.mark.parametrize(
