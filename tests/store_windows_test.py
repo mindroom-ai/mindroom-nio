@@ -19,29 +19,41 @@ from nio.store._sqlite_lease import FileLease
 
 
 @pytest.mark.parametrize(
-    ("os_name", "user", "device", "escaped"),
+    ("os_name", "user", "device", "escaped", "directory"),
     [
-        ("posix", "@alice:example.org", "DEVICE", ':<>"%2F%5C|?*%25%00\x01\x1f'),
+        (
+            "posix",
+            "@alice:example.org",
+            "DEVICE",
+            ':<>"%2F%5C|?*%25%00\x01\x1f',
+            "nio-escaped/",
+        ),
         (
             "nt",
             "@alice%3Aexample.org",
             "%44%45%56%49%43%45",
             "%3A%3C%3E%22%2F%5C%7C%3F%2A%25%00%01%1F",
+            "",
         ),
     ],
 )
-def test_default_filename_escaping(monkeypatch, os_name, user, device, escaped):
+def test_default_filename_escaping(
+    monkeypatch, os_name, user, device, escaped, directory
+):
     monkeypatch.setattr(_filename, "os", SimpleNamespace(name=os_name))
     assert (
         default_store_filename("@alice:example.org", ':<>"/\\|?*%\0\x01\x1f', "db")
-        == f"{user}_{escaped}.db"
+        == f"{directory}{user}_{escaped}.db"
     )
     assert default_store_filename("@alice:example.org", "DEVICE", "db") == (
         f"{user}_{device}.db"
     )
-    assert default_store_filename("@alice:example.org", "/", "db") == f"{user}_%2F.db"
+    assert (
+        default_store_filename("@alice:example.org", "/", "db")
+        == f"{directory}{user}_%2F.db"
+    )
     assert default_store_filename("@alice:example.org", "%2f", "db") == (
-        f"{user}_%252f.db"
+        f"{directory}{user}_%252f.db"
     )
 
 
@@ -102,17 +114,35 @@ def test_windows_names_distinct_after_case_folding(monkeypatch, left, right):
     )
 
 
-@pytest.mark.skipif(
-    sys.platform != "win32", reason="requires a native Windows filesystem"
+@pytest.mark.parametrize(
+    "device_ids",
+    [
+        pytest.param(
+            ("LAPTOP", "laptop"),
+            marks=pytest.mark.skipif(
+                sys.platform != "win32", reason="requires a native Windows filesystem"
+            ),
+            id="windows-case-folding",
+        ),
+        pytest.param(
+            ("DEV%1", "DEV%251"),
+            marks=pytest.mark.skipif(
+                os.name != "posix", reason="requires POSIX filename rules"
+            ),
+            id="posix-escape-overlap",
+        ),
+    ],
 )
-def test_windows_devices_differing_only_in_case_keep_independent_stores(tmp_path):
+def test_devices_keep_independent_stores(tmp_path, device_ids):
     user_id = "@alice:example.org"
     peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
     devices = DeviceStore()
     devices.add(peer)
     paths = []
     saved_keys = []
-    cases = [("LAPTOP", TrustState.ignored), ("laptop", TrustState.verified)]
+    cases = list(
+        zip(device_ids, (TrustState.ignored, TrustState.verified), strict=True)
+    )
     for device_id, trust_state in cases:
         store = DefaultStore(user_id, device_id, str(tmp_path))
         with closing(store.database):
@@ -175,10 +205,11 @@ def test_legacy_posix_database_requires_migration(tmp_path, store_class, device_
     ) as caught:
         open_store()
     assert repr(legacy.name) in str(caught.value)
-    assert repr(escaped.name) in str(caught.value)
+    assert repr(str(escaped.relative_to(tmp_path))) in str(caught.value)
     assert legacy.read_bytes() == original
     assert not escaped.exists()
 
+    escaped.parent.mkdir(exist_ok=True)
     legacy.rename(escaped)
     store = open_store()
     if store_class is DurableStore:

@@ -754,8 +754,8 @@ class DefaultStore(MatrixStore):
 
     This store uses an Sqlite database as the main storage format while device
     trust state is stored in plaintext files using a format similar to the ssh
-    known_hosts file format. The files will be created in the same directory as
-    the main Sqlite database.
+    known_hosts file format. Trust files are relative to ``store_path``. On
+    POSIX, escaped default filenames live in its ``nio-escaped`` subdirectory.
 
     One such file is created for each of the 3 valid states (verified,
     blacklisted, ignored). If a device isn't found in any of those files the
