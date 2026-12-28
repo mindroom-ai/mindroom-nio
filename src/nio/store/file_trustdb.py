@@ -92,7 +92,7 @@ class KeyStore:
     def _load(self, filename: str):
         self._assert_ownership()
         try:
-            with open(filename) as f:
+            with open(filename, encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
 
@@ -128,7 +128,7 @@ class KeyStore:
 
     def _save(self):
         self._assert_ownership()
-        with atomic_write(self._filename, overwrite=True) as f:
+        with atomic_write(self._filename, overwrite=True, encoding="utf-8") as f:
             for entry in self._entries:
                 line = entry.to_line()
                 f.write(line)

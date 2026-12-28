@@ -15,7 +15,7 @@
 """Minimal stdlib replacement for the unmaintained ``atomicwrites`` package.
 
 Only the subset of the old ``atomicwrites.atomic_write`` API that nio used is
-provided: text-mode writes with an ``overwrite`` flag.
+provided: text-mode writes with optional ``overwrite`` and ``encoding`` arguments.
 """
 
 from __future__ import annotations
@@ -54,7 +54,10 @@ def _create_at(tmp_path: str, path: str) -> None:
 
 @contextmanager
 def atomic_write(
-    path: str | os.PathLike[str], overwrite: bool = False
+    path: str | os.PathLike[str],
+    overwrite: bool = False,
+    *,
+    encoding: str | None = None,
 ) -> Iterator[IO[str]]:
     """Write to ``path`` atomically via a temporary file in the same directory.
 
@@ -72,13 +75,14 @@ def atomic_write(
         overwrite: If ``False`` (the default), raise ``FileExistsError``
             when the destination already exists, matching the behavior of
             ``atomicwrites.atomic_write``.
+        encoding: The text encoding. If ``None``, use Python's default encoding.
     """
     path = os.fspath(path)
     directory = os.path.dirname(os.path.abspath(path))
 
     fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix="~")
     try:
-        with os.fdopen(fd, "w") as file:
+        with os.fdopen(fd, "w", encoding=encoding) as file:
             yield file
             file.flush()
             os.fsync(file.fileno())

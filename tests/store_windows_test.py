@@ -140,6 +140,40 @@ def test_windows_store_names_and_trust_adoption(
             assert loaded.trust_state is TrustState.ignored
 
 
+def test_default_store_round_trips_utf8_trust_sidecar(tmp_path):
+    user_id, device_id = "@alice:example.org", "DEVICE"
+    peer = OlmDevice("@bob:example.org", "PHONE📱", OlmAccount().identity_keys)
+    devices = DeviceStore()
+    devices.add(peer)
+
+    store = DefaultStore(user_id, device_id, str(tmp_path))
+    with closing(store.database):
+        store.save_account(OlmAccount())
+        store.save_device_keys(devices)
+        assert store.verify_device(peer)
+
+    sidecar = tmp_path / default_store_filename(user_id, device_id, "trusted_devices")
+    assert sidecar.read_text(encoding="utf-8") == (
+        f"{peer.user_id} {peer.id} matrix-ed25519 {peer.ed25519}\n"
+    )
+
+    reopened = DefaultStore(user_id, device_id, str(tmp_path))
+    with closing(reopened.database):
+        assert reopened.is_device_verified(peer)
+
+    with closing(
+        DurableStore(
+            tmp_path,
+            user_id=user_id,
+            device_id=device_id,
+            consumer_id=UUID(int=1),
+            source_store_class=DefaultStore,
+        )
+    ) as durable:
+        loaded = durable.matrix.load_device_keys()[peer.user_id][peer.id]
+        assert loaded.trust_state is TrustState.verified
+
+
 @pytest.mark.parametrize(
     ("left", "right"),
     [
