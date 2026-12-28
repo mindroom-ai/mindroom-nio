@@ -44,15 +44,45 @@ def default_store_filename(user_id: str, device_id: str, suffix: str) -> str:
     return f"{user_id}_{device_id}.{suffix}"
 
 
+def _check_windows_legacy_stream(root: Path, legacy: str, filename: str) -> None:
+    # Probe only a single Matrix-style base:stream name, never a drive, path,
+    # or explicit stream type. Checking the base file would miss named streams.
+    base, colon, stream = legacy.partition(":")
+    if (
+        not base.startswith("@")
+        or not colon
+        or ":" in stream
+        or any(ch in '/\\<>"|?*' or ord(ch) < 32 for ch in legacy)
+    ):
+        return
+    try:
+        (root / base).lstat()
+        with (root / legacy).open("rb"):
+            pass
+    except FileNotFoundError:
+        return
+    raise LocalProtocolError(
+        f"legacy Windows store stream {legacy!r} requires migration to {filename!r}; "
+        "close all clients, back up the store including its streams, and verify "
+        "the legacy data belongs to this account and device before copying the "
+        "stream contents to the escaped filename without overwriting existing data. "
+        "Migrate any SQLite companion streams and trust streams as well, then "
+        "remove only the migrated streams, not their host file."
+    )
+
+
 def checked_store_filename(
     store_path: str | Path, user_id: str, device_id: str, suffix: str
 ) -> str:
-    """Prepare the escaped directory without bypassing a legacy POSIX file."""
+    """Return the new name without bypassing an existing legacy store file."""
     filename = default_store_filename(user_id, device_id, suffix)
     legacy = f"{user_id}_{device_id}.{suffix}"
-    if os.name == "nt" or legacy == filename:
+    if legacy == filename:
         return filename
     root = Path(store_path)
+    if os.name == "nt":
+        _check_windows_legacy_stream(root, legacy, filename)
+        return filename
     # Never probe a legacy name that could traverse outside the store directory.
     if "/" not in legacy and "\0" not in legacy:
         try:

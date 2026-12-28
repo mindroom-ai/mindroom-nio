@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Support Windows SQLite encryption stores with safe default filenames and Windows file locking. If an older release stored a database in an NTFS alternate data stream, the store now reports which stream needs migration rather than creating a new identity. Stop all clients and back up the store with a tool that preserves NTFS streams. Verify the data belongs to the intended account and device, then copy the named stream's contents to the ordinary file named in the error (including any SQLite companion and trust streams under their corresponding escaped names), verify the copies, then remove only the migrated streams. In PowerShell, `Remove-Item -LiteralPath <host-file> -Stream <stream-name>` removes a named stream without deleting its host file or other streams. Do not overwrite an existing database when migrating.
+
 ## 1.5.2
 
 - Add `AsyncClient.encrypted_to_device(..., volatile=True)` for short-lived replies to a device that was just authenticated. With durable sync, it sends over the existing Olm session without waiting for the crypto lock, and is not stored for replay, so a crash can lose it. Without a usable session, or while other to-device messages for that device are waiting, it uses the regular durable send. Without durable sync it has no effect (#139).

@@ -14,7 +14,7 @@ from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
 from nio.store import DefaultStore, MatrixStore, SqliteStore, _filename, _sqlite_lease
-from nio.store._filename import default_store_filename
+from nio.store._filename import checked_store_filename, default_store_filename
 from nio.store._sqlite_lease import FileLease
 
 
@@ -174,6 +174,70 @@ def test_devices_keep_independent_stores(tmp_path, device_ids):
                 durable.matrix.load_device_keys()[peer.user_id][peer.id].trust_state
                 is trust_state
             )
+
+
+@pytest.mark.parametrize("store_class", [DefaultStore, SqliteStore, DurableStore])
+def test_windows_legacy_database_stream_requires_migration(
+    tmp_path, monkeypatch, store_class
+):
+    monkeypatch.setattr(_filename, "os", SimpleNamespace(name="nt"))
+    user_id, device_id = "@alice:example.org", "DEVICE"
+    legacy = tmp_path / f"{user_id}_{device_id}.db"
+    escaped = tmp_path / default_store_filename(user_id, device_id, "db")
+    fixture = SqliteStore(user_id, device_id, str(tmp_path), database_name="fixture.db")
+    with closing(fixture.database):
+        fixture.save_account(OlmAccount())
+    original = (tmp_path / "fixture.db").read_bytes()
+    # On Windows this is a real NTFS stream, not the unnamed contents of @alice.
+    base = tmp_path / "@alice"
+    base.touch()
+    assert checked_store_filename(tmp_path, user_id, device_id, "db") == escaped.name
+    legacy.write_bytes(original)
+
+    def open_store():
+        if store_class is DurableStore:
+            store = DurableStore(
+                tmp_path, user_id=user_id, device_id=device_id, consumer_id=UUID(int=1)
+            )
+            store.close()
+        else:
+            store_class(user_id, device_id, str(tmp_path)).database.close()
+
+    with pytest.raises(
+        LocalProtocolError, match="legacy Windows store stream .* requires migration"
+    ) as caught:
+        open_store()
+    assert repr(legacy.name) in str(caught.value)
+    assert repr(escaped.name) in str(caught.value)
+    assert legacy.read_bytes() == original
+    assert base.read_bytes() == b""
+    assert not escaped.exists()
+
+
+@pytest.mark.parametrize(
+    ("user_id", "device_id"),
+    [
+        ("C:example.org", "DEVICE"),
+        ("@alice:example.org:8448", "DEVICE"),
+        ("@alice:example.org", "../DEVICE"),
+        ("@alice:example.org", "..\\DEVICE"),
+        ("@alice:example.org", "DEV\0ICE"),
+    ],
+)
+def test_windows_does_not_probe_unsafe_legacy_paths(
+    tmp_path, monkeypatch, user_id, device_id
+):
+    monkeypatch.setattr(_filename, "os", SimpleNamespace(name="nt"))
+
+    def unexpected_probe(*args, **kwargs):
+        pytest.fail("probed an unsafe legacy path")
+
+    with monkeypatch.context() as probe:
+        probe.setattr(Path, "lstat", unexpected_probe)
+        probe.setattr(Path, "open", unexpected_probe)
+        assert checked_store_filename(tmp_path, user_id, device_id, "db") == (
+            default_store_filename(user_id, device_id, "db")
+        )
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
