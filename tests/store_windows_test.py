@@ -58,12 +58,17 @@ def test_default_filename_escaping(
 
 
 @pytest.mark.parametrize("store_class", [DefaultStore, SqliteStore])
-def test_windows_store_names_and_trust_adoption(tmp_path, monkeypatch, store_class):
+@pytest.mark.parametrize(
+    "device_id",
+    ["DEV/ICE%", "A" * 72, "A" * 80],
+    ids=["escaped", "long-sidecar", "long"],
+)
+def test_windows_store_names_and_trust_adoption(
+    tmp_path, monkeypatch, store_class, device_id
+):
     monkeypatch.setattr(_filename, "os", SimpleNamespace(name="nt"))
     user_id = "@alice:example.org"
-    device_id = "DEV/ICE%"
-    stem = "@alice%3Aexample.org_%44%45%56%2F%49%43%45%25"
-    db_path = tmp_path / f"{stem}.db"
+    db_path = tmp_path / default_store_filename(user_id, device_id, "db")
     store = store_class(user_id, device_id, str(tmp_path))
     device = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
     devices = DeviceStore()
@@ -71,36 +76,46 @@ def test_windows_store_names_and_trust_adoption(tmp_path, monkeypatch, store_cla
     with closing(store.database):
         assert Path(store.database_path) == db_path
         assert db_path.is_file()
-        store.save_account(OlmAccount())
+        account = OlmAccount()
+        store.save_account(account)
         store.save_device_keys(devices)
         store.verify_device(device)
         store.ignore_devices([device])
         if store_class is DefaultStore:
             for suffix in ("trusted_devices", "blacklisted_devices", "ignored_devices"):
-                assert (tmp_path / f"{stem}.{suffix}").is_file()
+                path = tmp_path / default_store_filename(user_id, device_id, suffix)
+                assert path.is_file()
             # Closed stores probe through a read-only SQLite URI; literal '%'
             # escapes in the pathname must survive URI decoding.
             store.database.close()
         assert store.is_device_ignored(device)
 
-    with closing(
-        DurableStore(
-            tmp_path,
-            user_id=user_id,
-            device_id=device_id,
-            consumer_id=UUID(int=1),
-            source_store_class=store_class,
-        )
-    ) as durable:
-        assert durable.path == db_path.resolve()
-        loaded = durable.matrix.load_device_keys()[device.user_id][device.id]
-        assert loaded.trust_state is TrustState.ignored
+    reopened = store_class(user_id, device_id, str(tmp_path))
+    with closing(reopened.database):
+        assert reopened.load_account().identity_keys == account.identity_keys
+        assert reopened.is_device_ignored(device)
+
+    for _ in range(2):  # Adopt, then reopen the durable store.
+        with closing(
+            DurableStore(
+                tmp_path,
+                user_id=user_id,
+                device_id=device_id,
+                consumer_id=UUID(int=1),
+                source_store_class=store_class,
+            )
+        ) as durable:
+            assert durable.path == db_path.resolve()
+            assert durable.matrix.load_account().identity_keys == account.identity_keys
+            loaded = durable.matrix.load_device_keys()[device.user_id][device.id]
+            assert loaded.trust_state is TrustState.ignored
 
 
 @pytest.mark.parametrize(
     ("left", "right"),
     [
         (("@alice:example.org", "LAPTOP"), ("@alice:example.org", "laptop")),
+        (("@alice:example.org", "A" * 80), ("@alice:example.org", "a" + "A" * 79)),
         (("@alice:EXAMPLE.ORG", "laptop"), ("@alice:example.org", "laptop")),
         (("@alice:example.org", "É"), ("@alice:example.org", "é")),
         (("@alice:example.org_x", "y"), ("@alice:example.org", "x_y")),
@@ -244,13 +259,23 @@ def test_windows_does_not_probe_unsafe_legacy_paths(
 @pytest.mark.parametrize(
     "store_class", [MatrixStore, DefaultStore, SqliteStore, DurableStore]
 )
-@pytest.mark.parametrize("device_id", ["DEV%1", "DEV\\1"])
-def test_legacy_posix_database_requires_migration(tmp_path, store_class, device_id):
-    user_id = "@alice:example.org"
-    legacy = tmp_path / f"{user_id}_{device_id}.db"
+@pytest.mark.parametrize(
+    ("user_id", "device_id"),
+    [
+        ("@alice:example.org", "DEV%1"),
+        ("@alice:example.org", "DEV\\1"),
+        ("@eng/team:example.org", "DEVICE"),
+    ],
+)
+def test_legacy_posix_database_requires_migration(
+    tmp_path, store_class, user_id, device_id
+):
+    legacy_name = f"{user_id}_{device_id}.db"
+    legacy = tmp_path / legacy_name
+    legacy.parent.mkdir(exist_ok=True)
     escaped = tmp_path / default_store_filename(user_id, device_id, "db")
     old_store = SqliteStore(
-        user_id, device_id, str(tmp_path), database_name=legacy.name
+        user_id, device_id, str(tmp_path), database_name=legacy_name
     )
     account = OlmAccount()
     with closing(old_store.database):
@@ -268,7 +293,7 @@ def test_legacy_posix_database_requires_migration(tmp_path, store_class, device_
         LocalProtocolError, match="legacy POSIX store file .* requires migration"
     ) as caught:
         open_store()
-    assert repr(legacy.name) in str(caught.value)
+    assert repr(legacy_name) in str(caught.value)
     assert repr(str(escaped.relative_to(tmp_path))) in str(caught.value)
     assert legacy.read_bytes() == original
     assert not escaped.exists()
@@ -282,6 +307,25 @@ def test_legacy_posix_database_requires_migration(tmp_path, store_class, device_
     else:
         with closing(store.database):
             assert store.load_account().identity_keys == account.identity_keys
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX paths and symlinks")
+def test_posix_legacy_paths_outside_store_are_ignored(tmp_path):
+    root = tmp_path / "store"
+    root.mkdir()
+    outside = tmp_path / "team:example.org_DEVICE.db"
+    outside.write_bytes(b"outside the store")
+    (root / "@eng").symlink_to(tmp_path, target_is_directory=True)
+
+    for user_id in (
+        "@eng/team:example.org",
+        "../team:example.org",
+        f"{tmp_path}/team:example.org",
+    ):
+        assert checked_store_filename(root, user_id, "DEVICE", "db") == (
+            default_store_filename(user_id, "DEVICE", "db")
+        )
+    assert outside.read_bytes() == b"outside the store"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
