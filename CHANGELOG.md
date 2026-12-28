@@ -2,6 +2,11 @@
 
 All notable changes to this project will be documented in this file.
 
+## 1.5.2
+
+- Add `AsyncClient.encrypted_to_device(..., volatile=True)` for short-lived replies to a device that was just authenticated. It sends over the existing Olm session without waiting for the crypto lock, and is not stored for replay, so a crash can lose it. Without a usable session, or while other to-device messages for that device are waiting, it uses the regular durable send (#139).
+- Keep idle HTTP connections open for 60 seconds instead of 15, and retry immediately after the first dropped connection (#139).
+
 ## 1.5.1
 
 - Import and export room keys much faster: derive the key with PyCryptodome's native PBKDF2. Outside durable sync, `AsyncClient.import_keys()` saves in small batches and lets other tasks run in between. It returns the number of keys read from the file (#136).
