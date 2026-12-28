@@ -44,8 +44,8 @@ class FileLease:
             fd = self.fd
             self.fd = -1
             try:
-                # Unlocking an inherited descriptor would release the parent's lease.
-                if self.pid == os.getpid():
+                # On POSIX, keep the lease until the last inherited descriptor closes.
+                if os.name == "nt":
                     with suppress(Exception):
                         unlock(fd)
             finally:

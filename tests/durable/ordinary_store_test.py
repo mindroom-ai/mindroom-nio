@@ -61,7 +61,8 @@ store.close()
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
-def test_forked_child_close_preserves_parent_lease(tmp_path):
+@pytest.mark.parametrize("first", ["child", "parent"])
+def test_forked_lease_stays_held_until_both_close(tmp_path, first):
     program = """
 import os
 import sys
@@ -71,21 +72,42 @@ from nio.exceptions import LocalProtocolError
 from nio.store._sqlite_lease import FileLease
 
 path = Path(sys.argv[1])
-with closing(FileLease(path)) as lease:
-    pid = os.fork()
-    if pid == 0:
-        lease.close()
-        os._exit(0)
-    assert os.waitpid(pid, 0)[1] == 0
+first = sys.argv[2]
+
+
+def assert_held():
     try:
-        FileLease(path)
+        with closing(FileLease(path)):
+            raise AssertionError(f"{first} released the lease before both closed")
     except LocalProtocolError:
         pass
-    else:
-        raise AssertionError("child close released the parent's lease")
+
+
+with closing(FileLease(path, exclusive=False)) as lease:
+    reader, writer = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(writer)
+        os.read(reader, 1)  # Wait for the parent to close its end of the pipe.
+        os.close(reader)
+        lease.close()
+        os._exit(0)
+    os.close(reader)
+    try:
+        if first == "parent":
+            lease.close()
+            assert_held()
+    finally:
+        os.close(writer)
+        assert os.waitpid(pid, 0)[1] == 0
+    if first == "child":
+        assert_held()
+
+with closing(FileLease(path)) as reopened:
+    reopened.assert_open()
 """
     result = subprocess.run(
-        [sys.executable, "-c", program, str(tmp_path / "store.db")],
+        [sys.executable, "-c", program, str(tmp_path / "store.db"), first],
         capture_output=True,
         text=True,
         timeout=20,
