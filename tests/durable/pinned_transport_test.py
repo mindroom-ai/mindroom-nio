@@ -130,9 +130,11 @@ async def test_explicit_query_keeps_missing_user_dirty(tmp_path, durable, body):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("durable", [False, True])
+@pytest.mark.parametrize(
+    "durable,volatile", [(False, False), (False, True), (True, False)]
+)
 async def test_encrypted_send_discovers_claims_and_delivers_custom_payload(
-    tmp_path, peer, durable
+    tmp_path, peer, durable, volatile
 ):
     peer_olm, keys = peer
     requests = []
@@ -166,7 +168,9 @@ async def test_encrypted_send_discovers_claims_and_delivers_custom_payload(
     async with homeserver(None, query=query, membership=send) as (url, _):
         async with transport_client(tmp_path, url, durable) as (nio_client, _):
             response = await nio_client.encrypted_to_device(
-                notice(), recipient_ed25519=peer_olm.account.identity_keys["ed25519"]
+                notice(),
+                recipient_ed25519=peer_olm.account.identity_keys["ed25519"],
+                volatile=volatile,
             )
             assert isinstance(response, ToDeviceResponse)
             assert requests == ["query", "claim", "send"]

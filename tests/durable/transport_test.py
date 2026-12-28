@@ -3,7 +3,13 @@
 import asyncio
 
 import pytest
-from aiohttp import ClientConnectionError, ClientPayloadError, web
+from aiohttp import (
+    ClientConnectionError,
+    ClientOSError,
+    ClientPayloadError,
+    ServerDisconnectedError,
+    web,
+)
 
 from nio.durable.transport import ConnectionRetriesExhausted, Transport
 from nio.exceptions import LocalProtocolError
@@ -86,7 +92,14 @@ async def test_retry_delay_is_cancellable():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error_type", [ClientConnectionError, ClientPayloadError, TimeoutError]
+    "error_type",
+    [
+        ClientConnectionError,
+        ClientPayloadError,
+        TimeoutError,
+        ServerDisconnectedError,
+        ClientOSError,
+    ],
 )
 async def test_connection_exhaustion_is_typed_and_preserves_cause(
     monkeypatch, error_type
@@ -94,6 +107,7 @@ async def test_connection_exhaustion_is_typed_and_preserves_cause(
     """Supervisors can distinguish exhausted transient failures from invalid state."""
     failure = error_type("offline")
     requests = []
+    delays = []
 
     class OfflineClient:
         access_token = "test-token"
@@ -102,8 +116,8 @@ async def test_connection_exhaustion_is_typed_and_preserves_cause(
             requests.append((method, path, body))
             raise failure
 
-    async def no_delay(_delay):
-        pass
+    async def no_delay(delay):
+        delays.append(delay)
 
     monkeypatch.setattr("nio.durable.transport.asyncio.sleep", no_delay)
     with pytest.raises(ConnectionRetriesExhausted) as caught:
@@ -115,3 +129,35 @@ async def test_connection_exhaustion_is_typed_and_preserves_cause(
     assert str(caught.value) == "durable HTTP connection retries exhausted"
     assert caught.value.__cause__ is failure
     assert requests == [("PUT", "/sync", '{"exact":"body"}')] * 5
+    assert delays == (
+        [1, 2, 4]
+        if isinstance(failure, (ServerDisconnectedError, ClientOSError))
+        else [0.5, 1, 2, 4]
+    )
+
+
+@pytest.mark.asyncio
+async def test_put_recovers_when_server_closes_an_idle_pooled_socket():
+    received = []
+
+    async def send(request):
+        received.append((request.transport, request.path, await request.text()))
+        return web.json_response({})
+
+    async with homeserver(None, membership=send) as (url, _):
+        nio_client = client()
+        nio_client.homeserver = url
+        transport = Transport(nio_client, 1024)
+        path, body = "/sendToDevice/m.room.encrypted/txn", '{"exact":"body"}'
+        try:
+            assert await transport.request("PUT", path, body) == b"{}"
+            session = nio_client.client_session
+            assert await transport.request("PUT", path, body) == b"{}"
+            idle = received[0][0]
+            assert received[1][0] is idle
+            idle.close()
+            assert await transport.request("PUT", path, body) == b"{}"
+            assert nio_client.client_session is session and received[2][0] is not idle
+            assert [item[1:] for item in received] == [(path, body)] * 3
+        finally:
+            await nio_client.close()

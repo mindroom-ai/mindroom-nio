@@ -1,4 +1,4 @@
-"""Public crypto calls and maintenance share one retained HTTP request."""
+"""Coordinate outbound crypto, retaining HTTP requests unless asked not to."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import json
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from .._json_copy import decode_event_json
 from ..api import Api
@@ -34,8 +36,11 @@ from .crypto import CryptoRequest
 
 if TYPE_CHECKING:
     from ..client.async_client import _HttpBinding
+    from ..crypto.device import OlmDevice
     from ..crypto.to_device import EncryptedToDevice
     from .client import DurableSync
+
+_VOLATILE_MAX_PER_DEVICE = 24
 
 
 class OutboundCrypto:
@@ -47,6 +52,9 @@ class OutboundCrypto:
         self.member_cache: dict[str, list[str] | None] = {}
         self.maintenance_due = self.client.should_claim_keys
         self._unsent_check: tuple[CryptoRequest, Callable[[], None]] | None = None
+        self._volatile_semaphores: WeakValueDictionary[str, asyncio.Semaphore] = (
+            WeakValueDictionary()
+        )
 
     def invalidate_users(self, users: Iterable[str]) -> None:
         changed = set(users)
@@ -274,6 +282,90 @@ class OutboundCrypto:
             response = await self._send(request, http_binding=http_binding)
             assert isinstance(response, ToDeviceResponse)
             return response
+
+    async def volatile_encrypted_to_device(
+        self, operation: EncryptedToDevice
+    ) -> ToDeviceResponse:
+        http_binding = self.client._http_binding()
+        olm = self.crypto.olm
+        recipient = operation.message.recipient
+
+        def check_active() -> None:
+            self.session._assert_active()
+            http_binding.check(self.client)
+
+        def check_target() -> tuple[OlmDevice | None, LocalProtocolError | None]:
+            try:
+                device = operation.resolve_local(olm)
+            except LocalProtocolError as error:
+                return None, error
+            if (
+                device is None
+                or olm.session_store.get(device.curve25519) is None
+                or recipient in olm.users_for_key_query
+                or self.crypto.has_pending_query_for(recipient)
+                or self.crypto.has_pending_to_device_for(recipient, device.id)
+                or any(
+                    w.user_id == recipient and w.id == device.id
+                    for w in olm.wedged_devices
+                )
+            ):
+                return None, None
+            return device, None
+
+        http_binding.check(self.client)
+        await self.session._make_durable()
+        http_binding.check(self.client)
+        device, refusal = check_target()
+        if refusal is not None:
+            raise refusal
+        if device is None:
+            return await self.encrypted_to_device(operation, None)
+        curve25519 = device.curve25519
+
+        def before_attempt() -> None:
+            check_active()
+            current = operation.resolve_local(olm)
+            if current is None or current.curve25519 != curve25519:
+                raise LocalProtocolError(
+                    "encrypted to-device recipient changed before sending"
+                )
+
+        semaphore = self._volatile_semaphores.setdefault(
+            curve25519, asyncio.Semaphore(_VOLATILE_MAX_PER_DEVICE)
+        )
+        async with semaphore:
+            http_binding.check(self.client)
+            encrypted = None
+            async with self.async_transaction():
+                # Refusals have not mutated the ratchet and must not poison Olm.
+                current, refusal = check_target()
+                if current is not None and current.curve25519 == curve25519:
+                    encrypted = operation.encrypt(olm, current)
+            if refusal is not None:
+                raise refusal
+            if encrypted is not None:
+                method, path, body = Api.to_device(
+                    "", encrypted.type, encrypted.as_dict(), str(uuid4())
+                )
+                # Drain newer commits so transport need not suspend again before HTTP.
+                await self.session._make_durable()
+                raw = await self.session._transport.request(
+                    method, path, body, before_attempt=before_attempt
+                )
+                try:
+                    response = ToDeviceResponse.from_dict(
+                        decode_event_json(raw), encrypted
+                    )
+                except ValueError as error:
+                    raise LocalProtocolError(
+                        "invalid durable crypto response"
+                    ) from error
+                if not isinstance(response, ToDeviceResponse):
+                    raise LocalProtocolError("invalid durable crypto response")
+                return response
+            check_active()
+        return await self.encrypted_to_device(operation, None)
 
     async def keys_upload(self) -> KeysUploadResponse:
         async with self._locked() as http_binding:

@@ -2,7 +2,7 @@
 
 `AsyncClient.encrypted_to_device` sends a custom event to one exact Matrix device using Olm.
 The caller supplies the recipient's pinned Ed25519 key.
-Nio queries fresh signed device keys, rejects a missing, deleted, blacklisted, or mismatched device, and claims an Olm key when needed.
+By default, Nio queries fresh signed device keys, rejects a missing, deleted, blacklisted, or mismatched device, and claims an Olm key when needed.
 The pin authorizes this send without marking the device globally verified.
 
 ```python
@@ -38,6 +38,21 @@ Omitting `tx_id` lets Nio choose IDs and recognize an identical pending operatio
 Ordinary clients use the same validation and encryption path, but retain failed ciphertext only in memory.
 They do not provide crash-durable application sends.
 Durable HTTP errors raise typed exceptions from `nio.durable.transport`; ordinary requests can also return `ToDeviceError`.
+
+## Short-lived replies
+
+With `DurableSync`, pass `volatile=True` for a reply to a device you just authenticated and checked against the live store.
+When eligible, the reply uses the existing Olm session and local pin without a fresh key query or waiting behind unrelated crypto HTTP requests.
+The ratchet is still committed before HTTP, but a crash can lose the reply because its ciphertext and transaction ID are not stored for replay.
+Each transport attempt checks the client and recipient before sending, and retries reuse the same ciphertext and generated transaction ID.
+Do not pass `tx_id` with `volatile=True`.
+On ordinary clients, `volatile=True` does not change delivery behavior.
+
+Unknown devices, missing or wedged Olm sessions, dirty or retained key queries for the user, and queued or retained to-device messages targeting the device fall back to the regular durable send.
+Locally deleted, blacklisted, or mismatched devices are rejected instead.
+The device store can be stale, particularly for peers with no shared encrypted room, so omit `volatile=True` when you need a fresh server-side check.
+Nio caps concurrent volatile sends at 24 per Curve25519 key, but the cap does not limit how far a delayed reply can fall behind newer sends.
+Delivery is not guaranteed if losses or delays exceed vodozemac's 40-skipped-key window or five retained receiving chains (DH turns).
 
 ## Authenticated receive evidence
 

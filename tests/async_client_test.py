@@ -19,8 +19,10 @@ import aiofiles
 import pytest
 from aiohttp import (
     ClientSession,
+    TCPConnector,
     TraceRequestChunkSentParams,
 )
+from aiohttp_socks import ProxyConnector
 from aioresponses import CallbackResult, aioresponses
 from helpers import faker
 from playhouse.sqliteq import SqliteQueueDatabase
@@ -5596,6 +5598,15 @@ class TestClass:
 
         assert aioresponse.requests == {}
         assert TEST_ROOM_ID not in bob.olm.outbound_group_sessions
+
+    @pytest.mark.parametrize("proxy", [None, "socks5://127.0.0.1:1080"])
+    async def test_connector_keepalive(self, async_client, proxy):
+        async_client.proxy = proxy
+        session = await async_client._http_session()
+        assert type(session.connector) is (ProxyConnector if proxy else TCPConnector)
+        assert session.connector._keepalive_timeout == 60.0
+        assert session.connector_owner
+        assert session.timeout.total == async_client.config.request_timeout
 
     async def test_connect_wrapper(self, async_client, aioresponse, monkeypatch):
         aioresponse.post(

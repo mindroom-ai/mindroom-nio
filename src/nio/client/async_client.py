@@ -52,6 +52,7 @@ from aiohttp import (
     ClientSession,
     ClientTimeout,
     ContentTypeError,
+    TCPConnector,
     TraceConfig,
 )
 from aiohttp.client_exceptions import ClientConnectionError
@@ -312,6 +313,7 @@ AsyncFile = (AsyncBufferedReader, AsyncTextIOWrapper)
 AsyncFileType = AsyncBufferedReader | AsyncTextIOWrapper
 
 logger = logging.getLogger(__name__)
+_KEEPALIVE_TIMEOUT = 60.0
 
 
 def _http_succeeded(response: Response) -> bool:
@@ -407,7 +409,13 @@ def client_session(func):
             trace = TraceConfig()
             trace.on_request_chunk_sent.append(on_request_chunk_sent)
 
-            connector = ProxyConnector.from_url(self.proxy) if self.proxy else None
+            connector = (
+                ProxyConnector.from_url(
+                    self.proxy, keepalive_timeout=_KEEPALIVE_TIMEOUT
+                )
+                if self.proxy
+                else TCPConnector(keepalive_timeout=_KEEPALIVE_TIMEOUT)
+            )
             self.client_session = ClientSession(
                 timeout=ClientTimeout(total=self.config.request_timeout),
                 trace_configs=[trace],
@@ -1784,10 +1792,11 @@ class AsyncClient(Client):
         *,
         recipient_ed25519: str,
         tx_id: str | None = None,
+        volatile: bool = False,
     ) -> ToDeviceResponse | ToDeviceError:
         """Encrypt and send a custom event to one exact pinned device.
 
-        Every new operation queries fresh signed device keys and claims an Olm
+        By default each new operation queries fresh signed device keys and claims an Olm
         key when needed. A pin authorizes this send without changing global
         device trust. Invalid/unavailable identities raise LocalProtocolError.
 
@@ -1804,19 +1813,28 @@ class AsyncClient(Client):
         completed IDs are not retained. Omitting it lets nio own retry IDs.
         Application request IDs, not Matrix transaction IDs, deduplicate new
         logical delivery attempts after a previously successful send.
+
+        With DurableSync, volatile=True can use an existing Olm session and
+        the locally pinned device without a fresh query or retaining the HTTP
+        request. Use it for short-lived replies to just-authenticated devices.
+        It cannot be combined with tx_id and has no effect on ordinary clients.
         """
         from ..crypto.to_device import EncryptedToDevice
 
+        if volatile and tx_id is not None:
+            raise LocalProtocolError(
+                "volatile encrypted to-device sends cannot specify a transaction ID"
+            )
         if tx_id is not None and (not isinstance(tx_id, str) or not tx_id):
             raise LocalProtocolError("transaction ID must be a nonempty string")
         assert self.device_id
         operation = EncryptedToDevice.prepare(
             message, recipient_ed25519, self.user_id, self.device_id
         )
-        if self._durable_session is not None:
-            return await self._durable_session._outbound.encrypted_to_device(
-                operation, tx_id
-            )
+        if (durable := self._durable_session) is not None:
+            if volatile:
+                return await durable._outbound.volatile_encrypted_to_device(operation)
+            return await durable._outbound.encrypted_to_device(operation, tx_id)
         assert self.olm
         async with self._encrypted_to_device_lock:
             pending = self._pending_encrypted_to_device

@@ -250,6 +250,22 @@ class CryptoMaintenance:
     def _pending(self) -> tuple[CryptoRequest, str | None] | None:
         return self._pending_state()[0]
 
+    def has_pending_query_for(self, user_id: str) -> bool:
+        if (pending := self._pending()) and pending[0].kind == "query":
+            return user_id in json.loads(pending[0].body).get("device_keys", {})
+        return False
+
+    def has_pending_to_device_for(self, user_id: str, device_id: str) -> bool:
+        if (pending := self._pending()) and pending[0].kind == "to_device":
+            targets = json.loads(pending[0].body).get("messages", {}).get(user_id, {})
+            if device_id in targets or "*" in targets:
+                return True
+        return any(
+            message.recipient == user_id
+            and message.recipient_device in (device_id, "*")
+            for message in self.olm.outgoing_to_device_messages
+        )
+
     def _pending_state(
         self,
     ) -> tuple[tuple[CryptoRequest, str | None] | None, str | None]:

@@ -74,6 +74,23 @@ class EncryptedToDevice:
         )
         return cls(clear, pin, hashlib.sha256(body.encode()).hexdigest())
 
+    def resolve_local(self, olm: Olm) -> OlmDevice | None:
+        """Resolve the pin against the live store, without querying the server."""
+        device = olm.device_store[self.message.recipient].get(
+            self.message.recipient_device
+        )
+        if device is None:
+            return None
+        if device.deleted or device.blacklisted:
+            raise LocalProtocolError(
+                "encrypted to-device recipient is unavailable or blocked"
+            )
+        if device.ed25519 != self.recipient_ed25519:
+            raise LocalProtocolError(
+                "encrypted to-device recipient identity does not match pin"
+            )
+        return device
+
     def resolve(self, olm: Olm, response: object) -> OlmDevice:
         """Require fresh signed identity as well as the current accepted cache."""
         user, device_id = self.message.recipient, self.message.recipient_device
