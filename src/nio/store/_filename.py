@@ -84,15 +84,14 @@ def _legacy_posix_file_exists(root: Path, legacy: str) -> bool:
     if "\0" in legacy or relative.is_absolute() or ".." in relative.parts:
         return False
     root = root.resolve()
-    path = root / relative
-    resolved = path.resolve()
-    # Do not probe escapes or mistake a current escaped filename for legacy data.
-    if not resolved.is_relative_to(root) or resolved.is_relative_to(
+    parent = (root / relative.parent).resolve()
+    # Keep the legacy entry inside the store without following a final symlink.
+    if not parent.is_relative_to(root) or parent.is_relative_to(
         root / _POSIX_ESCAPED_DIR
     ):
         return False
     try:
-        path.lstat()
+        (parent / relative.name).lstat()
     except (FileNotFoundError, NotADirectoryError):
         return False
     return True

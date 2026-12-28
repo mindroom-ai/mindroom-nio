@@ -260,42 +260,46 @@ def test_windows_does_not_probe_unsafe_legacy_paths(
     "store_class", [MatrixStore, DefaultStore, SqliteStore, DurableStore]
 )
 @pytest.mark.parametrize(
-    ("user_id", "device_id"),
+    ("user_id", "device_id", "symlink"),
     [
-        ("@alice:example.org", "DEV%1"),
-        ("@alice:example.org", "DEV\\1"),
-        ("@eng/team:example.org", "DEVICE"),
+        ("@alice:example.org", "DEV%1", False),
+        ("@alice:example.org", "DEV\\1", False),
+        ("@eng/team:example.org", "DEVICE", False),
+        pytest.param("@alice:example.org", "DEV%1", True, id="external-symlink"),
     ],
 )
 def test_legacy_posix_database_requires_migration(
-    tmp_path, store_class, user_id, device_id
+    tmp_path, store_class, user_id, device_id, symlink
 ):
+    root = tmp_path / "store"
     legacy_name = f"{user_id}_{device_id}.db"
-    legacy = tmp_path / legacy_name
-    legacy.parent.mkdir(exist_ok=True)
-    escaped = tmp_path / default_store_filename(user_id, device_id, "db")
-    old_store = SqliteStore(
-        user_id, device_id, str(tmp_path), database_name=legacy_name
-    )
+    legacy = root / legacy_name
+    legacy.parent.mkdir(parents=True)
+    escaped = root / default_store_filename(user_id, device_id, "db")
+    target = tmp_path / "external.db" if symlink else legacy
+    if symlink:
+        legacy.symlink_to(target)
+    old_store = SqliteStore(user_id, device_id, str(root), database_name=str(target))
     account = OlmAccount()
     with closing(old_store.database):
         old_store.save_account(account)
-    original = legacy.read_bytes()
+    original = target.read_bytes()
 
     def open_store():
         if store_class is DurableStore:
             return DurableStore(
-                tmp_path, user_id=user_id, device_id=device_id, consumer_id=UUID(int=1)
+                root, user_id=user_id, device_id=device_id, consumer_id=UUID(int=1)
             )
-        return store_class(user_id, device_id, str(tmp_path))
+        return store_class(user_id, device_id, str(root))
 
     with pytest.raises(
         LocalProtocolError, match="legacy POSIX store file .* requires migration"
     ) as caught:
         open_store()
     assert repr(legacy_name) in str(caught.value)
-    assert repr(str(escaped.relative_to(tmp_path))) in str(caught.value)
-    assert legacy.read_bytes() == original
+    assert repr(str(escaped.relative_to(root))) in str(caught.value)
+    assert legacy.is_symlink() is symlink
+    assert target.read_bytes() == original
     assert not escaped.exists()
 
     escaped.parent.mkdir(exist_ok=True)
@@ -330,37 +334,47 @@ def test_posix_legacy_paths_outside_store_are_ignored(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
 @pytest.mark.parametrize("adopt", [False, True])
-def test_legacy_posix_trust_sidecar_requires_migration_with_custom_db(tmp_path, adopt):
+@pytest.mark.parametrize("symlink", [False, True], ids=["regular", "external-symlink"])
+def test_legacy_posix_trust_sidecar_requires_migration_with_custom_db(
+    tmp_path, adopt, symlink
+):
+    root = tmp_path / "store"
+    root.mkdir()
     user_id, device_id = "@alice:example.org", "DEV%1"
     peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
     devices = DeviceStore()
     devices.add(peer)
-    store = DefaultStore(user_id, device_id, str(tmp_path), database_name="custom.db")
+    store = DefaultStore(user_id, device_id, str(root), database_name="custom.db")
     with closing(store.database):
         store.save_account(OlmAccount())
         store.save_device_keys(devices)
         store.verify_device(peer)
-    escaped = tmp_path / default_store_filename(user_id, device_id, "trusted_devices")
-    legacy = escaped.rename(tmp_path / f"{user_id}_{device_id}.trusted_devices")
+    escaped = root / default_store_filename(user_id, device_id, "trusted_devices")
+    legacy = root / f"{user_id}_{device_id}.trusted_devices"
+    if symlink:
+        target = escaped.rename(tmp_path / "external.trusted_devices")
+        legacy.symlink_to(target)
+    else:
+        escaped.rename(legacy)
 
     def open_store():
         if adopt:
             return DurableStore(
-                tmp_path,
+                root,
                 user_id=user_id,
                 device_id=device_id,
                 consumer_id=UUID(int=1),
                 database_name="custom.db",
                 source_store_class=DefaultStore,
             )
-        return DefaultStore(
-            user_id, device_id, str(tmp_path), database_name="custom.db"
-        )
+        return DefaultStore(user_id, device_id, str(root), database_name="custom.db")
 
     with pytest.raises(
         LocalProtocolError, match="legacy POSIX store file .* requires migration"
     ):
         open_store()
+    assert not escaped.exists()
+    assert legacy.is_symlink() is symlink
     legacy.rename(escaped)
     store = open_store()
     if adopt:
