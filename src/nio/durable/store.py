@@ -30,7 +30,7 @@ from ..store import (
     MatrixStore,
     SqliteStore,
 )
-from ..store._filename import checked_store_filename
+from ..store._filename import default_store_filename
 from ..store._sqlite_lease import FileLease
 from ..store.database import _schema_is_current
 from ._wal import (
@@ -245,8 +245,7 @@ class DurableStore:
         store_path = Path(store_path)
         store_path.mkdir(parents=True, exist_ok=True)
         database_path = store_path / (
-            database_name
-            or checked_store_filename(store_path, user_id, device_id, "db")
+            database_name or default_store_filename(user_id, device_id, "db")
         )
         self.path = database_path.resolve()
         self._closed = False
@@ -414,11 +413,11 @@ class DurableStore:
         # is a symlink into a different directory.
         sidecars = []
         for state, suffix in (
-            (TrustState.verified, "trusted_devices"),
-            (TrustState.blacklisted, "blacklisted_devices"),
-            (TrustState.ignored, "ignored_devices"),
+            (TrustState.verified, "trusted"),
+            (TrustState.blacklisted, "blacklisted"),
+            (TrustState.ignored, "ignored"),
         ):
-            filename = checked_store_filename(sidecar_dir, user_id, device_id, suffix)
+            filename = default_store_filename(user_id, device_id, f"{suffix}_devices")
             sidecars.append((state, KeyStore(str(sidecar_dir / filename))))
         with self.database.bind_ctx(self.matrix.models):
             for device in self.matrix.load_device_keys():

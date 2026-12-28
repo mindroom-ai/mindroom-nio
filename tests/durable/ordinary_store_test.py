@@ -1,6 +1,7 @@
 """Ordinary SQLite connections exclude adoption for their physical lifetime."""
 
 import gc
+import os
 import sqlite3
 import subprocess
 import sys
@@ -59,30 +60,32 @@ store.close()
         second.database.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stores require fcntl")
-def test_package_import_without_fcntl_and_ownership_failure(tmp_path):
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+def test_forked_child_close_preserves_parent_lease(tmp_path):
     program = """
+import os
 import sys
-sys.modules['fcntl'] = None
+from contextlib import closing
 from pathlib import Path
-from uuid import UUID
-import nio
-from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.store import SqliteStore
-for factory in (
-    lambda: SqliteStore('@alice:example.org', 'ALICE', sys.argv[1]),
-    lambda: DurableStore(Path(sys.argv[1]), user_id='@alice:example.org', device_id='ALICE', consumer_id=UUID(int=1)),
-):
+from nio.store._sqlite_lease import FileLease
+
+path = Path(sys.argv[1])
+with closing(FileLease(path)) as lease:
+    pid = os.fork()
+    if pid == 0:
+        lease.close()
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
     try:
-        factory()
-    except LocalProtocolError as error:
-        assert 'requires fcntl' in str(error)
+        FileLease(path)
+    except LocalProtocolError:
+        pass
     else:
-        raise AssertionError('ownership succeeded without filesystem locking')
+        raise AssertionError("child close released the parent's lease")
 """
     result = subprocess.run(
-        [sys.executable, "-c", program, str(tmp_path)],
+        [sys.executable, "-c", program, str(tmp_path / "store.db")],
         capture_output=True,
         text=True,
         timeout=20,

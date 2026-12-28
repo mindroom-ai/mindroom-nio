@@ -4,96 +4,33 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import sys
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from peewee import SqliteDatabase
+from portalocker import AlreadyLocked, LockFlags, lock, unlock
 
 from ..exceptions import LocalProtocolError
-
-if sys.platform == "win32":
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    class _Overlapped(ctypes.Structure):
-        _fields_ = [
-            ("Internal", ctypes.c_size_t),
-            ("InternalHigh", ctypes.c_size_t),
-            # Use the offset pair of the OVERLAPPED union, not its Pointer member.
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    _lock_file_ex = _kernel32.LockFileEx
-    _lock_file_ex.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(_Overlapped),
-    )
-    _lock_file_ex.restype = wintypes.BOOL
-    _unlock_file_ex = _kernel32.UnlockFileEx
-    _unlock_file_ex.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(_Overlapped),
-    )
-    _unlock_file_ex.restype = wintypes.BOOL
-
-    _LOCKFILE_FAIL_IMMEDIATELY = 0x1
-    _LOCKFILE_EXCLUSIVE_LOCK = 0x2
-    _ERROR_LOCK_VIOLATION = 33
-    _ERROR_IO_PENDING = 997
 
 
 class FileLease:
     """Lifetime sidecar lock; live database path replacement is unsupported."""
 
     def __init__(self, database_path: Path, *, exclusive: bool = True) -> None:
-        if sys.platform != "win32":
-            try:
-                import fcntl
-            except ImportError as error:
-                raise LocalProtocolError(
-                    "store filesystem ownership requires fcntl support"
-                ) from error
         self.pid = os.getpid()
         self.fd = os.open(
-            f"{database_path.resolve()}.ingest.lock",
-            os.O_CREAT | os.O_RDWR | getattr(os, "O_BINARY", 0),
-            0o600,
+            f"{database_path.resolve()}.ingest.lock", os.O_CREAT | os.O_RDWR, 0o600
         )
+        mode = LockFlags.EXCLUSIVE if exclusive else LockFlags.SHARED
         try:
-            if sys.platform == "win32":
-                flags = _LOCKFILE_FAIL_IMMEDIATELY
-                if exclusive:
-                    flags |= _LOCKFILE_EXCLUSIVE_LOCK
-                handle = msvcrt.get_osfhandle(self.fd)
-                offset = _Overlapped()
-                if not _lock_file_ex(handle, flags, 0, 1, 0, ctypes.byref(offset)):
-                    error_code = ctypes.get_last_error()
-                    if error_code in (_ERROR_LOCK_VIOLATION, _ERROR_IO_PENDING):
-                        raise LocalProtocolError("store lifetime lease is already held")
-                    raise ctypes.WinError(error_code)
-            else:
-                mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-                fcntl.flock(self.fd, mode | fcntl.LOCK_NB)
-        except BaseException as error:
-            os.close(self.fd)
-            self.fd = -1
-            if sys.platform != "win32" and isinstance(error, BlockingIOError):
-                raise LocalProtocolError(
-                    "store lifetime lease is already held"
-                ) from error
+            lock(self.fd, mode | LockFlags.NON_BLOCKING)
+        except AlreadyLocked as error:
+            self.close()
+            raise LocalProtocolError("store lifetime lease is already held") from error
+        except BaseException:
+            self.close()
             raise
 
     def assert_open(self) -> None:
@@ -104,13 +41,15 @@ class FileLease:
 
     def close(self) -> None:
         if self.fd >= 0:
+            fd = self.fd
+            self.fd = -1
             try:
-                if sys.platform == "win32":
-                    handle = msvcrt.get_osfhandle(self.fd)
-                    _unlock_file_ex(handle, 0, 1, 0, ctypes.byref(_Overlapped()))
+                # Unlocking an inherited descriptor would release the parent's lease.
+                if self.pid == os.getpid():
+                    with suppress(Exception):
+                        unlock(fd)
             finally:
-                os.close(self.fd)
-                self.fd = -1
+                os.close(fd)
 
 
 def check_ordinary_database(connection: sqlite3.Connection) -> None:

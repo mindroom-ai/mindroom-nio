@@ -4,12 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
-- Support Windows SQLite encryption stores with safe default filenames and Windows file locking.
-  If an older release stored a database in an NTFS alternate data stream, the store reports which stream needs migration rather than creating a new identity.
-  Stop all clients and back up the store with a tool that preserves NTFS streams.
-  Verify the data belongs to the intended account and device, then copy the named stream to the ordinary file named in the error, using the corresponding escaped names for any SQLite companion and trust streams.
-  Do not overwrite an existing database when migrating.
-  Verify the copies before removing only the migrated named streams, leaving their host file and other streams intact.
+- Support SQLite E2EE stores and FileLease on Windows.
 
 ## 1.5.2
 

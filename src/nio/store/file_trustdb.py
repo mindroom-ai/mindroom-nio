@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from collections.abc import Iterator
 from functools import wraps
 from typing import TYPE_CHECKING, Any
@@ -12,11 +11,6 @@ from . import logger
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-def _sidecar_encoding() -> str | None:
-    # Preserve the locale encoding of existing POSIX sidecars.
-    return "utf-8" if os.name == "nt" else None
 
 
 class Key:
@@ -98,7 +92,7 @@ class KeyStore:
     def _load(self, filename: str):
         self._assert_ownership()
         try:
-            with open(filename, encoding=_sidecar_encoding()) as f:
+            with open(filename) as f:
                 for line in f:
                     line = line.strip()
 
@@ -134,9 +128,7 @@ class KeyStore:
 
     def _save(self):
         self._assert_ownership()
-        with atomic_write(
-            self._filename, overwrite=True, encoding=_sidecar_encoding()
-        ) as f:
+        with atomic_write(self._filename, overwrite=True) as f:
             for entry in self._entries:
                 line = entry.to_line()
                 f.write(line)
