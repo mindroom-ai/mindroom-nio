@@ -6,8 +6,6 @@ from pathlib import Path
 
 from ..exceptions import LocalProtocolError
 
-_POSIX_UNSAFE = "%/\\\0"
-_POSIX_ESCAPED_DIR = "nio-escaped"
 # The longest suffix is .blacklisted_devices (longer than the lease and SQLite suffixes).
 _WINDOWS_STEM_LIMIT = 255 - len(".blacklisted_devices")
 
@@ -27,14 +25,8 @@ def _escape_windows_component(value: str) -> str:
     )
 
 
-def _escape_posix_component(value: str) -> str:
-    return "".join(
-        f"%{ord(ch):02X}" if ch in _POSIX_UNSAFE + "_" else ch for ch in value
-    )
-
-
 def default_store_filename(user_id: str, device_id: str, suffix: str) -> str:
-    """Return the relative store filename, preserving ordinary POSIX names."""
+    """Return the relative store filename, preserving literal POSIX names."""
     if os.name == "nt":
         user = _escape_windows_component(user_id)
         device = _escape_windows_component(device_id)
@@ -44,11 +36,6 @@ def default_store_filename(user_id: str, device_id: str, suffix: str) -> str:
             # so it cannot alias a regular stem, even under case folding.
             stem = "~" + sha256(stem.encode("ascii")).hexdigest()
         return f"{stem}.{suffix}"
-    if any(ch in user_id or ch in device_id for ch in _POSIX_UNSAFE):
-        # A flat escaped name could be another device's literal legacy name.
-        user = _escape_posix_component(user_id)
-        device = _escape_posix_component(device_id)
-        return f"{_POSIX_ESCAPED_DIR}/{user}_{device}.{suffix}"
     return f"{user_id}_{device_id}.{suffix}"
 
 
@@ -79,42 +66,13 @@ def _check_windows_legacy_stream(root: Path, legacy: str, filename: str) -> None
     )
 
 
-def _legacy_posix_file_exists(root: Path, legacy: str) -> bool:
-    relative = Path(legacy)
-    if "\0" in legacy or relative.is_absolute() or ".." in relative.parts:
-        return False
-    root = root.resolve()
-    parent = (root / relative.parent).resolve()
-    # Keep the legacy entry inside the store without following a final symlink.
-    if not parent.is_relative_to(root) or parent.is_relative_to(
-        root / _POSIX_ESCAPED_DIR
-    ):
-        return False
-    try:
-        (parent / relative.name).lstat()
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    return True
-
-
 def checked_store_filename(
     store_path: str | Path, user_id: str, device_id: str, suffix: str
 ) -> str:
-    """Return the new name without bypassing an existing legacy store file."""
+    """Return the default name without bypassing a legacy Windows stream."""
     filename = default_store_filename(user_id, device_id, suffix)
-    legacy = f"{user_id}_{device_id}.{suffix}"
-    if legacy == filename:
-        return filename
-    root = Path(store_path)
     if os.name == "nt":
-        _check_windows_legacy_stream(root, legacy, filename)
-        return filename
-    if _legacy_posix_file_exists(root, legacy):
-        raise LocalProtocolError(
-            f"legacy POSIX store file {legacy!r} requires migration to {filename!r}; "
-            f"close all clients using the store, back it up, and create {_POSIX_ESCAPED_DIR!r}. "
-            "Move the default-named database (with any SQLite companion files) "
-            "and trust sidecars to the escaped paths without overwriting existing files."
-        )
-    (root / _POSIX_ESCAPED_DIR).mkdir(exist_ok=True)
+        legacy = f"{user_id}_{device_id}.{suffix}"
+        if legacy != filename:
+            _check_windows_legacy_stream(Path(store_path), legacy, filename)
     return filename

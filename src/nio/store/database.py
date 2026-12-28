@@ -58,6 +58,17 @@ from ._filename import checked_store_filename, default_store_filename
 from ._sqlite_lease import FileLease, LeasedSqliteDatabase, check_ordinary_database
 
 
+def _sqlite_read_only_uri(uri: str) -> str:
+    """Convert a Path.as_uri() result to a read-only SQLite URI."""
+    if uri.startswith("file://%3F/"):
+        # Windows verbatim paths (\\?\...) require backslash separators.
+        uri = "file:%5C%5C" + uri.removeprefix("file://").replace("/", "%5C")
+    elif uri.startswith("file://") and not uri.startswith("file:///"):
+        # SQLite rejects remote authorities. Put //server/share in the path.
+        uri = "file:////" + uri.removeprefix("file://")
+    return uri + "?mode=ro"
+
+
 def _schema_is_current(
     database: SqliteDatabase,
     tables: set[str],
@@ -754,8 +765,8 @@ class DefaultStore(MatrixStore):
 
     This store uses an Sqlite database as the main storage format while device
     trust state is stored in plaintext files using a format similar to the ssh
-    known_hosts file format. Trust files are relative to ``store_path``. On
-    POSIX, escaped default filenames live in its ``nio-escaped`` subdirectory.
+    known_hosts file format. The files will be created in the same directory as
+    the main Sqlite database.
 
     One such file is created for each of the 3 valid states (verified,
     blacklisted, ignored). If a device isn't found in any of those files the
@@ -813,7 +824,9 @@ class DefaultStore(MatrixStore):
             lease = FileLease(Path(self.database_path), exclusive=False)
             try:
                 if self.database.is_closed():
-                    uri = Path(self.database_path).resolve().as_uri() + "?mode=ro"
+                    uri = _sqlite_read_only_uri(
+                        Path(self.database_path).resolve().as_uri()
+                    )
                     with closing(sqlite3.connect(uri, uri=True)) as probe:
                         try:
                             check_ordinary_database(probe)

@@ -13,48 +13,77 @@ import pytest
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.store import DefaultStore, MatrixStore, SqliteStore, _filename, _sqlite_lease
+from nio.store import DefaultStore, SqliteStore, _filename, _sqlite_lease
 from nio.store._filename import checked_store_filename, default_store_filename
 from nio.store._sqlite_lease import FileLease
+from nio.store.database import _sqlite_read_only_uri
+
+
+@pytest.mark.skipif(os.name == "nt", reason="requires POSIX filenames")
+def test_posix_default_filenames_remain_literal(tmp_path):
+    user_id, device_id, suffix = "@team/ops:example.org", "DEV%\\1", "db"
+    expected = f"{user_id}_{device_id}.{suffix}"
+    assert default_store_filename(user_id, device_id, suffix) == expected
+    assert checked_store_filename(tmp_path, user_id, device_id, suffix) == expected
+    assert not list(tmp_path.iterdir())
+
+
+def test_windows_default_filename_escaping(monkeypatch):
+    monkeypatch.setattr(_filename, "os", SimpleNamespace(name="nt"))
+    user = "@alice:example.org"
+    assert default_store_filename(user, ':<>"/\\|?*%\0\x01\x1f', "db") == (
+        "@alice%3Aexample.org_%3A%3C%3E%22%2F%5C%7C%3F%2A%25%00%01%1F.db"
+    )
+    assert default_store_filename(user, "DEVICE", "db") == (
+        "@alice%3Aexample.org_%44%45%56%49%43%45.db"
+    )
+    assert default_store_filename(user, "/", "db") == "@alice%3Aexample.org_%2F.db"
+    assert default_store_filename(user, "%2f", "db") == "@alice%3Aexample.org_%252f.db"
 
 
 @pytest.mark.parametrize(
-    ("os_name", "user", "device", "escaped", "directory"),
+    ("uri", "expected"),
     [
+        ("file:///tmp/store%252F%20%23.db", "file:///tmp/store%252F%20%23.db"),
+        ("file:///C:/store%252F%20%23.db", "file:///C:/store%252F%20%23.db"),
         (
-            "posix",
-            "@alice:example.org",
-            "DEVICE",
-            ':<>"%2F%5C|?*%25%00\x01\x1f',
-            "nio-escaped/",
+            "file://server/share/store%252F%20%23.db",
+            "file:////server/share/store%252F%20%23.db",
         ),
         (
-            "nt",
-            "@alice%3Aexample.org",
-            "%44%45%56%49%43%45",
-            "%3A%3C%3E%22%2F%5C%7C%3F%2A%25%00%01%1F",
-            "",
+            "file://%3F/UNC/server/share/store%252F%20%23.db",
+            "file:%5C%5C%3F%5CUNC%5Cserver%5Cshare%5Cstore%252F%20%23.db",
+        ),
+        (
+            "file://%3F/C%3A/store%252F%20%23.db",
+            "file:%5C%5C%3F%5CC%3A%5Cstore%252F%20%23.db",
         ),
     ],
+    ids=["posix", "windows-drive", "windows-unc", "verbatim-unc", "verbatim-drive"],
 )
-def test_default_filename_escaping(
-    monkeypatch, os_name, user, device, escaped, directory
-):
-    monkeypatch.setattr(_filename, "os", SimpleNamespace(name=os_name))
-    assert (
-        default_store_filename("@alice:example.org", ':<>"/\\|?*%\0\x01\x1f', "db")
-        == f"{directory}{user}_{escaped}.db"
+def test_sqlite_read_only_uri(uri, expected):
+    assert _sqlite_read_only_uri(uri) == expected + "?mode=ro"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses POSIX // paths to emulate a share")
+def test_closed_store_accepts_sqlite_unc_uri(tmp_path, monkeypatch):
+    store = DefaultStore(
+        "@alice:example.org", "DEVICE", str(tmp_path), database_name="store%2F #.db"
     )
-    assert default_store_filename("@alice:example.org", "DEVICE", "db") == (
-        f"{user}_{device}.db"
-    )
-    assert (
-        default_store_filename("@alice:example.org", "/", "db")
-        == f"{directory}{user}_%2F.db"
-    )
-    assert default_store_filename("@alice:example.org", "%2f", "db") == (
-        f"{directory}{user}_%252f.db"
-    )
+    peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
+    with closing(store.database):
+        store.verify_device(peer)
+
+    # Simulate Path.as_uri() returning an authority. SQLite must pass //...
+    # to its VFS as a path, which maps to our existing file on POSIX.
+    path_type = type(tmp_path)
+    original_as_uri = path_type.as_uri
+
+    def as_uri(path):
+        return original_as_uri(path).replace("file:///", "file://", 1)
+
+    monkeypatch.setattr(path_type, "as_uri", as_uri)
+    assert store.is_device_verified(peer)
 
 
 @pytest.mark.parametrize("store_class", [DefaultStore, SqliteStore])
@@ -129,35 +158,17 @@ def test_windows_names_distinct_after_case_folding(monkeypatch, left, right):
     )
 
 
-@pytest.mark.parametrize(
-    "device_ids",
-    [
-        pytest.param(
-            ("LAPTOP", "laptop"),
-            marks=pytest.mark.skipif(
-                sys.platform != "win32", reason="requires a native Windows filesystem"
-            ),
-            id="windows-case-folding",
-        ),
-        pytest.param(
-            ("DEV%1", "DEV%251"),
-            marks=pytest.mark.skipif(
-                os.name != "posix", reason="requires POSIX filename rules"
-            ),
-            id="posix-escape-overlap",
-        ),
-    ],
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="requires a native Windows filesystem"
 )
-def test_devices_keep_independent_stores(tmp_path, device_ids):
+def test_case_folded_device_ids_keep_independent_stores(tmp_path):
     user_id = "@alice:example.org"
     peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
     devices = DeviceStore()
     devices.add(peer)
     paths = []
     saved_keys = []
-    cases = list(
-        zip(device_ids, (TrustState.ignored, TrustState.verified), strict=True)
-    )
+    cases = (("LAPTOP", TrustState.ignored), ("laptop", TrustState.verified))
     for device_id, trust_state in cases:
         store = DefaultStore(user_id, device_id, str(tmp_path))
         with closing(store.database):
@@ -253,136 +264,6 @@ def test_windows_does_not_probe_unsafe_legacy_paths(
         assert checked_store_filename(tmp_path, user_id, device_id, "db") == (
             default_store_filename(user_id, device_id, "db")
         )
-
-
-@pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
-@pytest.mark.parametrize(
-    "store_class", [MatrixStore, DefaultStore, SqliteStore, DurableStore]
-)
-@pytest.mark.parametrize(
-    ("user_id", "device_id", "symlink"),
-    [
-        ("@alice:example.org", "DEV%1", False),
-        ("@alice:example.org", "DEV\\1", False),
-        ("@eng/team:example.org", "DEVICE", False),
-        pytest.param("@alice:example.org", "DEV%1", True, id="external-symlink"),
-    ],
-)
-def test_legacy_posix_database_requires_migration(
-    tmp_path, store_class, user_id, device_id, symlink
-):
-    root = tmp_path / "store"
-    legacy_name = f"{user_id}_{device_id}.db"
-    legacy = root / legacy_name
-    legacy.parent.mkdir(parents=True)
-    escaped = root / default_store_filename(user_id, device_id, "db")
-    target = tmp_path / "external.db" if symlink else legacy
-    if symlink:
-        legacy.symlink_to(target)
-    old_store = SqliteStore(user_id, device_id, str(root), database_name=str(target))
-    account = OlmAccount()
-    with closing(old_store.database):
-        old_store.save_account(account)
-    original = target.read_bytes()
-
-    def open_store():
-        if store_class is DurableStore:
-            return DurableStore(
-                root, user_id=user_id, device_id=device_id, consumer_id=UUID(int=1)
-            )
-        return store_class(user_id, device_id, str(root))
-
-    with pytest.raises(
-        LocalProtocolError, match="legacy POSIX store file .* requires migration"
-    ) as caught:
-        open_store()
-    assert repr(legacy_name) in str(caught.value)
-    assert repr(str(escaped.relative_to(root))) in str(caught.value)
-    assert legacy.is_symlink() is symlink
-    assert target.read_bytes() == original
-    assert not escaped.exists()
-
-    escaped.parent.mkdir(exist_ok=True)
-    legacy.rename(escaped)
-    store = open_store()
-    if store_class is DurableStore:
-        with closing(store):
-            assert store.matrix.load_account().identity_keys == account.identity_keys
-    else:
-        with closing(store.database):
-            assert store.load_account().identity_keys == account.identity_keys
-
-
-@pytest.mark.skipif(os.name != "posix", reason="requires POSIX paths and symlinks")
-def test_posix_legacy_paths_outside_store_are_ignored(tmp_path):
-    root = tmp_path / "store"
-    root.mkdir()
-    outside = tmp_path / "team:example.org_DEVICE.db"
-    outside.write_bytes(b"outside the store")
-    (root / "@eng").symlink_to(tmp_path, target_is_directory=True)
-
-    for user_id in (
-        "@eng/team:example.org",
-        "../team:example.org",
-        f"{tmp_path}/team:example.org",
-    ):
-        assert checked_store_filename(root, user_id, "DEVICE", "db") == (
-            default_store_filename(user_id, "DEVICE", "db")
-        )
-    assert outside.read_bytes() == b"outside the store"
-
-
-@pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
-@pytest.mark.parametrize("adopt", [False, True])
-@pytest.mark.parametrize("symlink", [False, True], ids=["regular", "external-symlink"])
-def test_legacy_posix_trust_sidecar_requires_migration_with_custom_db(
-    tmp_path, adopt, symlink
-):
-    root = tmp_path / "store"
-    root.mkdir()
-    user_id, device_id = "@alice:example.org", "DEV%1"
-    peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
-    devices = DeviceStore()
-    devices.add(peer)
-    store = DefaultStore(user_id, device_id, str(root), database_name="custom.db")
-    with closing(store.database):
-        store.save_account(OlmAccount())
-        store.save_device_keys(devices)
-        store.verify_device(peer)
-    escaped = root / default_store_filename(user_id, device_id, "trusted_devices")
-    legacy = root / f"{user_id}_{device_id}.trusted_devices"
-    if symlink:
-        target = escaped.rename(tmp_path / "external.trusted_devices")
-        legacy.symlink_to(target)
-    else:
-        escaped.rename(legacy)
-
-    def open_store():
-        if adopt:
-            return DurableStore(
-                root,
-                user_id=user_id,
-                device_id=device_id,
-                consumer_id=UUID(int=1),
-                database_name="custom.db",
-                source_store_class=DefaultStore,
-            )
-        return DefaultStore(user_id, device_id, str(root), database_name="custom.db")
-
-    with pytest.raises(
-        LocalProtocolError, match="legacy POSIX store file .* requires migration"
-    ):
-        open_store()
-    assert not escaped.exists()
-    assert legacy.is_symlink() is symlink
-    legacy.rename(escaped)
-    store = open_store()
-    if adopt:
-        with closing(store):
-            assert store.matrix.load_device_keys()[peer.user_id][peer.id].verified
-    else:
-        with closing(store.database):
-            assert store.is_device_verified(peer)
 
 
 def test_file_lease_shared_and_exclusive(tmp_path):
