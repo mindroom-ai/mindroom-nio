@@ -54,7 +54,7 @@ from . import (
     StoreVersion,
     SyncTokens,
 )
-from ._filename import default_store_filename
+from ._filename import checked_store_filename, default_store_filename
 from ._sqlite_lease import FileLease, LeasedSqliteDatabase, check_ordinary_database
 
 
@@ -185,8 +185,8 @@ class MatrixStore:
         self._update_version(2)
 
     def __post_init__(self) -> None:
-        self.database_name = self.database_name or default_store_filename(
-            self.user_id, self.device_id, "db"
+        self.database_name = self.database_name or checked_store_filename(
+            self.store_path, self.user_id, self.device_id, "db"
         )
         self.database_path = os.path.join(self.store_path, self.database_name)
         try:
@@ -869,8 +869,8 @@ class DefaultStore(MatrixStore):
                 )
 
                 def sidecar(suffix: str) -> KeyStore:
-                    filename = default_store_filename(
-                        self.user_id, self.device_id, suffix
+                    filename = checked_store_filename(
+                        self.store_path, self.user_id, self.device_id, suffix
                     )
                     return KeyStore(
                         os.path.join(self.store_path, filename), ownership_assertion
@@ -1270,7 +1270,13 @@ class SqliteMemoryStore(SqliteStore):
     """
 
     def __init__(self, user_id, device_id, pickle_key=""):
-        super().__init__(user_id, device_id, "", pickle_key=pickle_key)
+        super().__init__(
+            user_id,
+            device_id,
+            "",
+            pickle_key=pickle_key,
+            database_name=default_store_filename(user_id, device_id, "db"),
+        )
 
     def _create_database(self):
         return SqliteDatabase(

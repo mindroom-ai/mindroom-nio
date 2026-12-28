@@ -8,7 +8,7 @@ from aioresponses import aioresponses
 from nio import AsyncClient, AsyncClientConfig, LoginResponse
 from nio.crypto import OlmDevice
 
-login_response: dict = json.loads(Path("tests/data/login_response.json").read_text())
+login_response: dict = json.loads(Path("tests/data/login_response.json").read_bytes())
 
 
 @pytest_asyncio.fixture

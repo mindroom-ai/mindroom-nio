@@ -25,7 +25,7 @@ from nio.rooms import MatrixInvitedRoom, MatrixRoom
 
 def fixture(name):
     return json.loads(
-        (Path(__file__).parents[1] / "data" / "events" / name).read_text()
+        (Path(__file__).parents[1] / "data" / "events" / name).read_bytes()
     )
 
 

@@ -13,30 +13,35 @@ import pytest
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
 from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.store import DefaultStore, SqliteStore, _filename, _sqlite_lease
+from nio.store import DefaultStore, MatrixStore, SqliteStore, _filename, _sqlite_lease
 from nio.store._filename import default_store_filename
 from nio.store._sqlite_lease import FileLease
 
 
 @pytest.mark.parametrize(
-    ("os_name", "user", "escaped"),
+    ("os_name", "user", "device", "escaped"),
     [
-        ("posix", "@alice:example.org", ':<>"%2F%5C|?*%25%00\x01\x1f'),
-        ("nt", "@alice%3Aexample.org", "%3A%3C%3E%22%2F%5C%7C%3F%2A%25%00%01%1F"),
+        ("posix", "@alice:example.org", "DEVICE", ':<>"%2F%5C|?*%25%00\x01\x1f'),
+        (
+            "nt",
+            "@alice%3Aexample.org",
+            "%44%45%56%49%43%45",
+            "%3A%3C%3E%22%2F%5C%7C%3F%2A%25%00%01%1F",
+        ),
     ],
 )
-def test_default_filename_escaping(monkeypatch, os_name, user, escaped):
+def test_default_filename_escaping(monkeypatch, os_name, user, device, escaped):
     monkeypatch.setattr(_filename, "os", SimpleNamespace(name=os_name))
     assert (
         default_store_filename("@alice:example.org", ':<>"/\\|?*%\0\x01\x1f', "db")
         == f"{user}_{escaped}.db"
     )
     assert default_store_filename("@alice:example.org", "DEVICE", "db") == (
-        f"{user}_DEVICE.db"
+        f"{user}_{device}.db"
     )
     assert default_store_filename("@alice:example.org", "/", "db") == f"{user}_%2F.db"
-    assert (
-        default_store_filename("@alice:example.org", "%2F", "db") == f"{user}_%252F.db"
+    assert default_store_filename("@alice:example.org", "%2f", "db") == (
+        f"{user}_%252f.db"
     )
 
 
@@ -45,7 +50,7 @@ def test_windows_store_names_and_trust_adoption(tmp_path, monkeypatch, store_cla
     monkeypatch.setattr(_filename, "os", SimpleNamespace(name="nt"))
     user_id = "@alice:example.org"
     device_id = "DEV/ICE%"
-    stem = "@alice%3Aexample.org_DEV%2FICE%25"
+    stem = "@alice%3Aexample.org_%44%45%56%2F%49%43%45%25"
     db_path = tmp_path / f"{stem}.db"
     store = store_class(user_id, device_id, str(tmp_path))
     device = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
@@ -78,6 +83,153 @@ def test_windows_store_names_and_trust_adoption(tmp_path, monkeypatch, store_cla
         assert durable.path == db_path.resolve()
         loaded = durable.matrix.load_device_keys()[device.user_id][device.id]
         assert loaded.trust_state is TrustState.ignored
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (("@alice:example.org", "LAPTOP"), ("@alice:example.org", "laptop")),
+        (("@alice:EXAMPLE.ORG", "laptop"), ("@alice:example.org", "laptop")),
+        (("@alice:example.org", "É"), ("@alice:example.org", "é")),
+        (("@alice:example.org_x", "y"), ("@alice:example.org", "x_y")),
+    ],
+)
+def test_windows_names_distinct_after_case_folding(monkeypatch, left, right):
+    monkeypatch.setattr(_filename, "os", SimpleNamespace(name="nt"))
+    assert (
+        default_store_filename(*left, "db").casefold()
+        != default_store_filename(*right, "db").casefold()
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="requires a native Windows filesystem"
+)
+def test_windows_devices_differing_only_in_case_keep_independent_stores(tmp_path):
+    user_id = "@alice:example.org"
+    peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
+    devices = DeviceStore()
+    devices.add(peer)
+    paths = []
+    saved_keys = []
+    cases = [("LAPTOP", TrustState.ignored), ("laptop", TrustState.verified)]
+    for device_id, trust_state in cases:
+        store = DefaultStore(user_id, device_id, str(tmp_path))
+        with closing(store.database):
+            paths.append(Path(store.database_path))
+            assert store.load_account() is None
+            assert not store.is_device_ignored(peer)
+            account = OlmAccount()
+            saved_keys.append(account.identity_keys)
+            store.save_account(account)
+            store.save_device_keys(devices)
+            if trust_state is TrustState.ignored:
+                store.ignore_devices([peer])
+            else:
+                store.verify_device(peer)
+
+    assert not paths[0].samefile(paths[1])
+    for (device_id, trust_state), expected_keys in zip(cases, saved_keys, strict=True):
+        with closing(
+            DurableStore(
+                tmp_path,
+                user_id=user_id,
+                device_id=device_id,
+                consumer_id=UUID(int=1),
+                source_store_class=DefaultStore,
+            )
+        ) as durable:
+            assert durable.matrix.load_account().identity_keys == expected_keys
+            assert (
+                durable.matrix.load_device_keys()[peer.user_id][peer.id].trust_state
+                is trust_state
+            )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
+@pytest.mark.parametrize(
+    "store_class", [MatrixStore, DefaultStore, SqliteStore, DurableStore]
+)
+@pytest.mark.parametrize("device_id", ["DEV%1", "DEV\\1"])
+def test_legacy_posix_database_requires_migration(tmp_path, store_class, device_id):
+    user_id = "@alice:example.org"
+    legacy = tmp_path / f"{user_id}_{device_id}.db"
+    escaped = tmp_path / default_store_filename(user_id, device_id, "db")
+    old_store = SqliteStore(
+        user_id, device_id, str(tmp_path), database_name=legacy.name
+    )
+    account = OlmAccount()
+    with closing(old_store.database):
+        old_store.save_account(account)
+    original = legacy.read_bytes()
+
+    def open_store():
+        if store_class is DurableStore:
+            return DurableStore(
+                tmp_path, user_id=user_id, device_id=device_id, consumer_id=UUID(int=1)
+            )
+        return store_class(user_id, device_id, str(tmp_path))
+
+    with pytest.raises(
+        LocalProtocolError, match="legacy POSIX store file .* requires migration"
+    ) as caught:
+        open_store()
+    assert repr(legacy.name) in str(caught.value)
+    assert repr(escaped.name) in str(caught.value)
+    assert legacy.read_bytes() == original
+    assert not escaped.exists()
+
+    legacy.rename(escaped)
+    store = open_store()
+    if store_class is DurableStore:
+        with closing(store):
+            assert store.matrix.load_account().identity_keys == account.identity_keys
+    else:
+        with closing(store.database):
+            assert store.load_account().identity_keys == account.identity_keys
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires legacy POSIX filenames")
+@pytest.mark.parametrize("adopt", [False, True])
+def test_legacy_posix_trust_sidecar_requires_migration_with_custom_db(tmp_path, adopt):
+    user_id, device_id = "@alice:example.org", "DEV%1"
+    peer = OlmDevice("@bob:example.org", "BOB", OlmAccount().identity_keys)
+    devices = DeviceStore()
+    devices.add(peer)
+    store = DefaultStore(user_id, device_id, str(tmp_path), database_name="custom.db")
+    with closing(store.database):
+        store.save_account(OlmAccount())
+        store.save_device_keys(devices)
+        store.verify_device(peer)
+    escaped = tmp_path / default_store_filename(user_id, device_id, "trusted_devices")
+    legacy = escaped.rename(tmp_path / f"{user_id}_{device_id}.trusted_devices")
+
+    def open_store():
+        if adopt:
+            return DurableStore(
+                tmp_path,
+                user_id=user_id,
+                device_id=device_id,
+                consumer_id=UUID(int=1),
+                database_name="custom.db",
+                source_store_class=DefaultStore,
+            )
+        return DefaultStore(
+            user_id, device_id, str(tmp_path), database_name="custom.db"
+        )
+
+    with pytest.raises(
+        LocalProtocolError, match="legacy POSIX store file .* requires migration"
+    ):
+        open_store()
+    legacy.rename(escaped)
+    store = open_store()
+    if adopt:
+        with closing(store):
+            assert store.matrix.load_device_keys()[peer.user_id][peer.id].verified
+    else:
+        with closing(store.database):
+            assert store.is_device_verified(peer)
 
 
 def test_file_lease_shared_and_exclusive(tmp_path):

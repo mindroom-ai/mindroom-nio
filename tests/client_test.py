@@ -101,7 +101,7 @@ class TestClass:
 
     @staticmethod
     def _load_response(filename):
-        return json.loads(Path(filename).read_text())
+        return json.loads(Path(filename).read_bytes())
 
     @property
     def login_byte_response(self):

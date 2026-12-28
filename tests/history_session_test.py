@@ -21,7 +21,7 @@ def test_upgrade_v10(tmp_path, label):
     fixtures = Path(__file__).parent / "data" / "history-v10"
     database = tmp_path / default_store_filename(USER, DEVICE, "db")
     database.write_bytes(gzip.decompress((fixtures / f"{label}.db.gz").read_bytes()))
-    messages = json.loads((fixtures / "messages.json").read_text())[label]
+    messages = json.loads((fixtures / "messages.json").read_bytes())[label]
     for opening in range(2):
         durable = None
         if label == "adopted":
