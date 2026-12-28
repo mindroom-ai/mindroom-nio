@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from peewee import SqliteDatabase
+from portalocker import AlreadyLocked, LockFlags, lock, unlock
 
 from ..exceptions import LocalProtocolError
 
@@ -17,25 +19,18 @@ class FileLease:
     """Lifetime sidecar lock; live database path replacement is unsupported."""
 
     def __init__(self, database_path: Path, *, exclusive: bool = True) -> None:
-        try:
-            import fcntl
-        except ImportError as error:
-            raise LocalProtocolError(
-                "store filesystem ownership requires fcntl support"
-            ) from error
         self.pid = os.getpid()
         self.fd = os.open(
             f"{database_path.resolve()}.ingest.lock", os.O_CREAT | os.O_RDWR, 0o600
         )
+        mode = LockFlags.EXCLUSIVE if exclusive else LockFlags.SHARED
         try:
-            mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            fcntl.flock(self.fd, mode | fcntl.LOCK_NB)
-        except BaseException as error:
+            lock(self.fd, mode | LockFlags.NON_BLOCKING)
+        except AlreadyLocked as error:
             self.close()
-            if isinstance(error, BlockingIOError):
-                raise LocalProtocolError(
-                    "store lifetime lease is already held"
-                ) from error
+            raise LocalProtocolError("store lifetime lease is already held") from error
+        except BaseException:
+            self.close()
             raise
 
     def assert_open(self) -> None:
@@ -46,8 +41,15 @@ class FileLease:
 
     def close(self) -> None:
         if self.fd >= 0:
-            os.close(self.fd)
+            fd = self.fd
             self.fd = -1
+            try:
+                # On POSIX, keep the lease until the last inherited descriptor closes.
+                if os.name == "nt":
+                    with suppress(Exception):
+                        unlock(fd)
+            finally:
+                os.close(fd)
 
 
 def check_ordinary_database(connection: sqlite3.Connection) -> None:

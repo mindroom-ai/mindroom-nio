@@ -458,7 +458,7 @@ def test_iterator_retains_timeline_source_before_subclass_hook(client):
         hooked = DecryptionHook("https://example.org", "@alice:example.org")
     else:
         hooked = DecryptionHook("@alice:example.org")
-    wire_event = json.loads(Path("tests/data/events/megolm.json").read_text())
+    wire_event = json.loads(Path("tests/data/events/megolm.json").read_bytes())
     response = sync_response(timeline=[wire_event])
     original_source = deepcopy(wire_event)
     items = [item for item in hooked._iter_sync(response) if item.route == "event"]

@@ -19,7 +19,7 @@ def _nested(depth=2000):
 
 
 def _fixture(name):
-    return json.loads((Path(__file__).parent / "data" / "events" / name).read_text())
+    return json.loads((Path(__file__).parent / "data" / "events" / name).read_bytes())
 
 
 @pytest.mark.parametrize(

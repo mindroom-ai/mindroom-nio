@@ -206,7 +206,7 @@ class TestClass:
 
     @staticmethod
     def _load_response(filename):
-        return json.loads(Path(filename).read_text())
+        return json.loads(Path(filename).read_bytes())
 
     @property
     def register_response(self):
@@ -2996,7 +2996,7 @@ class TestClass:
         )
 
         # Upload text file using a async file object
-        async with aiofiles.open("tests/data/sample_text_file.py") as f:
+        async with aiofiles.open(path, encoding="utf-8", newline="") as f:
             resp, decryption_info = await async_client.upload(
                 f,
                 "text/plain",
@@ -3048,7 +3048,7 @@ class TestClass:
             callback=check_content,
         )
 
-        async with aiofiles.open("tests/data/sample_text_file.py") as f:
+        async with aiofiles.open(path, encoding="utf-8", newline="") as f:
             resp, decryption_info = await async_client.upload(
                 f,
                 "text/plain",

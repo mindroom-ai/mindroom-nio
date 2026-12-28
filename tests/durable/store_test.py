@@ -11,6 +11,7 @@ from uuid import UUID
 
 import peewee
 import pytest
+from helpers import symlink_or_skip
 from vodozemac import LibolmPickleException
 
 from nio.crypto import DeviceStore, OlmAccount, OlmDevice, TrustState
@@ -218,7 +219,7 @@ def test_adoption_preserves_effective_default_store_trust(
         target = tmp_path / "target" / alias.name
         target.parent.mkdir()
         alias.rename(target)
-        alias.symlink_to(target)
+        symlink_or_skip(alias, target)
 
     store = open_store(
         tmp_path, database_name=database_name, source_store_class=DefaultStore
@@ -253,6 +254,7 @@ def test_wrong_pickle_key_does_not_adopt_existing_account(tmp_path):
 
 def test_account_binding_survives_a_store_without_crypto_keys(tmp_path):
     store = open_store(tmp_path)
+    database_name = store.path.name
     store.close()
     with pytest.raises(LocalProtocolError, match="account/device"):
         DurableStore(
@@ -260,7 +262,7 @@ def test_account_binding_survives_a_store_without_crypto_keys(tmp_path):
             user_id="@different:example.org",
             device_id=DEVICE,
             consumer_id=CONSUMER,
-            database_name=f"{USER}_{DEVICE}.db",
+            database_name=database_name,
         )
 
 

@@ -54,6 +54,7 @@ from nio.store import (
     SqliteMemoryStore,
     SqliteStore,
 )
+from nio.store._filename import default_store_filename
 
 AliceId = "@alice:example.org"
 Alice_device = "ALDEVICE"
@@ -120,11 +121,11 @@ class TestClass:
 
     @staticmethod
     def _load_response(filename):
-        return json.loads(Path(filename).read_text())
+        return json.loads(Path(filename).read_bytes())
 
     def _get_store(self, user_id, device_id, pickle_key=""):
-        database_name = f"{user_id}_{device_id}.db"
-        source = ENCRYPTION_FIXTURES / database_name
+        database_name = default_store_filename(user_id, device_id, "db")
+        source = ENCRYPTION_FIXTURES / f"{user_id}_{device_id}.db"
         target = Path(self.store_path) / database_name
 
         if source.exists() and not target.exists():
@@ -176,7 +177,7 @@ class TestClass:
         version_name = f"libolm_account_pickle_{version}"
 
         source = ENCRYPTION_FIXTURES / f"{user_id}_{device_id}.{version_name}.db"
-        target = Path(tempdir) / f"{user_id}_{device_id}.db"
+        target = Path(tempdir) / default_store_filename(user_id, device_id, "db")
         copyfile(source, target)
 
         # libolm pickle format
@@ -353,10 +354,9 @@ class TestClass:
     def test_olm_session_pickle_upgrade_from_libolm(self, tempdir):
         user_id = "example"
         device_id = "DEVICEID"
-        version_name = "libolm_session_pickle_v1"
 
-        source = ENCRYPTION_FIXTURES / f"{user_id}_{device_id}.{version_name}.db"
-        target = Path(tempdir) / f"{user_id}_{device_id}.db"
+        source = ENCRYPTION_FIXTURES / "example_DEVICEID.libolm_account_pickle_v4.db"
+        target = Path(tempdir) / default_store_filename(user_id, device_id, "db")
         copyfile(source, target)
 
         # libolm pickle format
@@ -411,13 +411,12 @@ class TestClass:
     def test_inbound_group_session_pickle_upgrade_from_libolm(self, tempdir):
         user_id = "@example:localhost"
         device_id = "DEVICEID"
-        version_name = "libolm_inbound_group_session_pickle_v1"
 
         sender_key = "N6XtYK/YQ0VD3equiUvrCCvCT5gBENB0+igXcb3KkRk"
         session_id = "u1HJVAIqIhdVQ7RzJLRxfNBAsNlE2sIT34Xe3beabHk"
 
-        source = ENCRYPTION_FIXTURES / f"{user_id}_{device_id}.{version_name}.db"
-        target = Path(tempdir) / f"{user_id}_{device_id}.db"
+        source = ENCRYPTION_FIXTURES / "libolm_inbound_group_session_pickle_v1.db"
+        target = Path(tempdir) / default_store_filename(user_id, device_id, "db")
         copyfile(source, target)
 
         # libolm pickle format
@@ -616,7 +615,8 @@ class TestClass:
         del source_olm
 
         sidecar_paths = tuple(
-            Path(self.store_path) / f"{AliceId}_{Alice_device}.{suffix}"
+            Path(self.store_path)
+            / default_store_filename(AliceId, Alice_device, suffix)
             for suffix in (
                 "trusted_devices",
                 "blacklisted_devices",

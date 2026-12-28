@@ -93,6 +93,7 @@ async def interrupted(path, boundary):
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires SIGKILL")
 @pytest.mark.parametrize("boundary", ["capture", "crypto", "committed"])
 async def test_sliding_key_and_message_recover_together_after_process_kill(
     tmp_path, boundary
@@ -138,6 +139,7 @@ async def test_sliding_key_and_message_recover_together_after_process_kill(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires SIGKILL")
 @pytest.mark.parametrize("boundary", crash.ACK_BOUNDARIES)
 async def test_sliding_ack_and_completion_survive_process_kill(tmp_path, boundary):
     await seeded(tmp_path)

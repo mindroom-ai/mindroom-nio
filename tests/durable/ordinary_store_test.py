@@ -1,17 +1,20 @@
 """Ordinary SQLite connections exclude adoption for their physical lifetime."""
 
 import gc
+import os
 import sqlite3
 import subprocess
 import sys
 import threading
 import weakref
+from contextlib import closing
 
 import pytest
 
 from nio.crypto import OlmAccount, OlmDevice
 from nio.exceptions import LocalProtocolError
 from nio.store import DefaultStore, SqliteStore
+from nio.store._filename import default_store_filename
 from nio.store._sqlite_lease import LeasedSqliteDatabase
 
 from .store_test import CONSUMER, DEVICE, USER, open_store
@@ -57,29 +60,54 @@ store.close()
         second.database.close()
 
 
-def test_package_import_without_fcntl_and_ownership_failure(tmp_path):
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires POSIX fork")
+@pytest.mark.parametrize("first", ["child", "parent"])
+def test_forked_lease_stays_held_until_both_close(tmp_path, first):
     program = """
+import os
 import sys
-sys.modules['fcntl'] = None
+from contextlib import closing
 from pathlib import Path
-from uuid import UUID
-import nio
-from nio.durable.store import DurableStore
 from nio.exceptions import LocalProtocolError
-from nio.store import SqliteStore
-for factory in (
-    lambda: SqliteStore('@alice:example.org', 'ALICE', sys.argv[1]),
-    lambda: DurableStore(Path(sys.argv[1]), user_id='@alice:example.org', device_id='ALICE', consumer_id=UUID(int=1)),
-):
+from nio.store._sqlite_lease import FileLease
+
+path = Path(sys.argv[1])
+first = sys.argv[2]
+
+
+def assert_held():
     try:
-        factory()
-    except LocalProtocolError as error:
-        assert 'requires fcntl' in str(error)
-    else:
-        raise AssertionError('ownership succeeded without filesystem locking')
+        with closing(FileLease(path)):
+            raise AssertionError(f"{first} released the lease before both closed")
+    except LocalProtocolError:
+        pass
+
+
+with closing(FileLease(path, exclusive=False)) as lease:
+    reader, writer = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(writer)
+        os.read(reader, 1)  # Wait for the parent to close its end of the pipe.
+        os.close(reader)
+        lease.close()
+        os._exit(0)
+    os.close(reader)
+    try:
+        if first == "parent":
+            lease.close()
+            assert_held()
+    finally:
+        os.close(writer)
+        assert os.waitpid(pid, 0)[1] == 0
+    if first == "child":
+        assert_held()
+
+with closing(FileLease(path)) as reopened:
+    reopened.assert_open()
 """
     result = subprocess.run(
-        [sys.executable, "-c", program, str(tmp_path)],
+        [sys.executable, "-c", program, str(tmp_path / "store.db"), first],
         capture_output=True,
         text=True,
         timeout=20,
@@ -145,7 +173,7 @@ def test_failed_physical_close_retains_connection_lease(tmp_path):
 def test_closed_ordinary_reconnect_rejects_case_insensitive_markers(tmp_path, marker):
     store = SqliteStore(USER, DEVICE, str(tmp_path))
     store.database.close()
-    with sqlite3.connect(store.database_path) as connection:
+    with closing(sqlite3.connect(store.database_path)) as connection, connection:
         connection.execute(f"CREATE TABLE {marker} (id INTEGER)")
     with pytest.raises(LocalProtocolError, match="durable|unmerged ingestion"):
         store.save_account(OlmAccount())
@@ -175,12 +203,12 @@ def test_default_sidecar_operation_holds_lease_through_connection_close(
 
 @pytest.mark.parametrize("marker", ["NioIngestMeta", "nioingestmeta"])
 def test_durable_rejects_prototype_marker_before_schema_writes(tmp_path, marker):
-    path = tmp_path / f"{USER}_{DEVICE}.db"
-    with sqlite3.connect(path) as connection:
+    path = tmp_path / default_store_filename(USER, DEVICE, "db")
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(f"CREATE TABLE {marker} (id INTEGER)")
     with pytest.raises(LocalProtocolError, match="unmerged ingestion"):
         open_store(tmp_path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall() == [(marker,)]

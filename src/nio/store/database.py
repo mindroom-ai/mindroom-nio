@@ -54,6 +54,7 @@ from . import (
     StoreVersion,
     SyncTokens,
 )
+from ._filename import default_store_filename
 from ._sqlite_lease import FileLease, LeasedSqliteDatabase, check_ordinary_database
 
 
@@ -184,7 +185,9 @@ class MatrixStore:
         self._update_version(2)
 
     def __post_init__(self) -> None:
-        self.database_name = self.database_name or f"{self.user_id}_{self.device_id}.db"
+        self.database_name = self.database_name or default_store_filename(
+            self.user_id, self.device_id, "db"
+        )
         self.database_path = os.path.join(self.store_path, self.database_name)
         try:
             self._post_init_ordinary_store()
@@ -864,23 +867,18 @@ class DefaultStore(MatrixStore):
                 ownership_assertion = (
                     assert_owner if self._trust_sidecar_coordinated else None
                 )
-                trust_file_path = f"{self.user_id}_{self.device_id}.trusted_devices"
-                self.trust_db = KeyStore(
-                    os.path.join(self.store_path, trust_file_path),
-                    ownership_assertion,
-                )
-                blacklist_file_path = (
-                    f"{self.user_id}_{self.device_id}.blacklisted_devices"
-                )
-                self.blacklist_db = KeyStore(
-                    os.path.join(self.store_path, blacklist_file_path),
-                    ownership_assertion,
-                )
-                ignore_file_path = f"{self.user_id}_{self.device_id}.ignored_devices"
-                self.ignore_db = KeyStore(
-                    os.path.join(self.store_path, ignore_file_path),
-                    ownership_assertion,
-                )
+
+                def sidecar(kind: str) -> KeyStore:
+                    filename = default_store_filename(
+                        self.user_id, self.device_id, f"{kind}_devices"
+                    )
+                    return KeyStore(
+                        os.path.join(self.store_path, filename), ownership_assertion
+                    )
+
+                self.trust_db = sidecar("trusted")
+                self.blacklist_db = sidecar("blacklisted")
+                self.ignore_db = sidecar("ignored")
         except BaseException:
             if not self.database.is_closed():
                 self.database.close()

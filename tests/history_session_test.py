@@ -8,6 +8,7 @@ import pytest
 from nio.crypto import InboundGroupSession, Olm, OutboundGroupSession
 from nio.durable.store import DurableStore
 from nio.store import DefaultStore, SqliteStore
+from nio.store._filename import default_store_filename
 
 USER = "@alice:example.org"
 DEVICE = "ALICE"
@@ -18,9 +19,9 @@ ROOM = "!room:example.org"
 def test_upgrade_v10(tmp_path, label):
     # Real stores saved by be59d1f2; each has one direct and one forwarded key.
     fixtures = Path(__file__).parent / "data" / "history-v10"
-    database = tmp_path / f"{USER}_{DEVICE}.db"
+    database = tmp_path / default_store_filename(USER, DEVICE, "db")
     database.write_bytes(gzip.decompress((fixtures / f"{label}.db.gz").read_bytes()))
-    messages = json.loads((fixtures / "messages.json").read_text())[label]
+    messages = json.loads((fixtures / "messages.json").read_bytes())[label]
     for opening in range(2):
         durable = None
         if label == "adopted":

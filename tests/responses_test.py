@@ -60,7 +60,7 @@ TEST_ROOM_ID = "!test:example.org"
 
 
 def _load_response(filename):
-    return json.loads(Path(filename).read_text())
+    return json.loads(Path(filename).read_bytes())
 
 
 def test_sync_response_keeps_typing_with_deep_extra_content():

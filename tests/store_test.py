@@ -1,6 +1,7 @@
 import copy
 import logging
 import os
+import sys
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -260,6 +261,7 @@ class TestClass:
         finally:
             store.database.close()
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX chmod")
     def test_memory_store_opens_from_read_only_working_directory(
         self, tmp_path, monkeypatch
     ):

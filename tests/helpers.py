@@ -5,9 +5,11 @@ helpers
 This module contains helpers for the nio tests.
 """
 
+import sys
 from random import choice
 from string import ascii_letters, ascii_uppercase
 
+import pytest
 from faker import Faker
 from faker.providers import BaseProvider
 from hpack.hpack import Encoder
@@ -69,6 +71,15 @@ class Provider(BaseProvider):
 
 
 faker.add_provider(Provider)
+
+
+def symlink_or_skip(alias, target):
+    try:
+        alias.symlink_to(target)
+    except OSError as error:
+        if sys.platform == "win32" and error.winerror == 1314:
+            pytest.skip("creating symlinks requires Windows privileges")
+        raise
 
 
 class FrameFactory:

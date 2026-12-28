@@ -83,7 +83,7 @@ from nio.rooms import MatrixRoom
 class TestClass:
     @staticmethod
     def _load_response(filename):
-        return json.loads(Path(filename).read_text())
+        return json.loads(Path(filename).read_bytes())
 
     def test_redacted_event(self):
         parsed_dict = TestClass._load_response("tests/data/events/redacted.json")
