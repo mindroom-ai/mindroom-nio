@@ -6,12 +6,14 @@ import subprocess
 import sys
 import threading
 import weakref
+from contextlib import closing
 
 import pytest
 
 from nio.crypto import OlmAccount, OlmDevice
 from nio.exceptions import LocalProtocolError
 from nio.store import DefaultStore, SqliteStore
+from nio.store._filename import default_store_filename
 from nio.store._sqlite_lease import LeasedSqliteDatabase
 
 from .store_test import CONSUMER, DEVICE, USER, open_store
@@ -57,6 +59,7 @@ store.close()
         second.database.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX stores require fcntl")
 def test_package_import_without_fcntl_and_ownership_failure(tmp_path):
     program = """
 import sys
@@ -145,7 +148,7 @@ def test_failed_physical_close_retains_connection_lease(tmp_path):
 def test_closed_ordinary_reconnect_rejects_case_insensitive_markers(tmp_path, marker):
     store = SqliteStore(USER, DEVICE, str(tmp_path))
     store.database.close()
-    with sqlite3.connect(store.database_path) as connection:
+    with closing(sqlite3.connect(store.database_path)) as connection, connection:
         connection.execute(f"CREATE TABLE {marker} (id INTEGER)")
     with pytest.raises(LocalProtocolError, match="durable|unmerged ingestion"):
         store.save_account(OlmAccount())
@@ -175,12 +178,12 @@ def test_default_sidecar_operation_holds_lease_through_connection_close(
 
 @pytest.mark.parametrize("marker", ["NioIngestMeta", "nioingestmeta"])
 def test_durable_rejects_prototype_marker_before_schema_writes(tmp_path, marker):
-    path = tmp_path / f"{USER}_{DEVICE}.db"
-    with sqlite3.connect(path) as connection:
+    path = tmp_path / default_store_filename(USER, DEVICE, "db")
+    with closing(sqlite3.connect(path)) as connection, connection:
         connection.execute(f"CREATE TABLE {marker} (id INTEGER)")
     with pytest.raises(LocalProtocolError, match="unmerged ingestion"):
         open_store(tmp_path)
-    with sqlite3.connect(path) as connection:
+    with closing(sqlite3.connect(path)) as connection:
         assert connection.execute(
             "SELECT name FROM sqlite_master WHERE type='table'"
         ).fetchall() == [(marker,)]

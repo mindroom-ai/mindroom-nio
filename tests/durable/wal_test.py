@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from helpers import symlink_or_skip
 
 from nio.crypto import InboundGroupSession, Olm, OlmAccount, OutboundGroupSession
 from nio.durable._wal import (
@@ -165,7 +166,7 @@ def test_checkpoint_uses_the_leased_database_through_a_symlink(
     target.parent.mkdir()
     target.touch()
     alias = tmp_path / "alias.db"
-    alias.symlink_to(target)
+    symlink_or_skip(alias, target)
     monkeypatch.chdir(tmp_path)
 
     with closing(open_store(Path("."), database_name=alias.name)) as store:

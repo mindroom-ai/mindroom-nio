@@ -1,5 +1,7 @@
 """Tests for the fork's self-managed cross-signing identities."""
 
+import sys
+
 import pytest
 import vodozemac
 
@@ -115,6 +117,7 @@ class TestCrossSigning:
         assert evil.parent == store.resolve()
         assert "/tmp/evil" not in str(evil)
 
+    @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX mode bits")
     def test_save_creates_owner_only_file(self, tmp_path):
         identity = CrossSigningIdentity.generate(ALICE)
         sidecar = cross_signing_sidecar_path(str(tmp_path), ALICE)

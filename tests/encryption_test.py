@@ -54,6 +54,7 @@ from nio.store import (
     SqliteMemoryStore,
     SqliteStore,
 )
+from nio.store._filename import default_store_filename
 
 AliceId = "@alice:example.org"
 Alice_device = "ALDEVICE"
@@ -123,7 +124,7 @@ class TestClass:
         return json.loads(Path(filename).read_text())
 
     def _get_store(self, user_id, device_id, pickle_key=""):
-        database_name = f"{user_id}_{device_id}.db"
+        database_name = default_store_filename(user_id, device_id, "db")
         source = ENCRYPTION_FIXTURES / database_name
         target = Path(self.store_path) / database_name
 
@@ -411,13 +412,12 @@ class TestClass:
     def test_inbound_group_session_pickle_upgrade_from_libolm(self, tempdir):
         user_id = "@example:localhost"
         device_id = "DEVICEID"
-        version_name = "libolm_inbound_group_session_pickle_v1"
 
         sender_key = "N6XtYK/YQ0VD3equiUvrCCvCT5gBENB0+igXcb3KkRk"
         session_id = "u1HJVAIqIhdVQ7RzJLRxfNBAsNlE2sIT34Xe3beabHk"
 
-        source = ENCRYPTION_FIXTURES / f"{user_id}_{device_id}.{version_name}.db"
-        target = Path(tempdir) / f"{user_id}_{device_id}.db"
+        source = ENCRYPTION_FIXTURES / "libolm_inbound_group_session_pickle_v1.db"
+        target = Path(tempdir) / default_store_filename(user_id, device_id, "db")
         copyfile(source, target)
 
         # libolm pickle format

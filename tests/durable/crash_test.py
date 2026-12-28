@@ -23,6 +23,9 @@ ALICE, BOB = "@alice:example.org", "@bob:example.org"
 BODY = "durable plaintext after restart"
 CONSUMER = UUID("6b65c656-3fc1-4a03-99a3-8133d38ade70")
 ACK_BOUNDARIES = ("before_ack_commit", "after_ack_commit")
+requires_sigkill = pytest.mark.skipif(
+    sys.platform == "win32", reason="requires SIGKILL"
+)
 
 
 def ordinary_client(path, user, device):
@@ -288,10 +291,15 @@ def run_worker(mode, path):
     "boundary",
     [
         "healthy",
-        "before_capture_commit",
-        "during_prepare",
-        "after_prepare",
-        "after_receive",
+        *(
+            pytest.param(boundary, marks=requires_sigkill)
+            for boundary in (
+                "before_capture_commit",
+                "during_prepare",
+                "after_prepare",
+                "after_receive",
+            )
+        ),
     ],
 )
 def test_encrypted_sync_survives_process_interruption(tmp_path, boundary):
@@ -317,6 +325,7 @@ def test_encrypted_sync_survives_process_interruption(tmp_path, boundary):
 
 
 @pytest.mark.asyncio
+@requires_sigkill
 @pytest.mark.parametrize("boundary", ACK_BOUNDARIES)
 async def test_classic_ack_and_completion_survive_process_kill(tmp_path, boundary):
     await prepare(tmp_path)

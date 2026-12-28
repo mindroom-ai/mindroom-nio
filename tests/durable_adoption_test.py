@@ -1,6 +1,8 @@
 """Adoption must leave released recovery obligations usable by the old client."""
 
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -75,10 +77,10 @@ def make_legacy_store(path, store_class, state):
     ordinary.verify_device(devices["@bob:example.org"]["verified"])
     ordinary.blacklist_device(devices["@bob:example.org"]["blacklisted"])
     ordinary.ignore_device(devices["@bob:example.org"]["ignored"])
-    database_path = path / f"{USER}_{DEVICE}.db"
+    database_path = Path(ordinary.database_path)
     ordinary.database.close()
 
-    with sqlite3.connect(database_path) as database:
+    with closing(sqlite3.connect(database_path)) as database, database:
         for statement in LEGACY_SCHEMA:
             database.execute(statement)
         for table in (

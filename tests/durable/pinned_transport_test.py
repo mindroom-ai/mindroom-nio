@@ -3,6 +3,7 @@
 import asyncio
 import json
 import signal
+import sys
 from copy import deepcopy
 from contextlib import asynccontextmanager
 
@@ -571,6 +572,7 @@ asyncio.run(main())
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="requires SIGKILL")
 @pytest.mark.parametrize("checkpoint", ["before_commit", "after_commit", "after_http"])
 async def test_process_kill_preserves_atomic_encryption_and_exact_replay(
     tmp_path, peer, checkpoint
