@@ -192,6 +192,13 @@ DAVE_ID = "@dave:example.org"
 EIRIN_ID = "@eirin:example.org"
 
 
+def _assert_writer_reserved(database_path: str | Path) -> None:
+    """An independent connection must fail immediately to reserve a writer."""
+    with closing(sqlite3.connect(database_path, timeout=0)) as peer:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            peer.execute("BEGIN IMMEDIATE")
+
+
 @pytest.mark.asyncio
 class TestClass:
     @staticmethod
@@ -1292,16 +1299,9 @@ class TestClass:
         original_save = store.save_encrypted_rooms
         original_begin = database.begin
 
-        def assert_writer_reserved():
-            with closing(sqlite3.connect(database.database, timeout=0)) as peer:
-                with pytest.raises(
-                    sqlite3.OperationalError, match="database is locked"
-                ):
-                    peer.execute("BEGIN IMMEDIATE")
-
         def pause_after_worker_read(cls, *args, **kwargs):
             if get_ident() != owner:
-                assert_writer_reserved()
+                _assert_writer_reserved(database.database)
                 worker_read.set()
                 assert main_started.wait(5)
             return original_insert(*args, **kwargs)
@@ -1322,7 +1322,7 @@ class TestClass:
             try:
                 # Only the owner can hold the writer after the worker commits.
                 assert worker_done.wait(5)
-                assert_writer_reserved()
+                _assert_writer_reserved(database.database)
             except BaseException:
                 database.rollback()
                 raise
@@ -2293,11 +2293,7 @@ class TestClass:
             saved += 1
             if saved == 1:
                 # The batch must reserve the writer before the store reads it.
-                with closing(sqlite3.connect(database.database, timeout=0)) as peer:
-                    with pytest.raises(
-                        sqlite3.OperationalError, match="database is locked"
-                    ):
-                        peer.execute("BEGIN IMMEDIATE")
+                _assert_writer_reserved(database.database)
                 asyncio.get_running_loop().call_soon(observe_batch)
             save(session)
 

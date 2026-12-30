@@ -51,11 +51,11 @@ Make sure any new classes or methods you've added are properly documented, and i
 
 Before you submit your code for discussion, please make sure your code passes
 the test suite by reading Testing_.
-To type-check ``nio`` with the same options as CI, run:
+To run the CI type check locally, set the ``MYPYPATH`` environment variable to ``src`` from the repository root, then run:
 
 .. code-block:: sh
 
-    uv run --locked mypy src/nio --warn-redundant-casts --no-incremental
+    uv run --locked mypy -p nio --warn-redundant-casts --no-incremental
 
 When ready, push your changes to your fork and open a pull request against
 `mindroom-ai/mindroom-nio <https://github.com/mindroom-ai/mindroom-nio/pulls>`_.

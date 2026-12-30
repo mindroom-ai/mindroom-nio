@@ -103,7 +103,7 @@ In main, we make an instance of that subclass, attempt to login, then create an
 `asyncio coroutine <https://docs.python.org/3/library/asyncio-task.html#coroutines>`_
 to run later that will trust the devices and send the hello world message. We
 then create
-`asyncio Tasks <>`_
+`asyncio Tasks <https://docs.python.org/3/library/asyncio-task.html#asyncio.Task>`_
 to run that coroutine as well as the ``sync_forever()`` coroutine that nio
 provides, which does most of the handling of required work for communicating
 with Matrix: it uploads keys, checks for new messages, executes callbacks when
