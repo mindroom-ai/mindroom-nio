@@ -38,9 +38,9 @@ e2e = [
     "vodozemac>=0.9.0.post2",
 ]
 
-# Read the docs specific requirements.
+# Sphinx autodoc imports the encrypted-store classes.
 docs = [
-    "mindroom-nio[dev]",
+    "mindroom-nio[e2e]",
     "setuptools>=61.0",
     "sphinx>=7.4",
     "sphinx-autodoc-typehints~=2.1",

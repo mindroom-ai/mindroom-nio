@@ -14,10 +14,8 @@ If you've built something with matrix-nio and want to support the project, add a
 To start making a chat bot quickly, considering using `nio-template <https://github.com/anoadragon453/nio-template>`_.
 
 .. Attention::
-    For E2EE support, ``python-olm`` is needed, which requires the
-    `libolm <https://gitlab.matrix.org/matrix-org/olm>`_ C library
-    (version 3.x). After libolm has been installed, the e2ee enabled version of
-    nio can be installed using ``pip install "matrix-nio[e2e]"``.
+    For end-to-end encryption (E2EE), install the fork with ``pip install "mindroom-nio[e2e]"``.
+    This installs vodozemac; libolm is not required.
 
 .. include:: built-with-nio.rst
 
@@ -36,7 +34,7 @@ A basic client requires a few things before you start:
 By far the easiest way to use nio is using the asyncio layer, unless you have
 special restrictions that disallow the use of asyncio.
 
-All examples require Python 3.5+ for the ``async / await`` syntax.
+These examples require Python 3.12 or newer, as does mindroom-nio itself.
 
 .. literalinclude:: ../examples/basic_client.py
    :language: python
@@ -76,6 +74,8 @@ going one step further and sending an image, like a photo from your last
 vacation. Run the `send_image.py` program and provide a filename to
 the photo. Voila, you have just sent your first image!
 
+This example also requires Pillow, python-magic, and the system libmagic library.
+
 .. literalinclude:: ../examples/send_image.py
     :language: python
     :linenos:
@@ -103,7 +103,7 @@ In main, we make an instance of that subclass, attempt to login, then create an
 `asyncio coroutine <https://docs.python.org/3/library/asyncio-task.html#coroutines>`_
 to run later that will trust the devices and send the hello world message. We
 then create
-`asyncio Tasks <>`_
+`asyncio Tasks <https://docs.python.org/3/library/asyncio-task.html#asyncio.Task>`_
 to run that coroutine as well as the ``sync_forever()`` coroutine that nio
 provides, which does most of the handling of required work for communicating
 with Matrix: it uploads keys, checks for new messages, executes callbacks when
