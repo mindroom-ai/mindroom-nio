@@ -1283,22 +1283,27 @@ class TestClass:
     ):
         """Sync and key maintenance must both persist against the same database."""
         store = async_client.store
+        database = store.database
         owner = get_ident()
         worker_read = ThreadingEvent()
         main_started = ThreadingEvent()
-        main_wrote = ThreadingEvent()
         worker_done = ThreadingEvent()
         original_insert = EncryptedRooms.insert_many
         original_save = store.save_encrypted_rooms
-        original_execute = store.database.execute_sql
+        original_begin = database.begin
+
+        def assert_writer_reserved():
+            with closing(sqlite3.connect(database.database, timeout=0)) as peer:
+                with pytest.raises(
+                    sqlite3.OperationalError, match="database is locked"
+                ):
+                    peer.execute("BEGIN IMMEDIATE")
 
         def pause_after_worker_read(cls, *args, **kwargs):
             if get_ident() != owner:
+                assert_writer_reserved()
                 worker_read.set()
                 assert main_started.wait(5)
-                # Allow the other transaction to start. If SQLite excludes it
-                # before its first write, release this transaction to finish.
-                main_wrote.wait(0.1)
             return original_insert(*args, **kwargs)
 
         def finish_worker(rooms):
@@ -1307,34 +1312,41 @@ class TestClass:
             finally:
                 worker_done.set()
 
-        def write_from_main(sql, *args, **kwargs):
-            if get_ident() == owner:
-                main_started.set()
-            result = original_execute(sql, *args, **kwargs)
-            if get_ident() == owner and sql.startswith("INSERT"):
-                main_wrote.set()
+        def begin(*args, **kwargs):
+            if get_ident() != owner:
+                return original_begin(*args, **kwargs)
+
+            # Signal before BEGIN can block behind the worker's write transaction.
+            main_started.set()
+            result = original_begin(*args, **kwargs)
+            try:
+                # Only the owner can hold the writer after the worker commits.
                 assert worker_done.wait(5)
+                assert_writer_reserved()
+            except BaseException:
+                database.rollback()
+                raise
             return result
 
         monkeypatch.setattr(
             EncryptedRooms, "insert_many", classmethod(pause_after_worker_read)
         )
         monkeypatch.setattr(store, "save_encrypted_rooms", finish_worker)
-        monkeypatch.setattr(store.database, "execute_sql", write_from_main)
         receive_task = asyncio.create_task(
             async_client.receive_response(self.encryption_sync_response)
         )
         try:
             assert await asyncio.to_thread(worker_read.wait, 5)
+            monkeypatch.setattr(database, "begin", begin)
             response = (
                 KeysUploadResponse(0, 50)
                 if key_response == "upload"
                 else KeysQueryResponse.from_dict(self.keys_query_response)
             )
             await async_client.receive_response(response)
+            assert main_started.is_set()
         finally:
             main_started.set()
-            main_wrote.set()
             await receive_task
 
         assert TEST_ROOM_ID in store.load_encrypted_rooms()

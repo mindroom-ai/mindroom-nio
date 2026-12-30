@@ -6,27 +6,17 @@ requests to opening issues for missing features. Check out our
 `issues list <https://github.com/poljar/matrix-nio/issues>`_ and
 filter for good first issues to find something we think you could tackle.
 
-We recommend creating a Python 3 `virtual environment
-<https://docs.python.org/3/tutorial/venv.html>`_ (or using `pipenv
-<https://docs.python-guide.org/dev/virtualenvs/>`_) before you start coding to
-keep the packages you need for nio separate from the packages you might need
-for other projects. Throughout the rest of the document, we'll assume you're
-working in your virtual environment.
-
 Prerequisites
 -------------
 
-You'll need to install the following:
-
-- ``make``
-- `matrix-org/olm <https://gitlab.matrix.org/matrix-org/olm>`_ version 3.x
-
-You'll also need to install some pip packages:
+Install `uv <https://docs.astral.sh/uv/getting-started/installation/>`_ and run the following from the repository root:
 
 .. code-block:: sh
 
-    pip install -e ".[dev]"
-    pip install -e ".[docs]"
+    uv sync --locked
+
+This creates the project virtual environment and installs the locked dependencies, including the default ``dev`` group.
+The ``dev`` group includes the encrypted-store dependencies; libolm is not required.
 
 
 .. _Testing:
@@ -40,14 +30,14 @@ files in ``tests/`` to be picked up by pytest. To run the full test suite
 
 .. code-block:: sh
 
-    make test
+    uv run --locked pytest --benchmark-disable
 
 
 If you only want to test your changes (and not run all of the test suite), you can run the following:
 
 .. code-block:: sh
 
-    python3 -m pytest --benchmark-disable tests/your-test.py
+    uv run --locked pytest --benchmark-disable tests/your-test.py
 
 
 Getting ready for a pull request
@@ -60,9 +50,12 @@ guide you in the right direction, especially if you're struggling.
 Make sure any new classes or methods you've added are properly documented, and if you've changed any existing methods make sure their docstrings are still up-to-date. It's really important to have good documentation because you encourage other people to use that great feature you just added!
 
 Before you submit your code for discussion, please make sure your code passes
-the test suite by reading Testing_. Next, run ``make typecheck`` to verify that
-mypy is happy with the types in your code. Not sure about an error you got from
-either? No worries; submit your changes and we'll talk about it.
+the test suite by reading Testing_.
+To check the types the same way as CI, run:
+
+.. code-block:: sh
+
+    MYPYPATH=src uv run --locked mypy -p nio --warn-redundant-casts --no-incremental
 
 When ready, push your changes to a fork of
 `poljar/matrix-nio <https://github.com/poljar/matrix-nio>`_ and open up a pull
@@ -80,14 +73,10 @@ help us write documentation in the `reStructuredText
 <http://www.sphinx-doc.org/en/master/usage/restructuredtext/basics.html>`_
 format.
 
-You'll need to install
-`Sphinx <https://www.sphinx-doc.org/en/master/index.html>`_
-if you'd like to preview your changes:
+To preview changes to the ``.rst`` files in ``doc/``, build the HTML from the repository root using the ``docs`` extra:
 
 .. code-block:: sh
 
-    pip install sphinx
+    uv run --locked --extra docs sphinx-build -M html doc doc/build
 
-Once that is done, edit the ``.rst`` files in ``doc/`` and run ``make html``
-in the same directory. You'll now have HTML pages in ``doc/build/html`` you
-can review.
+Open ``doc/build/html/index.html`` to review the result.
