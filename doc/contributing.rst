@@ -3,7 +3,7 @@ Contributing
 
 There are lots of ways to contribute, from adding new features via pull
 requests to opening issues for missing features. Check out our
-`issues list <https://github.com/poljar/matrix-nio/issues>`_ and
+`issues list <https://github.com/mindroom-ai/mindroom-nio/issues>`_ and
 filter for good first issues to find something we think you could tackle.
 
 Prerequisites
@@ -51,15 +51,15 @@ Make sure any new classes or methods you've added are properly documented, and i
 
 Before you submit your code for discussion, please make sure your code passes
 the test suite by reading Testing_.
-To check the types the same way as CI, run:
+To type-check ``nio`` with the same options as CI, run:
 
 .. code-block:: sh
 
-    MYPYPATH=src uv run --locked mypy -p nio --warn-redundant-casts --no-incremental
+    uv run --locked mypy src/nio --warn-redundant-casts --no-incremental
 
-When ready, push your changes to a fork of
-`poljar/matrix-nio <https://github.com/poljar/matrix-nio>`_ and open up a pull
-request. Give us a bit of a description of what changes you've made and why. If
+When ready, push your changes to your fork and open a pull request against
+`mindroom-ai/mindroom-nio <https://github.com/mindroom-ai/mindroom-nio/pulls>`_.
+Give us a bit of a description of what changes you've made and why. If
 you are trying to close an open issue, you can link to it just by writing
 "Closes #104" in the description.
 
